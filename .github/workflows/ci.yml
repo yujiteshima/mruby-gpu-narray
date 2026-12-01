@@ -1,3 +1,8 @@
+# CI for an mruby GPU gem, on Mesa lavapipe.
+#
+# A copy of the template in mruby-gpu-runtime (.github/workflows/ci.yml), with
+# this gem's values under "Inputs". docs/ci-template.md in mruby-gpu-runtime
+# has the details. Keep the rest of the file as it is there.
 name: CI
 
 on:
@@ -13,9 +18,231 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# ---- Inputs: change these when you copy this file to another gem ----
+env:
+  # The name in this repository's mrbgem.rake.
+  GEM_NAME: mruby-gpu-narray
+
+  # This gem's test script, relative to the repository root. Its last line of
+  # output must be "ALL TESTS PASSED" when every test passes.
+  TEST_FILE: test/narray_test.rb
+
+  # Whether this gem's own suite fails when the test script prints a line that
+  # starts with "SKIP". 'true' here: the script skips one test only on a device
+  # that allows more than 64M elements per dispatch, and lavapipe does not.
+  # Set it to 'false' if your script skips tests on purpose on lavapipe. The DOWNSTREAM
+  # suites never check this: their scripts belong to other gems.
+  FAIL_ON_SKIP: 'true'
+
+  # Test-only gems inside this repository: directories relative to the
+  # repository root, separated by spaces. Every suite lists them in the build
+  # configuration by path, right after this checkout.
+  #
+  # Leave it empty (TEST_GEMS: '') when the gem has none.
+  TEST_GEMS: ''
+
+  # The SPIR-V this repository ships: file patterns relative to the repository
+  # root, separated by spaces. The "Check the SPIR-V" job runs spirv-val on
+  # every file they match, and fails if a pattern matches nothing.
+  #
+  # - A file whose name ends in .spv is a SPIR-V binary.
+  # - Any other file is a C header with one embedded module, as
+  #   `glslangValidator --vn` writes it: the job takes every 0x........ word in
+  #   it, in order. Here, those are the built-in shaders.
+  #
+  # Leave it empty (SPIRV_FILES: '') when the repository ships no SPIR-V.
+  SPIRV_FILES: src/shader/*_spv.h
+
+  # What spirv-val validates against (its --target-env). The runtime asks for
+  # Vulkan 1.1.
+  SPIRV_TARGET_ENV: vulkan1.1
+
+  # A shell command, run from the repository root, that writes the files of
+  # SPIRV_FILES from the shader sources (for example 'make -C shader'). The
+  # "Check the SPIR-V" job deletes those files, runs this command with the
+  # glslang of GLSLANG_VERSION, and fails if git then sees any difference: a
+  # file that no longer matches its source, a file that is not committed, or a
+  # file that the command no longer writes. Files that git ignores are not
+  # compared, so a gem that builds its SPIR-V instead of committing it can use
+  # this too. glslangValidator and make are installed.
+  #
+  # Leave it empty (SHADER_BUILD: '') when the SPIR-V has no source in the
+  # repository. The job then only runs spirv-val.
+  SHADER_BUILD: make -C shader
+
+  # The glslang release that SHADER_BUILD runs with: a release of
+  # https://github.com/KhronosGroup/glslang, and the sha256 of its
+  # glslang-<version>-linux-x86_64-release.tar.gz. Committed headers must be
+  # made with this version: glslangValidator writes its version into each
+  # header, and another version may also compile a shader differently.
+  GLSLANG_VERSION: '16.6.0'
+  GLSLANG_SHA256: 2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce
+
+  # Gems that build on this one. Each line adds one suite, which builds those
+  # gems on top of this checkout and runs their tests, so a change here that
+  # breaks them shows up before it is merged. The format of a line is:
+  #
+  #   <suite name> <test file> <owner/repository@branch> [<owner/repository@branch> ...]
+  #
+  # - The repositories are cloned and listed in the build configuration by
+  #   path, in the order given, after this checkout and TEST_GEMS. List a gem
+  #   after the gems it depends on.
+  # - The test file is relative to the root of the last repository on the line.
+  # - Always name the branch.
+  #
+  # Leave it empty (DOWNSTREAM: '') when no gem builds on this one.
+  DOWNSTREAM: |
+    kernel test/kernel_test.rb yujiteshima/mruby-gpu-kernel@main
+# ---- End of inputs ----
+
 jobs:
+  # The matrix below cannot read `env`, so this job turns the inputs into the
+  # list of suites: this gem's own tests first, then one suite per DOWNSTREAM line.
+  suites:
+    name: Read the inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      suites: ${{ steps.suites.outputs.suites }}
+    steps:
+      - name: List the suites
+        id: suites
+        run: |
+          suites=$(jq -cn --arg gem "$GEM_NAME" --arg test "$TEST_FILE" --arg downstream "$DOWNSTREAM" '
+            [{name: $gem, test: $test, repos: ""}] +
+            [ $downstream | split("\n")[]
+              | [splits("[ \t]+")] | map(select(. != ""))
+              | select(length > 0)
+              | if length < 3 or any(.[2:][]; test("^[^/@]+/[^/@]+@.+$") | not)
+                then error("DOWNSTREAM: expected <suite name> <test file> <owner/repository@branch>..., got: " + join(" "))
+                else {name: .[0], test: .[1], repos: (.[2:] | join(" "))}
+                end ]')
+          echo "$suites" | jq .
+          echo "suites=$suites" >> "$GITHUB_OUTPUT"
+
+  # Two checks on the SPIR-V the repository ships. SHADER_BUILD writes it
+  # again from the shader sources, and the result must be what is committed,
+  # so a header cannot fall behind its .comp. Then spirv-val checks it against
+  # the SPIR-V and Vulkan rules. A driver does not have to: it may accept an
+  # invalid module and misbehave later.
+  spirv:
+    name: Check the SPIR-V
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install spirv-val
+        if: env.SPIRV_FILES != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends spirv-tools make ruby
+          spirv-val --version
+
+      - name: Install glslang ${{ env.GLSLANG_VERSION }}
+        if: env.SPIRV_FILES != '' && env.SHADER_BUILD != ''
+        run: |
+          # Khronos's own build, not Ubuntu's glslang-tools (15.1.0 on Ubuntu
+          # 24.04): the headers must come out exactly as they were committed.
+          tarball="glslang-$GLSLANG_VERSION-linux-x86_64-release.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG_VERSION/$tarball"
+          echo "$GLSLANG_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/glslang"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/glslang"
+          version=$("$RUNNER_TEMP/glslang/bin/glslangValidator" --version | head -1)
+          echo "$version"
+          case "$version" in
+            *":$GLSLANG_VERSION") ;;
+            *) echo "::error::$tarball reports '$version', not $GLSLANG_VERSION"; exit 1 ;;
+          esac
+          echo "$RUNNER_TEMP/glslang/bin" >> "$GITHUB_PATH"
+
+      - name: Build the shaders and compare them with the commit
+        if: env.SPIRV_FILES != '' && env.SHADER_BUILD != ''
+        shell: bash
+        run: |
+          # Delete the files first. SHADER_BUILD then writes every one of them
+          # (make would skip a header that is newer than its .comp), and a file
+          # that it no longer writes shows up as deleted.
+          set -f; patterns=($SPIRV_FILES); set +f
+          for pattern in "${patterns[@]}"; do
+            while IFS= read -r file; do
+              [ -n "$file" ] && rm -f -- "$file"
+            done <<< "$(compgen -G "$pattern" || true)"
+          done
+          bash -c "$SHADER_BUILD"
+
+          changes=$(git status --porcelain --untracked-files=all)
+          if [ -z "$changes" ]; then
+            echo "$SHADER_BUILD, with glslang $GLSLANG_VERSION, writes the committed SPIR-V again unchanged" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git --no-pager diff --stat
+          while IFS= read -r line; do
+            status=${line:0:2}
+            file=${line:3}
+            case "$status" in
+              '??') echo "::error file=$file::$file is written by SHADER_BUILD but not committed. Commit it." ;;
+              ' D') echo "::error file=$file::$file is committed, but SHADER_BUILD no longer writes it. Delete it, or restore its source." ;;
+              *)
+                # A header whose first line alone differs was made by another
+                # glslang version: that line is "// <version>".
+                if [[ "$file" != *.spv ]] &&
+                   [ "$(git show "HEAD:$file" | tail -n +2)" = "$(tail -n +2 "$file")" ]; then
+                  echo "::error file=$file::Only the first line of $file differs: it was made with another glslang version. Make it again with glslang $GLSLANG_VERSION, or change GLSLANG_VERSION and make every header again."
+                else
+                  echo "::error file=$file::$file does not match its source. Run '$SHADER_BUILD' with glslang $GLSLANG_VERSION, and commit the result."
+                fi
+                ;;
+            esac
+          done <<< "$changes"
+          exit 1
+
+      - name: Run spirv-val
+        if: env.SPIRV_FILES != ''
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/spirv"
+          # Split the input into patterns without expanding them yet, so a
+          # pattern that matches nothing is noticed.
+          set -f; patterns=($SPIRV_FILES); set +f
+          count=0
+          failed=0
+          for pattern in "${patterns[@]}"; do
+            files=$(compgen -G "$pattern" || true)
+            if [ -z "$files" ]; then
+              echo "::error::SPIRV_FILES: no file matches $pattern"
+              exit 1
+            fi
+            while IFS= read -r file; do
+              case "$file" in
+                *.spv) module=$file ;;
+                *)
+                  # An embedded module: write its words as a little-endian binary.
+                  module="$RUNNER_TEMP/spirv/$count.spv"
+                  ruby -e 'STDOUT.binmode; STDOUT.write(ARGF.read.scan(/0x\h{8}/).map(&:hex).pack("V*"))' "$file" > "$module"
+                  if [ ! -s "$module" ]; then
+                    echo "::error file=$file::SPIRV_FILES: $file has no 0x........ words"
+                    exit 1
+                  fi
+                  ;;
+              esac
+              count=$((count + 1))
+              if spirv-val --target-env "$SPIRV_TARGET_ENV" "$module"; then
+                echo "valid: $file ($(wc -c < "$module" | tr -d ' ') bytes)"
+              else
+                echo "::error file=$file::spirv-val rejected $file"
+                failed=$((failed + 1))
+              fi
+            done <<< "$files"
+          done
+          echo "spirv-val ($SPIRV_TARGET_ENV): $count modules, $failed rejected" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+
   test:
-    name: ${{ matrix.suite }} (mruby ${{ matrix.mruby }}, ${{ matrix.os }})
+    name: ${{ matrix.suite.name }} (mruby ${{ matrix.mruby }}, ${{ matrix.os }})
+    needs: suites
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -23,13 +250,12 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         mruby: ['3.4.0', '4.0.0']
-        # narray: this gem's own tests.
-        # kernel: mruby-gpu-kernel's main branch built on top of this change, so a
-        #         change here that breaks the add-on gem shows up before it is merged.
-        suite: [narray, kernel]
-        exclude:
-          - suite: kernel
-            mruby: '3.4.0'
+        suite: ${{ fromJSON(needs.suites.outputs.suites) }}
+    env:
+      SUITE_NAME: ${{ matrix.suite.name }}
+      SUITE_TEST: ${{ matrix.suite.test }}
+      SUITE_REPOS: ${{ matrix.suite.repos }}
+      MRUBY_VERSION: ${{ matrix.mruby }}
 
     steps:
       - uses: actions/checkout@v7
@@ -42,41 +268,80 @@ jobs:
             mesa-vulkan-drivers libvulkan-dev glslang-tools vulkan-tools
           # GitHub-hosted runners have no GPU, so Vulkan runs on lavapipe, Mesa's CPU
           # implementation. Its ICD file is lvp_icd.x86_64.json on x64 and
-          # lvp_icd.json on arm64.
+          # lvp_icd.json on arm64. glslang-tools is for gems that compile shaders
+          # when the program runs (mruby-gpu-kernel). A gem that commits its
+          # SPIR-V as headers needs no glslang to build.
           echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> "$GITHUB_ENV"
 
       - name: Show the Vulkan device
         run: vulkaninfo --summary | grep -E 'deviceName|driverName|apiVersion'
 
-      - name: Fetch mruby-gpu-kernel (main)
-        if: matrix.suite == 'kernel'
-        run: git clone --depth 1 https://github.com/yujiteshima/mruby-gpu-kernel.git "$RUNNER_TEMP/mruby-gpu-kernel"
+      - name: Fetch the downstream gems
+        if: matrix.suite.repos != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/gems"
+          for spec in $SUITE_REPOS; do
+            repo=${spec%%@*}
+            branch=${spec#*@}
+            dir="$RUNNER_TEMP/gems/${repo##*/}"
+            git clone --quiet --depth 1 --branch "$branch" "https://github.com/$repo.git" "$dir"
+            echo "$spec: $(git -C "$dir" log -1 --format='%h %s')"
+          done
 
       - name: Build mruby ${{ matrix.mruby }}
+        # This checkout is listed by path, and first. A downstream gem that
+        # names this gem as a GitHub dependency then gets this checkout instead,
+        # so the code under test is the code in the pull request.
         run: |
-          git clone --depth 1 --branch "${{ matrix.mruby }}" https://github.com/mruby/mruby.git "$RUNNER_TEMP/mruby"
+          git clone --quiet --depth 1 --branch "$MRUBY_VERSION" https://github.com/mruby/mruby.git "$RUNNER_TEMP/mruby"
           {
             echo "MRuby::Build.new do |conf|"
             echo "  toolchain :gcc"
             echo "  conf.gembox 'default'"
             echo "  conf.gem '$GITHUB_WORKSPACE'"
-            if [ "${{ matrix.suite }}" = kernel ]; then
-              echo "  conf.gem '$RUNNER_TEMP/mruby-gpu-kernel'"
-            fi
+            for gem in $TEST_GEMS; do
+              if [ ! -f "$GITHUB_WORKSPACE/$gem/mrbgem.rake" ]; then
+                echo "::error::TEST_GEMS: $gem has no mrbgem.rake" >&2
+                exit 1
+              fi
+              echo "  conf.gem '$GITHUB_WORKSPACE/$gem'"
+            done
+            for spec in $SUITE_REPOS; do
+              repo=${spec%%@*}
+              echo "  conf.gem '$RUNNER_TEMP/gems/${repo##*/}'"
+            done
             echo "end"
           } > "$RUNNER_TEMP/build_config.rb"
           cat "$RUNNER_TEMP/build_config.rb"
           cd "$RUNNER_TEMP/mruby"
           MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
 
+          # Gems that mruby fetched itself, for dependencies not listed above.
+          # This gem must not be one of them.
+          for dir in build/repos/host/*/; do
+            [ -d "$dir/.git" ] || continue
+            echo "fetched by mruby: $(basename "$dir") $(git -C "$dir" log -1 --format='%h %s')"
+          done
+          if [ -e "build/repos/host/$GEM_NAME" ]; then
+            echo "::error::mruby fetched its own copy of $GEM_NAME, so this checkout was not the one tested"
+            exit 1
+          fi
+
       - name: Test
         shell: bash
         run: |
-          if [ "${{ matrix.suite }}" = kernel ]; then
-            test_file="$RUNNER_TEMP/mruby-gpu-kernel/test/kernel_test.rb"
-          else
-            test_file=test/narray_test.rb
+          # Run from the root of the gem that owns the test file.
+          if [ -n "$SUITE_REPOS" ]; then
+            last=${SUITE_REPOS##* }
+            repo=${last%%@*}
+            cd "$RUNNER_TEMP/gems/${repo##*/}"
           fi
-          "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$test_file" | tee "$RUNNER_TEMP/test.log"
+          "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$SUITE_TEST" | tee "$RUNNER_TEMP/test.log"
+          echo "$SUITE_NAME, mruby $MRUBY_VERSION, $RUNNER_ARCH: $(grep -E '^[0-9]+ tests, ' "$RUNNER_TEMP/test.log" | tail -1)" >> "$GITHUB_STEP_SUMMARY"
           # The test script prints a summary but exits 0 either way, so check its last line.
           grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test.log"
+          # This gem's own suite must not leave tests out (see FAIL_ON_SKIP).
+          if [ -z "$SUITE_REPOS" ] && [ "$FAIL_ON_SKIP" = true ] && grep -q '^SKIP' "$RUNNER_TEMP/test.log"; then
+            echo "::error::$SUITE_TEST skipped tests: $(grep -m1 '^SKIP' "$RUNNER_TEMP/test.log")"
+            exit 1
+          fi
