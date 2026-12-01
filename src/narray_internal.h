@@ -40,18 +40,16 @@ typedef enum {
   PIPE_COUNT
 } PipeId;
 
-/* Why a pipeline is missing. Without this, "the .spv file is absent" and
- * "the driver rejected the shader" both look like a NULL handle, and the
- * second one gets reported as the first -- telling the user to run a build
- * step that has already run. */
+/* Whether a pipeline can be used. The SPIR-V is built into the binary, so it
+ * is always there; what can still fail is the driver accepting it. */
 typedef enum {
   PIPE_READY = 0,     /* created and usable                         */
-  PIPE_MISSING_SPV,   /* <name>.spv could not be read               */
   PIPE_CREATE_FAILED  /* the driver rejected it; see error[]         */
 } PipeState;
 
-/* The built-in pipelines, created together from <shader_dir>/<name>.spv the
- * first time an operation needs the GPU. */
+/* The built-in pipelines, created together from the SPIR-V built into the
+ * binary (src/shader/<name>_spv.h) the first time an operation needs the
+ * GPU. */
 typedef struct {
   gpu_rt_pipeline *pipelines[PIPE_COUNT];
   PipeState        state[PIPE_COUNT];
@@ -63,10 +61,10 @@ extern NArrayPipelines g_pipes;
 
 /* ---- gpu_pipelines.c ---- */
 
-/* Start the runtime's context if needed, then create the built-in pipelines from
- * `shader_dir` unless they already exist. A shader that is missing or
- * rejected does not raise here; ensure_pipeline reports it when used. */
-void narray_init(mrb_state *mrb, const char *shader_dir);
+/* Start the runtime's context if needed, then create the built-in pipelines
+ * unless they already exist. A shader that the driver rejects does not raise
+ * here; ensure_pipeline reports it when used. */
+void narray_init(mrb_state *mrb);
 
 /* Give the built-in pipelines back to the runtime. Called from the gem's
  * final, before the runtime's final tears the device down. */

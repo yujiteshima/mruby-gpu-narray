@@ -255,6 +255,17 @@ GPU.sync
 assert_true("GPU.sync with nothing pending is a no-op", GPU.pending == 0)
 assert_raise("unknown sync mode -> ArgumentError", ArgumentError) { GPU.sync_mode = :later }
 
+# ---- GPU.init ----
+# The shaders are built into the binary. GPU.init only starts the device
+# early, and the directory that 0.2.0 loaded .spv files from is ignored (with
+# a warning on stderr), so old scripts keep running.
+assert_true("GPU.init -> nil", GPU.init.nil?)
+assert_true("GPU.init(dir) ignores the directory and returns nil",
+            GPU.init("/nonexistent/mruby-gpu-narray-shaders").nil?)
+assert_ary("arrays still work after GPU.init(dir)", [4.0, 6.0],
+           (GPU::SFloat[1, 2] + GPU::SFloat[3, 4]).to_a)
+assert_raise("GPU.init with two arguments -> ArgumentError", ArgumentError) { GPU.init("a", "b") }
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

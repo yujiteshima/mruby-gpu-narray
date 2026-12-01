@@ -1,8 +1,9 @@
 # Contributing to mruby-gpu-narray
 
 Thanks for your interest! This is an **mrbgem** that computes on the GPU via
-**Vulkan Compute**, so building it needs a Vulkan loader and a shader compiler.
-This guide covers how to build, test, and contribute.
+**Vulkan Compute**, so building it needs a Vulkan loader. A shader compiler is
+needed only to change a shader. This guide covers how to build, test, and
+contribute.
 
 ## Requirements
 
@@ -12,10 +13,8 @@ This guide covers how to build, test, and contribute.
 - **Vulkan loader + headers** (`libvulkan`, `vulkan/vulkan.h`)
   - Debian / Ubuntu / Raspberry Pi OS: `sudo apt install libvulkan-dev`
   - macOS: `brew install vulkan-loader vulkan-headers molten-vk`
-- **glslangValidator** (from `glslang`) — compiles the compute shaders to
-  SPIR-V at build time.
-  - Debian / Ubuntu: `sudo apt install glslang-tools`
-  - macOS: `brew install glslang`
+- **glslangValidator 16.6.0** (from `glslang`), only if you change a shader:
+  see [Changing a shader](#changing-a-shader). Building the gem does not need it.
 - A **Vulkan compute-capable device** at runtime:
   - Raspberry Pi 5 (VideoCore VII / Mesa V3DV) — the primary target
   - macOS (Apple GPU via MoltenVK; portability is auto-detected)
@@ -48,25 +47,39 @@ MRUBY_CONFIG=/path/to/build_config.rb rake
 ./build/host/bin/mruby /path/to/mruby-gpu-narray/examples/narray_basics.rb
 ```
 
-The compute shaders are compiled to SPIR-V **automatically** during the build
-(via `glslangValidator`; override the binary with `GLSLANG=`). `make -C shader`
-is a manual fallback. The `.spv` files and `src/shader_dir.h` are generated and
-git-ignored — do not commit them.
+The compute shaders are built into the binary as SPIR-V. It is committed, as
+C headers in `src/shader/`, so the build runs no shader compiler and the binary
+reads no shader file: it still runs after it is moved to another directory.
+
+## Changing a shader
+
+The GLSL sources are `shader/*.comp`. After editing one, or adding one, write
+the headers again and commit the `.comp` and its header together:
+
+```sh
+make -C shader     # shader/<name>.comp -> src/shader/<name>_spv.h
+```
+
+- Use **glslang 16.6.0** (`glslangValidator --version` prints
+  `Glslang Version: 11:16.6.0`). glslang writes its version into every header,
+  and CI makes the headers again with exactly that version
+  (`GLSLANG_VERSION` in `.github/workflows/ci.yml`) and fails if they differ
+  from the commit. Homebrew's `glslang` is 16.6.0 at the time of writing;
+  Khronos publishes builds for Linux, macOS and Windows with the
+  [16.6.0 release](https://github.com/KhronosGroup/glslang/releases/tag/16.6.0).
+  Debian's and Ubuntu's `glslang-tools` are other versions.
+- To move to another glslang version, change `GLSLANG_VERSION` and
+  `GLSLANG_SHA256` in `.github/workflows/ci.yml`, run `make -C shader` with
+  that version, and commit the workflow and every header in one commit.
+- Until the header is written again, the build keeps using the old shader.
+- A new shader also needs an entry in `src/gpu_pipelines.c` (its `#include`,
+  its layout and its name) and in `PipeId` in `src/narray_internal.h`.
 
 ## Tests
 
 `test/narray_test.rb` uses known-value assertions (there is no CPU-backend
 parity yet). Please add cases there for any behavior you change or add, and make
 sure it prints `ALL TESTS PASSED` before opening a PR.
-
-`test/shader_error_test.rb` is separate because it has to break the GPU context,
-which is a process-wide singleton — running it alongside the main suite would
-leave every later test without pipelines. Run it on its own:
-
-```sh
-./build/host/bin/mruby test/shader_error_test.rb            # missing .spv files
-./build/host/bin/mruby test/shader_error_test.rb <bad-dir>  # .spv the driver rejects
-```
 
 ## Error handling
 

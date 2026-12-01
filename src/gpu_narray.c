@@ -16,21 +16,11 @@
 #include "narray_internal.h"
 #include <mruby/numeric.h>
 
-/* The shader directory is embedded by mrbgem.rake into a generated header so
- * that GPU.init is optional. When editing outside a build (no header yet),
- * fall back to the relative "shader" dir so the file still compiles. */
-#if defined(__has_include)
-#  if __has_include("shader_dir.h")
-#    include "shader_dir.h"
-#  endif
-#endif
-#ifndef GPU_NARRAY_SHADER_DIR
-#  define GPU_NARRAY_SHADER_DIR "shader"
-#endif
-
-/* ---- lazy initialization ---- */
+/* ---- lazy initialization ----
+ * The first operation that needs the GPU starts it and creates the built-in
+ * pipelines, from the SPIR-V built into the binary. */
 static void ensure_initialized(mrb_state *mrb) {
-  narray_init(mrb, GPU_NARRAY_SHADER_DIR);
+  narray_init(mrb);
 }
 
 static void ensure_pipeline(mrb_state *mrb, PipeId pipe) {
@@ -38,19 +28,14 @@ static void ensure_pipeline(mrb_state *mrb, PipeId pipe) {
   switch (g_pipes.state[pipe]) {
     case PIPE_READY:
       return;
-    case PIPE_MISSING_SPV:
-      mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_COMPILE),
-        "shader '%s.spv' is not compiled. Run `make -C shader` first.",
-        gpu_pipe_name(pipe));
-      break;
     case PIPE_CREATE_FAILED:
-      /* The SPIR-V was there and the driver refused it, so telling the user
-       * to build the shaders would send them after the wrong problem. The
-       * runtime says which GPU::Error it is: GPU::CompileError, unless the
-       * VkResult is about memory, the device or a missing feature. */
+      /* The SPIR-V is built into mruby, so there is no build step to point
+       * the user at: the driver refused it. The runtime says which GPU::Error
+       * it is: GPU::CompileError, unless the VkResult is about memory, the
+       * device or a missing feature. */
       mrb_raisef(mrb, gpu_rt_error_class(mrb, g_pipes.error[pipe].kind),
-        "the Vulkan driver rejected shader '%s.spv': %s (VkResult %d). "
-        "The SPIR-V was found and loaded, so this is a device or driver "
+        "the Vulkan driver rejected shader '%s': %s (VkResult %d). "
+        "The shader is built into mruby, so this is a device or driver "
         "limitation, not a missing build step.",
         gpu_pipe_name(pipe), g_pipes.error[pipe].reason,
         (int)g_pipes.error[pipe].vk_result);
@@ -378,13 +363,20 @@ static mrb_value complex_power_spectrum(mrb_state *mrb, mrb_value self) {
  * GPU module functions
  * ========================================================================= */
 
-/* GPU.init(dir) -> nil. Load the built-in shaders from `dir` instead of the
- * directory baked in at build time. Has an effect only before the first array
- * operation, which loads them from the default directory. */
+/* GPU.init -> nil. Start the device and create the built-in pipelines now,
+ * instead of at the first array operation. Calling it is optional.
+ *
+ * Up to mruby-gpu-narray 0.2.0, GPU.init(dir) loaded the shaders from the
+ * .spv files in `dir`. They are built into the binary now. The argument is
+ * still accepted, so that such scripts keep running, but it is ignored, with
+ * a warning on stderr. */
 static mrb_value gpu_s_init(mrb_state *mrb, mrb_value self) {
-  const char *path;
-  mrb_get_args(mrb, "z", &path);
-  narray_init(mrb, path);
+  mrb_value dir = mrb_nil_value();
+  mrb_get_args(mrb, "|o", &dir);
+  if (!mrb_nil_p(dir)) {
+    mrb_warn(mrb, "GPU.init: the shaders are built into mruby now, so the directory %!v is ignored", dir);
+  }
+  narray_init(mrb);
   return mrb_nil_value();
 }
 
@@ -397,7 +389,7 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   gpu_rt_require(mrb, 0, 1);
 
   struct RClass *gpu = mrb_define_module(mrb, "GPU");
-  mrb_define_module_function(mrb, gpu, "init", gpu_s_init, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "init", gpu_s_init, MRB_ARGS_OPT(1));
 
   struct RClass *narray = mrb_define_class_under(mrb, gpu, "NArray", mrb->object_class);
   MRB_SET_INSTANCE_TT(narray, MRB_TT_CDATA);
