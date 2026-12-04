@@ -49,7 +49,7 @@ built on it:
 | Spectral | `#rfft` → `GPU::SComplex`; `#magnitude(k)`, `#power_spectrum(k)` |
 | Host transfer | `#to_a`, `#head(k)` |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
-| Device | `GPU.info` (device, API version, backend, `:max_workgroups`) and `GPU.device_name`, from [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime); `GPU.init(dir)` |
+| Device | `GPU.info` (device, API version, backend, `:max_workgroups`) and `GPU.device_name`, from [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime); `GPU.init` (optional) |
 
 Data lives in a `VkBuffer` the whole time; the only host copies happen in `#to_a` /
 `#head`. Arithmetic, reduction and the FFT are Vulkan compute dispatches.
@@ -83,7 +83,6 @@ Scalar arithmetic is supported with the **array on the left** (`a * 2`). The rev
 - A Vulkan 1.1+ loader and a compute-capable device.
   - **Target:** Raspberry Pi 5 / VideoCore VII (Mesa V3DV).
   - **Dev:** also runs on macOS via MoltenVK (portability is auto-detected).
-- `glslangValidator` (from the Vulkan SDK / `glslang`) to compile the shaders.
 - mruby 3.x.
 - [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime), the Vulkan
   core this gem is built on (device, buffers, pipelines, the deferred batch). The build
@@ -91,7 +90,9 @@ Scalar arithmetic is supported with the **array on the left** (`a * 2`). The rev
   its C API (`gpu_runtime.h`) and does not call Vulkan itself.
 
 The only link dependency is the Vulkan loader (`-lvulkan`), which comes with
-mruby-gpu-runtime.
+mruby-gpu-runtime. Building needs no shader compiler: the shaders' SPIR-V is
+committed (see [Build](#build)). `glslangValidator` is needed only to change a
+shader; see [CONTRIBUTING.md](CONTRIBUTING.md#changing-a-shader).
 
 ## Build
 
@@ -114,14 +115,16 @@ Then build mruby:
 cd /path/to/mruby && MRUBY_CONFIG=build_config.rb rake
 ```
 
-The compute shaders are compiled to SPIR-V automatically during the build (via
-`glslangValidator`, found on `PATH` or set `GLSLANG=`). No manual step is needed;
-`make -C shader` remains available as a fallback if `glslangValidator` is absent
-at build time.
+The compute shaders are built into the binary. Their SPIR-V is committed as C
+headers (`src/shader/*_spv.h`, written from `shader/*.comp` by `make -C shader`),
+so the build runs no shader compiler, and the program reads no shader file. A
+built `mruby` keeps working after it is moved to another directory, and does not
+need the gem's source tree.
 
-`mrbgem.rake` also bakes the absolute shader directory into a generated header, so
-`GPU.init` is optional — the first GPU operation initializes lazily. You can still
-call `GPU.init("/some/shader/dir")` explicitly to override it.
+`GPU.init` is optional: the first GPU operation starts the device and creates the
+pipelines. Call `GPU.init` to do that at a time of your choosing. Up to 0.2.0,
+`GPU.init(dir)` loaded the shaders from the `.spv` files in `dir`; the argument is
+still accepted, but it is ignored, with a warning on stderr.
 
 Try it:
 
@@ -143,7 +146,8 @@ mruby-gpu-runtime   dispatch_pipeline(): descriptor set → recorded into one co
                     gpu_flush():         submit → fence, once per batch, when a result is read
    ▼
 shader/*.comp       add / sub / mul / div / scale / adds / sum
-                    fft_bitrev / fft_stage / cmag            (GLSL → SPIR-V)
+                    fft_bitrev / fft_stage / cmag            (GLSL → SPIR-V,
+                    built into the binary from src/shader/*_spv.h)
    ▼
 Vulkan driver → GPU (VideoCore VII on the Pi, or Metal via MoltenVK on macOS)
 ```
@@ -220,9 +224,9 @@ Failed Vulkan calls raise `GPU::Error` or one of its subclasses
 `GPU::CompileError`) with the operation, the call and the `VkResult`; the
 classes are mruby-gpu-runtime's. Arrays that do not fit each other or the
 operation raise `GPU::ShapeError`, which is an `ArgumentError`.
-A missing shader and a shader the driver rejects are reported differently: the
-first tells you to build the shaders, the second tells you not to bother,
-because the SPIR-V was already there.
+A shader the driver rejects raises `GPU::CompileError` (or the class its
+`VkResult` calls for) when an operation needs it, and says that this is a device or
+driver limitation: the shaders are built into mruby, so there is nothing to build.
 
 ## Roadmap
 
@@ -255,7 +259,8 @@ gems can share it.
 ## Contributing
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for how to build,
-test, and submit changes (the build needs a Vulkan loader and `glslangValidator`), and
+test, and submit changes (the build needs a Vulkan loader; changing a shader needs
+`glslangValidator` 16.6.0), and
 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations.
 
 ## License

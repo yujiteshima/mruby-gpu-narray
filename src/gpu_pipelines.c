@@ -1,10 +1,28 @@
 /* gpu_pipelines.c -- narray's built-in compute pipelines.
  *
- * The table and the shader loading used to sit in gpu_vulkan.c, next to the
- * Vulkan initialization. The rest of that file moved to mruby-gpu-runtime;
- * this is the part that is about narray's own shaders.
+ * The table and the pipeline creation used to sit in gpu_vulkan.c, next to
+ * the Vulkan initialization. The rest of that file moved to
+ * mruby-gpu-runtime; this is the part that is about narray's own shaders.
+ *
+ * The shaders are built into the binary. `make -C shader` compiles each
+ * shader/<name>.comp to SPIR-V and writes it to src/shader/<name>_spv.h as the
+ * array narray_<name>_spv; those headers are committed. Nothing is read from a
+ * file at run time, so the binary does not depend on where the source tree
+ * was, and building it needs no glslang.
  */
 #include "narray_internal.h"
+
+/* Each header defines its array, so they are included here and nowhere else. */
+#include "shader/add_spv.h"
+#include "shader/sub_spv.h"
+#include "shader/mul_spv.h"
+#include "shader/div_spv.h"
+#include "shader/scale_spv.h"
+#include "shader/adds_spv.h"
+#include "shader/sum_spv.h"
+#include "shader/fft_bitrev_spv.h"
+#include "shader/cmag_spv.h"
+#include "shader/fft_stage_spv.h"
 
 NArrayPipelines g_pipes = {0};
 
@@ -23,57 +41,42 @@ static const gpu_rt_layout pipe_layouts[PIPE_COUNT] = {
   { .storage_buffers = 1, .push_constant_size = 8 },  /* FFT_STAGE:  { uint n, h; }          */
 };
 
-/* SPIR-V file basenames (loaded from <shader_dir>/<name>.spv). */
-static const char *pipe_names[PIPE_COUNT] = {
-  "add", "sub", "mul", "div", "scale", "adds", "sum",
-  "fft_bitrev", "cmag", "fft_stage"
+/* The name and the SPIR-V of each pipeline. The name is the shader's
+ * basename, and labels its dispatches. */
+static const struct {
+  const char     *name;
+  const uint32_t *spirv;
+  size_t          size;
+} pipe_shaders[PIPE_COUNT] = {
+  [PIPE_ADD]        = { "add",        narray_add_spv,        sizeof(narray_add_spv) },
+  [PIPE_SUB]        = { "sub",        narray_sub_spv,        sizeof(narray_sub_spv) },
+  [PIPE_MUL]        = { "mul",        narray_mul_spv,        sizeof(narray_mul_spv) },
+  [PIPE_DIV]        = { "div",        narray_div_spv,        sizeof(narray_div_spv) },
+  [PIPE_SCALE]      = { "scale",      narray_scale_spv,      sizeof(narray_scale_spv) },
+  [PIPE_ADDS]       = { "adds",       narray_adds_spv,       sizeof(narray_adds_spv) },
+  [PIPE_SUM]        = { "sum",        narray_sum_spv,        sizeof(narray_sum_spv) },
+  [PIPE_FFT_BITREV] = { "fft_bitrev", narray_fft_bitrev_spv, sizeof(narray_fft_bitrev_spv) },
+  [PIPE_CMAG]       = { "cmag",       narray_cmag_spv,       sizeof(narray_cmag_spv) },
+  [PIPE_FFT_STAGE]  = { "fft_stage",  narray_fft_stage_spv,  sizeof(narray_fft_stage_spv) },
 };
 
 const char *gpu_pipe_name(PipeId pipe_id) {
   if (pipe_id < 0 || pipe_id >= PIPE_COUNT) return "?";
-  return pipe_names[pipe_id];
+  return pipe_shaders[pipe_id].name;
 }
 
-static uint8_t *load_spv(const char *path, size_t *size) {
-  FILE *f = fopen(path, "rb");
-  if (!f) return NULL;
-  fseek(f, 0, SEEK_END);
-  *size = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  uint8_t *buf = malloc(*size);
-  if (buf) {
-    if (fread(buf, 1, *size, f) != *size) { free(buf); buf = NULL; }
-  }
-  fclose(f);
-  return buf;
-}
-
-void narray_init(mrb_state *mrb, const char *shader_dir) {
+void narray_init(mrb_state *mrb) {
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
   if (g_pipes.loaded) return;
 
   for (int p = 0; p < PIPE_COUNT; p++) {
-    char spv_path[512];
-    snprintf(spv_path, sizeof(spv_path), "%s/%s.spv", shader_dir, pipe_names[p]);
-
-    size_t spv_size;
-    uint8_t *spv_code = load_spv(spv_path, &spv_size);
-    if (!spv_code) {
-      fprintf(stderr, "mruby-gpu-narray: could not load %s (run `make -C shader`)\n", spv_path);
-      g_pipes.pipelines[p] = NULL;
-      g_pipes.state[p]     = PIPE_MISSING_SPV;
-      continue;
-    }
-
-    /* A missing shader is not fatal -- only the operations that need it fail,
-     * and ensure_pipeline reports why at that point. The distinction between
-     * "no file" and "the driver rejected it" is recorded here because both
-     * leave the handle NULL but call for opposite fixes. Passing an error
+    /* A rejected shader is not fatal -- only the operations that need it
+     * fail, and ensure_pipeline reports why at that point. Passing an error
      * struct makes the runtime report a rejected shader instead of raising. */
-    g_pipes.pipelines[p] = gpu_rt_pipeline_create(mrb, ctx, spv_code, spv_size,
-                                                  &pipe_layouts[p], pipe_names[p],
+    g_pipes.pipelines[p] = gpu_rt_pipeline_create(mrb, ctx,
+                                                  pipe_shaders[p].spirv, pipe_shaders[p].size,
+                                                  &pipe_layouts[p], pipe_shaders[p].name,
                                                   &g_pipes.error[p]);
-    free(spv_code);
     g_pipes.state[p] = g_pipes.pipelines[p] ? PIPE_READY : PIPE_CREATE_FAILED;
   }
   g_pipes.loaded = 1;
@@ -97,7 +100,7 @@ void dispatch_compute(
     .buffers = bufs, .buffer_count = (uint32_t)num_buffers,
     .push_constants = push_data, .push_constant_size = push_size,
     .groups = { group_x, group_y, group_z },
-    .label = pipe_names[pipe_id],
+    .label = pipe_shaders[pipe_id].name,
   };
   gpu_rt_dispatch(mrb, &d);
 }
