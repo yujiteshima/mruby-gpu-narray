@@ -25,6 +25,11 @@ module GPU
       cast(elements)
     end
 
+    # a.cast_to(GPU::SFloat) == GPU::SFloat.cast(a), as in Numo.
+    def cast_to(klass)
+      klass.cast(self)
+    end
+
     # A Float for every dtype.
     def mean
       sum.to_f / size
@@ -121,6 +126,11 @@ module GPU
 
     def [](*)
       raise NoMethodError, "#{self.class}#[] is not defined yet; use #to_a"
+    end
+
+    def cast_to(*)
+      raise NoMethodError,
+            "#{self.class}#cast_to is not defined; use #magnitude or #power_spectrum"
     end
 
     private

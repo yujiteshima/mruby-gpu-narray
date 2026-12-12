@@ -85,6 +85,10 @@ static gpu_rt_dtype class_dtype(mrb_state *mrb, struct RClass *klass) {
   return GPU_RT_DTYPE_FLOAT32; /* unreachable */
 }
 
+static mrb_bool is_scomplex(mrb_state *mrb, mrb_value obj) {
+  return mrb_obj_is_kind_of(mrb, obj, gpu_class(mrb, "SComplex"));
+}
+
 static struct RClass *shape_error(mrb_state *mrb) {
   return gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE);
 }
@@ -286,13 +290,18 @@ static mrb_value cast_from_array(mrb_state *mrb, struct RClass *klass, mrb_value
   return result;
 }
 
+static mrb_value cast_from_narray(mrb_state *mrb, struct RClass *klass, mrb_value src);
+
 /* GPU::SFloat.cast([[1, 2], [3, 4]]) -> array copied from a (nested) Ruby
- * Array of Integers and Floats. */
+ * Array of Integers and Floats.
+ * GPU::SFloat.cast(narray) -> a new array of this dtype with the elements of
+ * another array, converted on the GPU. */
 static mrb_value narray_s_cast(mrb_state *mrb, mrb_value self) {
   mrb_value obj;
   mrb_get_args(mrb, "o", &obj);
   if (mrb_array_p(obj)) return cast_from_array(mrb, mrb_class_ptr(self), obj);
-  mrb_raisef(mrb, E_TYPE_ERROR, "cast expects an Array, got %C",
+  if (gpu_rt_buffer_check(mrb, obj)) return cast_from_narray(mrb, mrb_class_ptr(self), obj);
+  mrb_raisef(mrb, E_TYPE_ERROR, "cast expects an Array or a GPU::NArray, got %C",
              mrb_obj_class(mrb, obj));
   return mrb_nil_value(); /* unreachable */
 }
@@ -591,7 +600,7 @@ static mrb_value narray_neg(mrb_state *mrb, mrb_value self) {
 }
 
 /* A copy of `a` with the given class, dtype and shape, converted on the GPU.
- * With `push` NULL the elements are taken in order (reshape). */
+ * With `push` NULL the elements are taken in order (cast, reshape). */
 static mrb_value copy_dispatch(mrb_state *mrb, gpu_rt_buffer *a, struct RClass *klass,
                                gpu_rt_dtype dtype, uint32_t ndim, const uint32_t *shape,
                                ElementwisePush *push, const char *label) {
@@ -602,6 +611,19 @@ static mrb_value copy_dispatch(mrb_state *mrb, gpu_rt_buffer *a, struct RClass *
   push_out_shape(push, ndim, shape);
   elementwise_dispatch(mrb, a, NULL, gpu_rt_buffer_get(mrb, result), push, label);
   return result;
+}
+
+/* GPU::SFloat.cast(narray): always a new array, also when the dtype is
+ * already this one. */
+static mrb_value cast_from_narray(mrb_state *mrb, struct RClass *klass, mrb_value src) {
+  gpu_rt_dtype dtype = class_dtype(mrb, klass);
+  if (is_scomplex(mrb, src)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "a GPU::SComplex cannot be cast; use #magnitude or #power_spectrum");
+  }
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, src);
+  uint32_t shape[GPU_RT_MAX_DIMS];
+  gpu_rt_buffer_shape(mrb, a, shape);
+  return copy_dispatch(mrb, a, klass, dtype, gpu_rt_buffer_ndim(mrb, a), shape, NULL, "cast");
 }
 
 /* #reshape(2, 3), #reshape([2, 3]) -> a new array with the same elements in
