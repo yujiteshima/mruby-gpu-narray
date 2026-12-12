@@ -1,0 +1,93 @@
+# NumPy / CuPy mapping
+
+What to write in mruby-gpu-narray for a NumPy or CuPy call. CuPy mirrors NumPy, so its
+column differs only in the module name (`cp` for `import cupy as cp`, `np` for
+`import numpy as np`). The Notes say where the result differs. The rules behind them
+are in the README, under [Dtypes and shapes](../README.md#dtypes-and-shapes).
+
+Each issue that adds an API adds its rows here.
+
+## Dtypes
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `np.float32` | `cp.float32` | `GPU::SFloat` | |
+| `np.uint8` | `cp.uint8` | `GPU::UInt8` | |
+| `np.uint16` | `cp.uint16` | `GPU::UInt16` | |
+| `np.int32` | `cp.int32` | `GPU::Int32` | |
+| `a.dtype` | `a.dtype` | `a.class` | The class is the dtype, as in Numo. |
+
+## Creating arrays
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `np.empty((480, 640), np.float32)` | `cp.empty((480, 640), cp.float32)` | `GPU::SFloat.new(480, 640)` | Contents are undefined. `.new([480, 640])` also works. 1 to 4 dimensions. |
+| `np.zeros((3, 4), np.int32)` | `cp.zeros((3, 4), cp.int32)` | `GPU::Int32.zeros(3, 4)` | |
+| `np.ones((3, 4), np.uint8)` | `cp.ones((3, 4), cp.uint8)` | `GPU::UInt8.ones(3, 4)` | |
+| `np.array([[1, 2], [3, 4]], np.uint8)` | `cp.array([[1, 2], [3, 4]], cp.uint8)` | `GPU::UInt8.cast([[1, 2], [3, 4]])` or `GPU::UInt8[[1, 2], [3, 4]]` | An Integer that does not fit wraps around (NumPy 2 raises `OverflowError`). A Float in an integer array is truncated and saturated. |
+| `np.arange(n, dtype=np.float32)` | `cp.arange(n, dtype=cp.float32)` | `GPU::SFloat.new(n).seq` | `seq(start, step)`; on a shape of several dimensions it counts in row-major order. |
+| `np.full((2, 3), 7, np.uint8)` | `cp.full((2, 3), 7, cp.uint8)` | `GPU::UInt8.new(2, 3).fill(7)` | |
+
+## Converting
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `a.astype(np.float32)` | `a.astype(cp.float32)` | `GPU::SFloat.cast(a)` or `a.cast_to(GPU::SFloat)` | One dispatch. Always a copy. |
+| `a.astype(np.uint8)` from integers | the same | `GPU::UInt8.cast(a)` | Keeps the low bits, as NumPy does: 300 becomes 44. |
+| `a.astype(np.uint8)` from floats | the same | `GPU::UInt8.cast(a)` | Truncates toward zero, saturates to the range, NaN becomes 0: 300.7 becomes 255. NumPy leaves a value that does not fit to the C compiler; `np.clip(a, 0, 255).astype(np.uint8)` gives the same as this gem, except for NaN. |
+| `a.tolist()` | `a.tolist()` (`a.get()` copies to the host) | `a.to_a` | Nested Arrays. Integer arrays give Integers. |
+| `a.flat[:k].tolist()` | the same | `a.head(k)` | |
+| `a[i, j].item()` | the same | `a[i, j]` | Read on the host; waits for the batch. |
+
+## Shape
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `a.shape` | `a.shape` | `a.shape` | An Array, outermost first. |
+| `a.ndim` | `a.ndim` | `a.ndim` | |
+| `a.size` | `a.size` | `a.size`, `a.length` | The number of elements. |
+| `a.reshape(2, 3)` | `a.reshape(2, 3)` | `a.reshape(2, 3)` | A copy on the GPU; NumPy returns a view. `GPU::ShapeError` when the size does not match. |
+| `a.reshape(2, -1)` | `a.reshape(2, -1)` | `a.reshape(2, -1)` or `a.reshape(2, nil)` | |
+| `a.ravel()` | `a.ravel()` | `a.reshape(a.size)` | |
+
+## Slicing
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `img[112:368, 192:448]` | the same | `img[112...368, 192...448]` | A copy on the GPU, one dispatch; NumPy returns a view. A range past the end raises `RangeError`; NumPy clips it. |
+| `a[2:, :3]` | the same | `a[2.., ...3]` | |
+| `a[-2:, :]` | the same | `a[-2.., true]` | `true` is the whole dimension. |
+| `a[3, :]`, `a[3]` | the same | `a[3, true]` | One index per dimension is required. An Integer drops its dimension. |
+| `a[:, 3]` | the same | `a[true, 3]` | |
+| `a[::2]`, `a[[0, 2]]`, `a[mask]` | the same | not yet | |
+| `a[1:3] = x` | the same | not yet | |
+
+## Arithmetic
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `a + b`, `a - b`, `a * b` | the same | `a + b`, `a - b`, `a * b` | Broadcast by NumPy's rules, up to 4 dimensions. Integers wrap around. `GPU::ShapeError` when the shapes do not fit (NumPy: `ValueError`). |
+| `a / b` (floats) | the same | `a / b` | |
+| `a // b` (integers) | the same | `a / b` | Rounds toward negative infinity. Division by zero gives 0, as in NumPy, without a warning. On integer arrays `/` is integer division, as in Ruby; NumPy's `/` gives floats. |
+| `a * 2`, `a + 1` | the same | `a * 2`, `a + 1` | The scalar goes on the right. An Integer keeps an integer array's dtype. |
+| `a * 0.5` (integer `a`) | the same | `a * 0.5` | `SFloat`; NumPy gives float64. |
+| `-a` | `-a` | `-a` | Wraps around on unsigned dtypes, as in NumPy. |
+| `u8 + u16`, `u8 + i32`, `u16 + i32` | the same | the same | `UInt16`, `Int32`, `Int32`, as in NumPy. |
+| `i32 + f32` | the same | `i32 + f32` | `SFloat`; NumPy gives float64. |
+| `f.reshape(1, 256) + f.reshape(256, 1)` | the same | `f.reshape(1, 256) + f.reshape(256, 1)` | Shape `[256, 256]`. |
+
+## Reductions
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `a.sum()` | `a.sum()` | `a.sum` | Over every element. A Float for `SFloat`; an exact Integer for the integer dtypes. No `axis` yet. |
+| `a.mean()` | `a.mean()` | `a.mean` | A Float. No `axis` yet. |
+
+## Spectral
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `np.fft.fft(x)` for real `x` | `cp.fft.fft(x)` | `x.rfft` | One-dimensional `SFloat` of a power-of-two length. Returns all `n` bins as a `GPU::SComplex`, where `np.fft.rfft` returns `n/2 + 1`. |
+| `np.abs(np.fft.fft(x))[:k]` | the same with `cp` | `x.rfft.magnitude(k)` | `k` defaults to `n / 2`. |
+| `np.abs(np.fft.fft(x))[:k] ** 2` | the same with `cp` | `x.power_spectrum(k)` | |
+| `np.fft.fft2`, `np.fft.ifft2` | `cp.fft.fft2`, `cp.fft.ifft2` | not yet | `rfft` raises `GPU::ShapeError` on a two-dimensional array. |

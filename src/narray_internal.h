@@ -24,16 +24,23 @@
 
 /* ---- Built-in pipelines ----
  *
- * Three buffers (a, b, c): element-wise binary ops.
- * Two buffers (a, b):      scalar ops, reduction, and the FFT's real->complex
- *                          and complex->real passes.
- * One buffer (a):          the in-place FFT butterfly pass.
+ * The four element-wise pipelines are one shader (shader/elementwise.comp)
+ * built once per output dtype. They come first and in the order of
+ * gpu_rt_dtype, so the pipeline that writes `dtype` is
+ * PIPE_ELEMENTWISE_F32 + dtype. Each binds three buffers (a, b, c) and does
+ * c = a (op) b, a (op) scalar, or a copy (cast, reshape, slicing).
+ *
+ * Two buffers (a, b): reduction, and the FFT's real->complex and
+ *                     complex->real passes.
+ * One buffer (a):     the in-place FFT butterfly pass.
  */
 typedef enum {
-  PIPE_ADD = 0, PIPE_SUB, PIPE_MUL, PIPE_DIV,  /* 3: c = a (op) b   */
-  PIPE_SCALE,                                  /* 2: b = a * scalar */
-  PIPE_ADDS,                                   /* 2: b = a + scalar */
-  PIPE_SUM,                                    /* 2: partial sums   */
+  PIPE_ELEMENTWISE_F32 = 0,                    /* 3: writes float32 */
+  PIPE_ELEMENTWISE_U8,                         /* 3: writes packed uint8  */
+  PIPE_ELEMENTWISE_U16,                        /* 3: writes packed uint16 */
+  PIPE_ELEMENTWISE_I32,                        /* 3: writes int32 */
+  PIPE_SUM,                                    /* 2: float partial sums   */
+  PIPE_SUM_INT,                                /* 2: 64-bit integer partial sums */
   PIPE_FFT_BITREV,                             /* 2: real -> bit-reversed complex */
   PIPE_CMAG,                                   /* 2: complex -> magnitude / power */
   PIPE_FFT_STAGE,                              /* 1: in-place butterfly pass */
@@ -72,9 +79,10 @@ void narray_destroy_pipelines(mrb_state *mrb);
 
 const char *gpu_pipe_name(PipeId pipe_id);
 
-/* Record one dispatch of a built-in pipeline into the runtime's batch,
- * labelled with the pipeline's name. */
-void dispatch_compute(mrb_state *mrb, PipeId pipe_id,
+/* Record one dispatch of a built-in pipeline into the runtime's batch.
+ * `label` names the operation for GPU.profile and error messages ("add",
+ * "cast", "slice", ...); NULL means the pipeline's name. */
+void dispatch_compute(mrb_state *mrb, PipeId pipe_id, const char *label,
                       gpu_rt_buffer **bufs, int num_buffers,
                       const void *push_data, uint32_t push_size,
                       uint32_t group_x, uint32_t group_y, uint32_t group_z);

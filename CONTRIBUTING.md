@@ -57,7 +57,7 @@ The GLSL sources are `shader/*.comp`. After editing one, or adding one, write
 the headers again and commit the `.comp` and its header together:
 
 ```sh
-make -C shader     # shader/<name>.comp -> src/shader/<name>_spv.h
+make -C shader     # shader/*.comp -> src/shader/<name>_spv.h
 ```
 
 - Use **glslang 16.6.0** (`glslangValidator --version` prints
@@ -72,8 +72,12 @@ make -C shader     # shader/<name>.comp -> src/shader/<name>_spv.h
   `GLSLANG_SHA256` in `.github/workflows/ci.yml`, run `make -C shader` with
   that version, and commit the workflow and every header in one commit.
 - Until the header is written again, the build keeps using the old shader.
-- A new shader also needs an entry in `src/gpu_pipelines.c` (its `#include`,
-  its layout and its name) and in `PipeId` in `src/narray_internal.h`.
+- A new shader also needs a rule in `shader/Makefile`, an entry in
+  `src/gpu_pipelines.c` (its `#include`, its layout and its name) and one in
+  `PipeId` in `src/narray_internal.h`.
+- A shader can have several builds, each with a `-D` define and a header of
+  its own: `elementwise.comp` has one per output dtype, and `sum.comp` has
+  `sum` and `sum_int`. `shader/Makefile` lists them.
 
 ## Tests
 
