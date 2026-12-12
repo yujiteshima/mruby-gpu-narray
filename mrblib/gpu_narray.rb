@@ -1,6 +1,7 @@
 # Ruby-side sugar for GPU::NArray and its dtype classes.
 #
-# The heavy lifting (allocation, transfer, arithmetic, reduction) is in C. Here we add the conveniences that are easier and
+# The heavy lifting (allocation, transfer, arithmetic, reduction, cast,
+# reshape, slicing) is in C. Here we add the conveniences that are easier and
 # clearer to express in Ruby: mean, a Numo-like #inspect, and the
 # zeros/ones/[] constructors.
 #
@@ -109,6 +110,17 @@ module GPU
     def mean
       raise NoMethodError,
             "#{self.class}#mean is not defined; use #magnitude or #power_spectrum"
+    end
+
+    # A spectrum is one-dimensional, and its buffer holds interleaved floats,
+    # so the inherited reshape and slicing would cut it at the wrong places.
+    # Two-dimensional complex arrays come with fft2.
+    def reshape(*)
+      raise NoMethodError, "#{self.class}#reshape is not defined yet"
+    end
+
+    def [](*)
+      raise NoMethodError, "#{self.class}#[] is not defined yet; use #to_a"
     end
 
     private

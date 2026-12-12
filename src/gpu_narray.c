@@ -7,8 +7,8 @@
  *   GPU::SComplex -- the one-dimensional spectrum that #rfft returns
  *
  * The data always lives in a GPU buffer (a gpu_rt_buffer of mruby-gpu-runtime).
- * It is copied to the host only on #to_a / #head and friends. Arithmetic
- * runs as compute dispatches.
+ * It is copied to the host only on #to_a / #head and friends. Arithmetic,
+ * cast, reshape and slicing run as compute dispatches.
  *
  * Buffers, pipelines, dispatch and the GPU module's device and batch functions
  * (GPU.info, GPU.sync, GPU.pending, GPU.sync_mode) come from
@@ -17,6 +17,7 @@
  */
 #include "narray_internal.h"
 #include <mruby/numeric.h>
+#include <mruby/range.h>
 
 /* ---- lazy initialization ----
  * The first operation that needs the GPU starts it and creates the built-in
@@ -430,7 +431,7 @@ static mrb_value narray_fill(mrb_state *mrb, mrb_value self) {
  * that is what broadcasting and slicing are.
  * ========================================================================= */
 
-enum { OP_ADD = 0, OP_SUB, OP_MUL, OP_DIV };
+enum { OP_ADD = 0, OP_SUB, OP_MUL, OP_DIV, OP_COPY };
 enum { FLAG_A_DIRECT = 1, FLAG_B_DIRECT = 2, FLAG_B_SCALAR = 4 };
 
 /* The push-constant block of elementwise.comp. */
@@ -587,6 +588,141 @@ static mrb_value narray_div(mrb_state *mrb, mrb_value self) { return binop(mrb, 
  * every integer operation: -GPU::UInt8[1] is [255]. */
 static mrb_value narray_neg(mrb_state *mrb, mrb_value self) {
   return binop_scalar(mrb, self, mrb_fixnum_value(-1), OP_MUL, "neg");
+}
+
+/* A copy of `a` with the given class, dtype and shape, converted on the GPU.
+ * With `push` NULL the elements are taken in order (reshape). */
+static mrb_value copy_dispatch(mrb_state *mrb, gpu_rt_buffer *a, struct RClass *klass,
+                               gpu_rt_dtype dtype, uint32_t ndim, const uint32_t *shape,
+                               ElementwisePush *push, const char *label) {
+  ElementwisePush direct = { .flags = FLAG_A_DIRECT };
+  if (!push) push = &direct;
+  push->op = OP_COPY;
+  mrb_value result = narray_create(mrb, klass, dtype, ndim, shape);
+  push_out_shape(push, ndim, shape);
+  elementwise_dispatch(mrb, a, NULL, gpu_rt_buffer_get(mrb, result), push, label);
+  return result;
+}
+
+/* #reshape(2, 3), #reshape([2, 3]) -> a new array with the same elements in
+ * row-major order (a copy on the GPU, not a view). One extent may be nil
+ * (Numo) or -1 (NumPy), and is then inferred. */
+static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
+  const mrb_value *argv; mrb_int argc;
+  mrb_get_args(mrb, "*", &argv, &argc);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  uint32_t shape[GPU_RT_MAX_DIMS];
+  int infer;
+  uint32_t ndim = shape_from_args(mrb, argv, argc, shape, &infer);
+  uint32_t n = narray_len(mrb, a);
+
+  uint64_t known = 1;
+  for (uint32_t d = 0; d < ndim; d++) if ((int)d != infer) known *= shape[d];
+  mrb_bool fits;
+  if (infer >= 0) {
+    fits = known != 0 && n % known == 0;
+    if (fits) shape[infer] = (uint32_t)(n / known);
+  } else {
+    fits = known == n;
+  }
+  if (!fits) {
+    /* Show the request as it was written, with -1 for the inferred extent. */
+    mrb_value want = mrb_str_new_lit(mrb, "[");
+    for (uint32_t d = 0; d < ndim; d++) {
+      if (d > 0) mrb_str_cat_lit(mrb, want, ", ");
+      mrb_str_concat(mrb, want, mrb_fixnum_value((int)d == infer ? -1 : (mrb_int)shape[d]));
+    }
+    mrb_str_cat_lit(mrb, want, "]");
+    mrb_raisef(mrb, shape_error(mrb), "cannot reshape an array of shape %v (%i elements) into %v",
+               buffer_shape_str(mrb, a), (mrb_int)n, want);
+  }
+  return copy_dispatch(mrb, a, mrb_obj_class(mrb, self), gpu_rt_buffer_dtype(mrb, a),
+                       ndim, shape, NULL, "reshape");
+}
+
+/* #[] with one index per dimension. An index is an Integer (negative counts
+ * from the end; it drops the dimension, as in Numo), a Range (`a..b`,
+ * `a...b`, `a..`, `..b`; negative ends count from the end) or `true` (the
+ * whole dimension, as in Numo).
+ *
+ *   img[112...368, 192...448]  -> a new [256, 256] array, copied on the GPU
+ *   img[3, true]               -> row 3, a one-dimensional array
+ *   img[3, 4]                  -> the element, read on the host
+ *
+ * An index outside the dimension raises IndexError. */
+static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
+  const mrb_value *argv; mrb_int argc;
+  mrb_get_args(mrb, "*", &argv, &argc);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  uint32_t shape[GPU_RT_MAX_DIMS], ndim = gpu_rt_buffer_ndim(mrb, a);
+  gpu_rt_buffer_shape(mrb, a, shape);
+  if ((uint64_t)argc != ndim) {
+    mrb_raisef(mrb, E_INDEX_ERROR,
+      "an array of shape %v takes %i indices, one per dimension, got %i",
+      shape_str(mrb, ndim, shape), (mrb_int)ndim, argc);
+  }
+
+  uint32_t stride[GPU_RT_MAX_DIMS], s = 1;
+  for (uint32_t d = ndim; d-- > 0;) { stride[d] = s; s *= shape[d]; }
+
+  uint32_t out_shape[GPU_RT_MAX_DIMS], out_stride[GPU_RT_MAX_DIMS], out_ndim = 0;
+  uint64_t offset = 0;
+  for (uint32_t d = 0; d < ndim; d++) {
+    mrb_value ix = argv[d];
+    mrb_int ext = (mrb_int)shape[d], beg, end;
+    if (mrb_integer_p(ix)) {
+      beg = mrb_integer(ix);
+      if (beg < 0) beg += ext;
+      if (beg < 0 || beg >= ext) {
+        mrb_raisef(mrb, E_INDEX_ERROR, "index %v is out of range for dimension %i of shape %v",
+                   ix, (mrb_int)d, shape_str(mrb, ndim, shape));
+      }
+      offset += (uint64_t)beg * stride[d];
+      continue;                                   /* the dimension is dropped */
+    } else if (mrb_true_p(ix)) {
+      beg = 0; end = ext;
+    } else if (mrb_range_p(ix)) {
+      struct RRange *r = mrb_range_ptr(mrb, ix);
+      mrb_value rb = RANGE_BEG(r), re = RANGE_END(r);
+      if ((!mrb_nil_p(rb) && !mrb_integer_p(rb)) || (!mrb_nil_p(re) && !mrb_integer_p(re))) {
+        mrb_raisef(mrb, E_TYPE_ERROR, "a Range index needs Integer ends, got %v", ix);
+      }
+      beg = mrb_nil_p(rb) ? 0 : mrb_integer(rb);
+      if (beg < 0) beg += ext;
+      if (mrb_nil_p(re)) {
+        end = ext;
+      } else {
+        end = mrb_integer(re);
+        if (end < 0) end += ext;
+        if (end >= 0 && !RANGE_EXCL(r)) end++;    /* `end` is exclusive from here */
+      }
+      if (beg < 0 || beg > ext || end < 0 || end > ext) {
+        mrb_raisef(mrb, E_INDEX_ERROR, "range %v is out of range for dimension %i of shape %v",
+                   ix, (mrb_int)d, shape_str(mrb, ndim, shape));
+      }
+      if (end < beg) end = beg;                   /* an empty range */
+    } else {
+      mrb_raisef(mrb, E_TYPE_ERROR, "an index must be an Integer, a Range or true, got %C",
+                 mrb_obj_class(mrb, ix));
+      return mrb_nil_value(); /* unreachable */
+    }
+    offset += (uint64_t)beg * stride[d];
+    out_shape[out_ndim] = (uint32_t)(end - beg);
+    out_stride[out_ndim] = stride[d];
+    out_ndim++;
+  }
+
+  if (out_ndim == 0) {                            /* every index is an Integer: one element */
+    const void *m = gpu_rt_buffer_map(mrb, a);
+    mrb_value v = elem_get(mrb, gpu_rt_buffer_dtype(mrb, a), m, (uint32_t)offset);
+    gpu_rt_buffer_unmap(mrb, a);
+    return v;
+  }
+
+  ElementwisePush push = { .aoff = (uint32_t)offset };
+  for (uint32_t d = 0; d < out_ndim; d++) push.astr[4 - out_ndim + d] = out_stride[d];
+  return copy_dispatch(mrb, a, mrb_obj_class(mrb, self), gpu_rt_buffer_dtype(mrb, a),
+                       out_ndim, out_shape, &push, "slice");
 }
 
 /* #sum -> the sum of every element: a Float for float32, an Integer for the
@@ -767,6 +903,8 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "shape",   narray_shape,   MRB_ARGS_NONE());
   mrb_define_method(mrb, narray, "seq",     narray_seq,     MRB_ARGS_OPT(2));
   mrb_define_method(mrb, narray, "fill",    narray_fill,    MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "reshape", narray_reshape, MRB_ARGS_ANY());
+  mrb_define_method(mrb, narray, "[]",      narray_aref,    MRB_ARGS_ANY());
   mrb_define_method(mrb, narray, "+",       narray_add,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "-",       narray_sub,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "*",       narray_mul,     MRB_ARGS_REQ(1));
