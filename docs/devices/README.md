@@ -7,8 +7,8 @@ mruby-gpu-runtime makes of them, and what the gems do where one is missing
 ([#9](https://github.com/yujiteshima/mruby-gpu-narray/issues/9)). It will move to
 mruby-gpu-runtime, with the tools that make it.
 
-In short: every device recorded so far has all four features, and the runtime turns
-each of them on. They differ in the details. V3D's subgroups have no `arithmetic` or
+In short: every device recorded so far has all four features, and the runtime reports
+each of them as usable. They differ in the details. V3D's subgroups have no `arithmetic` or
 `clustered` operations, so no `subgroupAdd`. Only the Apple M6 reports a memory budget
 smaller than its heap. MoltenVK reports Vulkan 1.1 to the runtime.
 
@@ -142,10 +142,11 @@ missing, Ubuntu's `glslang-tools` package provides it.
 
 The lavapipe rows come from the workflow
 [`vulkan-features.yml`](../../.github/workflows/vulkan-features.yml), which runs these
-steps on the two runners of CI, with the packages CI installs. It runs when the probe
-changes in a pull request. To record again, for example after the runners' Mesa has
-changed, run it by hand (Actions, Vulkan features, Run workflow), and copy its
-artifacts `lavapipe-x86_64` and `lavapipe-aarch64` into the folders of the same names.
+steps on the two runners of CI, with the packages CI installs. It runs in a pull
+request that changes the probe, at each push to it. To record again, for example after
+the runners' Mesa has changed, run it by hand (Actions, Vulkan features, Run workflow),
+and copy its artifacts `lavapipe-x86_64` and `lavapipe-aarch64` into the folders of the
+same names.
 
 The rows here were recorded so:
 

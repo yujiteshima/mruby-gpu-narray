@@ -4,7 +4,8 @@
 # tools/vulkan_features.sh. Its three files are kept as an artifact for each
 # runner; copy them into docs/devices/lavapipe-<arch>/ to update a row.
 #
-# It runs when the probe or this file changes in a pull request, and by hand
+# It runs in a pull request that changes the probe or this file, at each push
+# to it (GitHub matches the paths against the whole pull request), and by hand
 # (Actions > Vulkan features > Run workflow), for example after the runners'
 # Mesa has changed. ci.yml is left as it is, since it is a copy of
 # mruby-gpu-runtime's template.
