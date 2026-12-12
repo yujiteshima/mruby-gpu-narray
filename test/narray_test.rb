@@ -430,9 +430,10 @@ scopy = s45[0..0, true]
 s45.fill(0)
 assert_ints("a slice is a copy, not a view", [[0, 1, 2, 3, 4]], scopy.to_a)
 s45.seq
-assert_raise("a range past the end -> IndexError", IndexError) { s45[0..4, true] }
-assert_raise("a range that starts past the end -> IndexError", IndexError) { s45[true, 6..] }
-assert_raise("a range below -extent -> IndexError", IndexError) { s45[-5..1, true] }
+assert_raise("a range past the end -> RangeError", RangeError) { s45[0..4, true] }
+assert_raise("a range that starts past the end -> RangeError", RangeError) { s45[true, 6..] }
+assert_raise("a range below -extent -> RangeError", RangeError) { s45[-5..1, true] }
+assert_raise("a range that ends below -extent -> RangeError", RangeError) { s45[0..-6, true] }
 assert_raise("an Integer past the end -> IndexError", IndexError) { s45[4, 0] }
 assert_raise("an Integer below -extent -> IndexError", IndexError) { s45[0, -6] }
 assert_raise("too few indices -> IndexError", IndexError) { s45[1] }

@@ -671,7 +671,8 @@ static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
  *   img[3, true]               -> row 3, a one-dimensional array
  *   img[3, 4]                  -> the element, read on the host
  *
- * An index outside the dimension raises IndexError. */
+ * Outside the dimension, an Integer raises IndexError and a Range raises
+ * RangeError, as in Numo. A Range may be empty. */
 static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
   const mrb_value *argv; mrb_int argc;
   mrb_get_args(mrb, "*", &argv, &argc);
@@ -719,7 +720,7 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
         if (end >= 0 && !RANGE_EXCL(r)) end++;    /* `end` is exclusive from here */
       }
       if (beg < 0 || beg > ext || end < 0 || end > ext) {
-        mrb_raisef(mrb, E_INDEX_ERROR, "range %v is out of range for dimension %i of shape %v",
+        mrb_raisef(mrb, E_RANGE_ERROR, "range %v is out of range for dimension %i of shape %v",
                    ix, (mrb_int)d, shape_str(mrb, ndim, shape));
       }
       if (end < beg) end = beg;                   /* an empty range */
