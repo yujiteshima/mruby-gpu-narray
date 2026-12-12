@@ -92,7 +92,7 @@ Each issue that adds an API adds its rows here.
 | `np.abs(np.fft.fft(x))[:k] ** 2` | the same with `cp` | `x.power_spectrum(k)` | |
 | `np.fft.fft2(img)` | `cp.fft.fft2(img)` | `img.fft2` | A real (`SFloat`) or complex `[rows, cols]` array with power-of-two extents; any other shape raises `GPU::ShapeError`. The full spectrum, not scaled, as a `GPU::SComplex`. Within 1e-5 of NumPy relative to the RMS of the spectrum (README, "Tolerance"). No `s`, `axes` or `norm`. |
 | `np.fft.ifft2(spec)` | `cp.fft.ifft2(spec)` | `spec.ifft2` | Scaled by 1 / (rows · cols), as in NumPy. Returns a `GPU::SComplex`, also for a real input. |
-| `np.fft.ifft2(np.fft.fft2(img) * mask).real` | the same with `cp` | `(img.fft2 * mask).ifft2.real` | Example 1. 36 dispatches in one batch for 256 × 256. |
+| `np.fft.ifft2(np.fft.fft2(img) * mask).real` | the same with `cp` | `(img.fft2 * mask).ifft2.real` | Example 1. 20 dispatches in one batch for 256 × 256. |
 | `np.fft.fftfreq(n, d)` | `cp.fft.fftfreq(n, d)` | `GPU.fftfreq(n, d)` or `GPU::SFloat.fftfreq(n, d)` | A `GPU::SFloat`: float32, where NumPy gives float64. `d` defaults to 1.0. |
 | `np.fft.fftfreq(256).reshape(256, 1)` | the same with `cp` | `GPU.fftfreq(256).reshape(256, 1)` | |
 | `np.fft.fft`, `np.fft.ifft` on complex input, `np.fft.rfft2`, `np.fft.fftshift` | the same with `cp` | not yet | |

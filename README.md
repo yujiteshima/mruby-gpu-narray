@@ -427,38 +427,69 @@ to one partial, and the host adds the partials: floats in double precision, and
 integers as 64-bit partials, so an integer sum is exact.
 
 `rfft`, `fft2` and `ifft2` are one radix-2 Cooley–Tukey transform, in place in the
-result's buffer, and `1 + log2(rows) + log2(cols)` dispatches in one batch: 17 for
-256 × 256, and `1 + log2(n)` for `rfft`.
+result's buffer, with two passes in each dispatch:
+`1 + ⌈log2(rows) / 2⌉ + ⌈log2(cols) / 2⌉` dispatches in one batch, 9 for 256 × 256, and
+`1 + ⌈log2(n) / 2⌉` for `rfft`.
 
 1. `fft_bitrev` copies the real or complex input into the result in bit-reversed
    order, so the butterflies afterwards run in natural order and in place. In two
    dimensions it reverses the row index and the column index in the same dispatch.
    An inverse transform gets its 1 / (rows · cols) here.
-2. `fft_stage` runs once per pass with a doubling half-size `h = 1, 2, … n/2`, over
-   many lines at once. A line is a row (its points are 1 element apart) or a column
-   (its points are `cols` elements apart), so the row passes and then the column
-   passes work on the same buffer, with no transpose and no copy between them. Each
-   invocation owns one butterfly of one line, and a pass's pairs partition the buffer
-   exactly — so the in-place writes don't race, and the memory barrier recorded after
-   each pass orders it before the next.
-3. The twiddle factors are read from a table, `exp(-2πik/N)` for `k < N/2`, that the
-   host computes in double precision; an inverse transform conjugates them. So the
-   result does not depend on how exact the device's `sin` and `cos` are. The largest
-   table made so far is kept and serves shorter transforms too, so a loop over frames
-   of one size writes it once.
+2. `fft_stage4` does two butterfly passes in one dispatch, with half-sizes `h` and
+   `2h`, over every line at once: each invocation reads four elements, does both
+   passes on them with the arithmetic of two separate passes, and writes them.
+   `fft_stage` does one pass, the last of an odd number. A line is a row (its points
+   are 1 element apart) or a column (its points are `cols` elements apart), so the
+   row passes and then the column passes work on the same buffer, with no transpose
+   and no copy between them. The groups of a pass partition the buffer exactly — so
+   the in-place writes don't race, and the memory barrier recorded after each
+   dispatch orders it before the next.
+3. The twiddle factors are read from a table that the host computes in double
+   precision; an inverse transform conjugates them. So the result does not depend on
+   how exact the device's `sin` and `cos` are. The table holds the factors of each
+   pass next to each other (`exp(-2πij / 2h)` at entry `h - 1 + j`), so a longer
+   table begins with every shorter one: the largest made so far is kept and serves
+   shorter transforms too, and a loop over frames of one size writes it once.
 4. `cmag` reduces a one-dimensional spectrum to a real `GPU::SFloat` of magnitudes or
    powers.
 
-Both shaders use shifts and masks where they would divide: every size is a power of
-two. The dispatches of a transform are labelled `rfft`, `fft2` or `ifft2`.
+The shaders use shifts and masks where they would divide or multiply an index (every
+size is a power of two), and have no branch but the bounds test. The dispatches of a
+transform are labelled `rfft`, `fft2` or `ifft2`.
 
-| Apple M6 (MoltenVK), 256 × 256, `GPU.profile` | dispatches | GPU time |
-|---|---|---|
-| `fft2` | 17 | 0.10 to 0.27 ms |
-| `ifft2` | 17 | 0.09 to 0.27 ms |
-| `(img.fft2 * mask).ifft2.real`, read back | 36, one batch, one wait | 0.2 to 0.6 ms; 0.9 to 1.3 ms in all |
+**The order of memory.** Every invocation of these shaders works on the elements next
+to its neighbour's: invocation `t` of a pass owns the `t`-th group of elements in the
+order of the buffer, whether the lines are rows or columns, and the bit reversal
+writes in order and reads from the reversed index. On V3D (Raspberry Pi 5) that
+decides the speed. With one invocation per butterfly of one column, each walking down
+its own column a row away from the next, a column pass of 256 × 256 took 4.4 ms where
+a row pass took 0.16 ms; in the order of memory both take 0.15 ms. The number of
+instructions was never the cost here (56 for a pass then, 53 now, 88 for two passes),
+and a dispatch of two passes takes the same time as one of one pass, which is why
+they go two at a time.
 
-The GPU time is from timestamp queries and varies from run to run by that much.
+GPU time from `GPU.profile` (timestamp queries), the fastest of 15 runs, before
+(one pass per dispatch, one invocation per butterfly of a line) and now:
+
+| Raspberry Pi 5, V3D 7.1.10.2, Mesa 25.2.8 | dispatches | before | now |
+|---|---|---|---|
+| `fft2`, 256 × 256 | 17 → 9 | 37.6 ms | 1.56 ms |
+| `ifft2`, 256 × 256 | 17 → 9 | 38.0 ms | 1.57 ms |
+| `(img.fft2 * mask).ifft2.real` | 36 → 20, one batch | 78.2 ms | 6.01 ms (`fft2` 1.59, `mul` 1.99, `ifft2` 1.58, `real` 0.86) |
+| `rfft`, 65,536 points | 17 → 9 | 7.54 ms (6.46 ms before `fft2` was added) | 2.10 ms |
+| `rfft`, 256 points | 9 → 5 | 0.29 ms | 0.16 ms |
+
+| Apple M6, MoltenVK | dispatches | before | now |
+|---|---|---|---|
+| `fft2`, 256 × 256 | 17 → 9 | 0.25 ms | 0.08 ms |
+| `ifft2`, 256 × 256 | 17 → 9 | 0.26 ms | 0.08 ms |
+| `(img.fft2 * mask).ifft2.real` | 36 → 20, one batch | 0.55 ms | 0.20 ms |
+| `rfft`, 65,536 points | 17 → 9 | 0.18 ms | 0.09 ms |
+| `rfft`, 256 points | 9 → 5 | 0.045 ms | 0.026 ms |
+
+On the Pi a pass costs about 2 µs per 1,024 points plus 25 µs, so `fft2` of
+1,024 × 1,024 takes 26 ms. The bit reversal of one long line still reads far apart:
+it is a third of `rfft` at 65,536 points (0.7 of 2.1 ms) and more beyond that.
 
 ### Deferred submission
 
@@ -485,7 +516,7 @@ The sync points, where the batch is flushed:
 
 A buffer whose Ruby object is collected while a queued dispatch still references it
 is kept until that batch has run, then freed. `rfft` benefits without changes: its
-`1 + log2(n)` passes are one submit.
+dispatches are one submit.
 
 `GPU.sync_mode = :eager` restores a submit and a wait after every dispatch — the
 behaviour this library had before batching, kept so the two can be measured

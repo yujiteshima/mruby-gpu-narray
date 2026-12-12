@@ -789,7 +789,7 @@ wave = (0...N2).map { |y| (0...N2).map { |x| 10.0 + Math.cos(2 * PI * (3 * x + 5
 gwave = GPU::SFloat.cast(wave)
 GPU.sync
 wspec = gwave.fft2
-assert_true("fft2 of 256 x 256 is 17 dispatches in one batch", GPU.pending == 17, "pending = #{GPU.pending}")
+assert_true("fft2 of 256 x 256 is 9 dispatches in one batch", GPU.pending == 9, "pending = #{GPU.pending}")
 assert_eq("its shape", [N2, N2], wspec.shape)
 wrows = wspec.to_a
 assert_near("the constant lands in bin [0, 0]", 10.0 * N2 * N2, wrows[0][0][0], 1.0)
@@ -811,7 +811,7 @@ r2 = (fy * fy + fx * fx).to_a                 # GPU.fuse will build the mask on 
 mask1 = GPU::SFloat.cast(r2.map { |row| row.map { |v| v < 0.1 * 0.1 ? 1.0 : 0.0 } })
 GPU.sync
 out1 = (img1.fft2 * mask1).ifft2.real
-assert_true("Example 1 is 36 dispatches in one batch", GPU.pending == 36, "pending = #{GPU.pending}")
+assert_true("Example 1 is 20 dispatches in one batch", GPU.pending == 20, "pending = #{GPU.pending}")
 assert_true("its result is an SFloat [256, 256]", out1.class == GPU::SFloat && out1.shape == [N2, N2], out1.inspect)
 expected1 = (0...N2).map { |y| (0...N2).map { |x| 100.0 + 50.0 * Math.cos(2 * PI * 4 * x / N2) } }
 assert_close("Example 1 keeps the slow wave and drops the fast one", out1.to_a, expected1, 1)
@@ -846,8 +846,8 @@ assert_true("the mask keeps a disc of radius 0.1 around frequency 0", kept > 190
 GPU.sync                                       # reading the mask ran the batch; count from zero
 img_g = frame_f[112...368, 192...448]
 out_g = (img_g.fft2 * low_g).ifft2.real
-assert_true("the example is slice, fft2, mul, ifft2 and real: 37 dispatches in one batch",
-            GPU.pending == 37, "pending = #{GPU.pending}")
+assert_true("the example is slice, fft2, mul, ifft2 and real: 21 dispatches in one batch",
+            GPU.pending == 21, "pending = #{GPU.pending}")
 assert_true("its result is an SFloat [256, 256]", out_g.class == GPU::SFloat && out_g.shape == [N2, N2], out_g.inspect)
 expected_g = (112...368).map { |y| (192...448).map { |x| slow.call(x, y) } }
 assert_close("the example drops the high frequencies of the crop", out_g.to_a, expected_g, 1)
@@ -856,7 +856,62 @@ assert_near("and leaves the low ones as they were", slow.call(192 + 17, 112 + 20
 if GPU.respond_to?(:profile)
   prof2 = GPU.profile { (GPU::SFloat.new(4, 8).seq.fft2 * 2).ifft2.real.to_a; GPU::SFloat.new(8).seq.rfft.to_a }
   assert_eq("the transforms are labelled with their operation",
-            ["fft2"] * 6 + ["mul"] + ["ifft2"] * 6 + ["real"] + ["rfft"] * 4, prof2.dispatches.map { |d| d[:label] })
+            ["fft2"] * 4 + ["mul"] + ["ifft2"] * 4 + ["real"] + ["rfft"] * 3, prof2.dispatches.map { |d| d[:label] })
+end
+
+# The passes go two at a time, with one alone at the end of an odd count
+# (mruby-gpu-narray#29). Every count of passes from 0 to 6, along the rows
+# and along the columns, against a transform done on the host in double
+# precision; and one dispatch for the copy plus one for each two passes.
+def host_dft2(rows)
+  nr = rows.size; nc = rows[0].size
+  (0...nr).map do |u|
+    (0...nc).map do |v|
+      re = 0.0; im = 0.0
+      (0...nr).each do |y|
+        (0...nc).each do |x|
+          ang = -2 * PI * (u * y / nr.to_f + v * x / nc.to_f)
+          re += rows[y][x] * Math.cos(ang); im += rows[y][x] * Math.sin(ang)
+        end
+      end
+      [re, im]
+    end
+  end
+end
+def rel_err(got, want)
+  g = got.flatten; w = want.flatten
+  num = 0.0; den = 0.0
+  g.each_index { |i| num += (g[i] - w[i])**2; den += w[i]**2 }
+  Math.sqrt(num / den)
+end
+[[1, 1], [1, 2], [2, 1], [2, 2], [1, 8], [8, 1], [4, 2], [2, 32], [32, 2], [8, 16], [64, 1], [1, 64], [16, 8]].each do |nr, nc|
+  rows = (0...nr).map { |y| (0...nc).map { |x| ((y * 7 + x * 13 + 3) % 17) / 4.0 - 1.5 } }
+  g = GPU::SFloat.cast(rows)
+  GPU.sync
+  spec = g.fft2
+  l2r = Math.log2(nr).round; l2c = Math.log2(nc).round
+  want_dispatches = 1 + (l2r + 1) / 2 + (l2c + 1) / 2
+  assert_true("fft2 of #{nr} x #{nc} is #{want_dispatches} dispatches", GPU.pending == want_dispatches, "pending = #{GPU.pending}")
+  e = rel_err(spec.to_a, host_dft2(rows))
+  assert_true("fft2 of #{nr} x #{nc} matches the host's transform", e < FFT_TOL, "relative error #{e}")
+  e = rel_err(spec.ifft2.real.to_a, rows)
+  assert_true("ifft2 of it gives #{nr} x #{nc} back", e < FFT_TOL, "relative error #{e}")
+end
+# A long one-dimensional transform, after shorter ones: the table of twiddle
+# factors grows, and the short transforms that follow read its beginning.
+[2048, 8, 4096, 2].each do |n|
+  tone = (0...n).map { |i| 1.0 + (n > 2 ? Math.cos(2 * PI * 5 * i / n) : 0.0) + (n > 16 ? Math.sin(2 * PI * 9 * i / n) : 0.0) }
+  bins = GPU::SFloat.cast(tone).rfft.to_a
+  want = (0...n).map { [0.0, 0.0] }
+  want[0] = [n.to_f, 0.0]
+  if n > 2
+    want[5 % n][0] += n / 2.0; want[(n - 5) % n][0] += n / 2.0
+  end
+  if n > 16
+    want[9][1] -= n / 2.0; want[n - 9][1] += n / 2.0
+  end
+  e = rel_err(bins, want)
+  assert_true("rfft of #{n} points finds its tones", e < FFT_TOL, "relative error #{e}")
 end
 
 # ---- fft2 errors ----

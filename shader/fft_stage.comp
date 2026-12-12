@@ -4,25 +4,33 @@
 // (interleaved re, im), run in place, on many lines at once. See
 // gpu_narray.c (fft_dispatch).
 //
-// A line is one one-dimensional transform of n points: point p of line l is
-// complex element l * line_step + p * point_step of x[]. So the same shader
-// does every row of a two-dimensional array (point_step 1, line_step cols)
-// and every column (point_step cols, line_step 1), and a one-dimensional
-// transform is one line.
+// A pass pairs complex element e of x[] with element e + s, for every e
+// whose bit log2(s) is 0. The distance s is h * step, where h is the
+// half-size of this pass's sub-transform (1, 2, 4, ... n/2) and step is the
+// distance between two points of a line: 1 for the rows of a two-dimensional
+// array (and for a one-dimensional transform), the row length for its
+// columns. So the same shader does every row at once, and every column.
 //
-// `h` is the half-size of this pass's sub-transform and doubles each pass:
-// 1, 2, 4, ... n/2. Each invocation owns one butterfly of one line, i.e. one
-// pair (i0, i1). Across a pass those pairs partition the buffer exactly, so
-// the in-place writes never race within a dispatch, and the memory barrier
-// that the runtime records after each dispatch orders the passes.
+// Invocation t owns the t-th such pair in the order of memory: e is t with a
+// zero bit put in at position log2(s). Neighbouring invocations therefore
+// read and write neighbouring elements, in two streams s apart, whatever the
+// direction of the lines. This matters on V3D: when each invocation of a
+// column pass walked down its own column, a row length away from the next
+// invocation's, a pass took 27 times as long (mruby-gpu-narray#29).
+//
+// Across a pass the pairs partition the buffer exactly, so the in-place
+// writes never race within a dispatch, and the memory barrier that the
+// runtime records after each dispatch orders the passes.
 //
 // The twiddle factors come from a table that the host computes in double
-// precision: tw[k] = exp(-2 pi i k / N) for k < N / 2, interleaved, where N
-// is the longest line of the transform. The result then does not depend on
-// the device's sin and cos. An inverse transform conjugates them (pc.sign is
-// -1).
+// precision, so the result does not depend on the device's sin and cos. The
+// table holds the factors of each pass next to each other: entry (h - 1) + j
+// is exp(-2 pi i j / (2 h)), for j < h. An inverse transform conjugates them
+// (pc.sign is -1).
 //
-// n and h are powers of two, so shifts and masks replace division.
+// Every size is a power of two, so there is no division and no
+// multiplication of indices, only shifts and masks, and no branch but the
+// bounds test.
 
 layout(local_size_x = 256) in;
 
@@ -30,30 +38,24 @@ layout(set = 0, binding = 0) buffer BufX { float x[]; };
 layout(set = 0, binding = 1) readonly buffer BufTw { float tw[]; };
 
 layout(push_constant) uniform PushConstants {
-    uint  count;        // butterflies in this pass: lines * n / 2
-    uint  log2n;        // n is the points of one line; n >= 2
-    uint  log2h;
-    uint  point_step;
-    uint  line_step;
-    uint  tw_shift;     // butterfly j of a sub-transform uses tw[j << tw_shift]
+    uint  count;        // pairs in this pass: half the points of the array
+    uint  log2s;        // s = h * step, the distance between the two of a pair
+    uint  log2step;
+    uint  hmask;        // h - 1
     float sign;         // 1: forward, -1: inverse
 } pc;
 
 void main() {
-    uint tid = gl_GlobalInvocationID.x;
-    if (tid >= pc.count) {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.count) {
         return;
     }
 
-    uint h    = 1u << pc.log2h;
-    uint line = tid >> (pc.log2n - 1u);
-    uint t    = tid & ((1u << (pc.log2n - 1u)) - 1u);   // which butterfly of the line
-    uint k    = t >> pc.log2h;                          // which sub-transform
-    uint j    = t & (h - 1u);                           // position inside it
-    uint i0   = line * pc.line_step + ((k << (pc.log2h + 1u)) + j) * pc.point_step;
-    uint i1   = i0 + h * pc.point_step;
+    uint low = t & ((1u << pc.log2s) - 1u);
+    uint i0  = (((t >> pc.log2s) << 1u) << pc.log2s) + low;
+    uint i1  = i0 + (1u << pc.log2s);
 
-    uint ti = j << pc.tw_shift;
+    uint ti = pc.hmask + ((i0 >> pc.log2step) & pc.hmask);
     vec2 w  = vec2(tw[2u * ti], pc.sign * tw[2u * ti + 1u]);
 
     vec2 a = vec2(x[2u * i0], x[2u * i0 + 1u]);
