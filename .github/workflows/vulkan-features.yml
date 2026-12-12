@@ -1,0 +1,84 @@
+# Records what lavapipe offers mruby-gpu as CI runs it: the lavapipe rows of
+# docs/devices/README.md. On the two runners of ci.yml, it installs Mesa and
+# Vulkan as ci.yml does, builds mruby with this checkout, and runs
+# tools/vulkan_features.sh. Its three files are kept as an artifact for each
+# runner; copy them into docs/devices/lavapipe-<arch>/ to update a row.
+#
+# It runs when the probe or this file changes in a pull request, and by hand
+# (Actions > Vulkan features > Run workflow), for example after the runners'
+# Mesa has changed. ci.yml is left as it is, since it is a copy of
+# mruby-gpu-runtime's template.
+name: Vulkan features
+
+on:
+  pull_request:
+    paths:
+      - tools/vulkan_features.*
+      - .github/workflows/vulkan-features.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lavapipe:
+    name: lavapipe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      # The branch's own commit rather than the merge with main that a pull
+      # request checks out by default, so that system.txt names a commit of
+      # the branch.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install the toolchain and Mesa lavapipe, as ci.yml does
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison ruby rake \
+            mesa-vulkan-drivers libvulkan-dev glslang-tools vulkan-tools
+          echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> "$GITHUB_ENV"
+          dpkg-query -W mesa-vulkan-drivers vulkan-tools glslang-tools
+
+      - name: Build mruby 4.0.0
+        # As ci.yml does: this checkout by path, and mruby-gpu-runtime from
+        # GitHub (main), by this gem's dependency.
+        run: |
+          git clone --quiet --depth 1 --branch 4.0.0 https://github.com/mruby/mruby.git "$RUNNER_TEMP/mruby"
+          {
+            echo "MRuby::Build.new do |conf|"
+            echo "  toolchain :gcc"
+            echo "  conf.gembox 'default'"
+            echo "  conf.gem '$GITHUB_WORKSPACE'"
+            echo "end"
+          } > "$RUNNER_TEMP/build_config.rb"
+          cd "$RUNNER_TEMP/mruby"
+          MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+
+      - name: Record the device
+        run: |
+          dir="$RUNNER_TEMP/lavapipe-$(uname -m)"
+          MRUBY="$RUNNER_TEMP/mruby/build/host/bin/mruby" \
+            RUNTIME_DIR="$RUNNER_TEMP/mruby/build/repos/host/mruby-gpu-runtime" \
+            tools/vulkan_features.sh "$dir"
+          echo "RECORD_DIR=$dir" >> "$GITHUB_ENV"
+          echo "RECORD_NAME=lavapipe-$(uname -m)" >> "$GITHUB_ENV"
+          {
+            echo '```'
+            cat "$dir/system.txt"
+            echo
+            cat "$dir/probe.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.RECORD_NAME }}
+          path: ${{ env.RECORD_DIR }}
+          if-no-files-found: error
