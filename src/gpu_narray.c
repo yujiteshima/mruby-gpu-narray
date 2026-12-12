@@ -4,7 +4,9 @@
  *   GPU::NArray  -- abstract base (holds all shared methods)
  *   GPU::SFloat, GPU::UInt8, GPU::UInt16, GPU::Int32
  *                -- one per dtype of the runtime, 1 to 4 dimensions
- *   GPU::SComplex -- the one-dimensional spectrum that #rfft returns
+ *   GPU::SComplex -- complex float32, 1 to 3 dimensions: what #rfft and
+ *                    #fft2 return. A float32 buffer with a last dimension
+ *                    of 2 (re, im)
  *
  * The data always lives in a GPU buffer (a gpu_rt_buffer of mruby-gpu-runtime).
  * It is copied to the host only on #to_a / #head and friends. Arithmetic,
@@ -18,6 +20,7 @@
 #include "narray_internal.h"
 #include <mruby/numeric.h>
 #include <mruby/range.h>
+#include <math.h>
 
 /* ---- lazy initialization ----
  * The first operation that needs the GPU starts it and creates the built-in
@@ -120,24 +123,77 @@ static uint32_t narray_len(mrb_state *mrb, gpu_rt_buffer *buf) {
   return (uint32_t)n;
 }
 
+/* The number of elements of a shape, leaving out dimension `skip` (-1 for
+ * none): 0 if an extent is 0, whatever the others are and in whatever order,
+ * as in the runtime; else the product, or TOO_MANY once it passes what an
+ * array can hold. So the product never overflows. */
+#define TOO_MANY ((uint64_t)UINT32_MAX + 1)
+static uint64_t shape_count(uint32_t ndim, const uint32_t *shape, int skip) {
+  uint64_t count = 1;
+  for (uint32_t d = 0; d < ndim; d++) {
+    if ((int)d != skip && shape[d] == 0) return 0;
+  }
+  for (uint32_t d = 0; d < ndim; d++) {
+    if ((int)d == skip) continue;
+    count *= shape[d];
+    if (count > (uint64_t)UINT32_MAX) return TOO_MANY;
+  }
+  return count;
+}
+
 /* A new array of `klass`, with undefined contents. The buffer is wrapped
  * before this returns, so the GC owns it whatever raises next. */
 static mrb_value narray_create(mrb_state *mrb, struct RClass *klass, gpu_rt_dtype dtype,
                                uint32_t ndim, const uint32_t *shape) {
   gpu_rt_buffer_desc desc = { .usage = GPU_RT_BUFFER_STORAGE, .dtype = dtype, .ndim = ndim };
-  /* Element counts are uint32_t on the GPU side. */
-  uint64_t count = 1;
-  for (uint32_t d = 0; d < ndim; d++) {
-    desc.shape[d] = shape[d];
-    count *= shape[d];
-    if (count > (uint64_t)UINT32_MAX) {
-      mrb_raisef(mrb, E_ARGUMENT_ERROR, "an array of shape %v exceeds the maximum of %i elements",
-                 shape_str(mrb, ndim, shape), (mrb_int)UINT32_MAX);
-    }
+  /* Element counts are uint32_t on the GPU side. An array with an extent of
+   * 0 has no elements, however large its other extents are. */
+  if (shape_count(ndim, shape, -1) == TOO_MANY) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "an array of shape %v exceeds the maximum of %i elements",
+               shape_str(mrb, ndim, shape), (mrb_int)UINT32_MAX);
   }
+  for (uint32_t d = 0; d < ndim; d++) desc.shape[d] = shape[d];
   ensure_initialized(mrb);
   gpu_rt_buffer *buf = gpu_rt_buffer_create(mrb, gpu_rt_context_get(mrb), &desc);
   return gpu_rt_buffer_wrap(mrb, klass, buf);
+}
+
+/* An Integer too large for mrb_int. With mruby-bigint (in the default
+ * gembox) 2**64 is such an Integer, and mrb_integer_p() is false for it. The
+ * rules for Integers hold for these too, so every place that takes a number
+ * asks this as well. Without mruby-bigint there is no such object. */
+static mrb_bool big_integer_p(mrb_state *mrb, mrb_value v) {
+  return !mrb_integer_p(v) && !mrb_float_p(v) && mrb_obj_is_kind_of(mrb, v, mrb->integer_class);
+}
+
+/* A number as a double. A big Integer goes through its own to_f, since the
+ * C API has no public way to read one. */
+static double number_to_double(mrb_state *mrb, mrb_value v) {
+  if (big_integer_p(mrb, v)) v = mrb_funcall_argv(mrb, v, mrb_intern_lit(mrb, "to_f"), 0, NULL);
+  return (double)mrb_as_float(mrb, v);
+}
+
+/* The low 32 bits of a big Integer, as an Integer that mrb_int holds: what
+ * wrapping around keeps. Taken 16 bits at a time with Ruby's % and /, which
+ * round toward negative infinity, so a negative value gives its two's
+ * complement, and so that 32-bit mrb_int builds work too. */
+static mrb_value big_integer_low_bits(mrb_state *mrb, mrb_value v) {
+  mrb_value k = mrb_fixnum_value(65536);
+  mrb_value lo = mrb_funcall_argv(mrb, v, mrb_intern_lit(mrb, "%"), 1, &k);
+  mrb_value hi = mrb_funcall_argv(mrb, v, mrb_intern_lit(mrb, "/"), 1, &k);
+  hi = mrb_funcall_argv(mrb, hi, mrb_intern_lit(mrb, "%"), 1, &k);
+  uint32_t bits = ((uint32_t)mrb_integer(hi) << 16) | (uint32_t)mrb_integer(lo);
+  return mrb_int_value(mrb, (mrb_int)(int32_t)bits);
+}
+
+/* The value that a number has as an element of `dtype`, in a form that
+ * elem_set can store without raising. Only a big Integer changes: it becomes
+ * its low 32 bits in an integer array (an Integer wraps around), and a Float
+ * in a float32 array. */
+static mrb_value element_value(mrb_state *mrb, gpu_rt_dtype dtype, mrb_value v) {
+  if (!big_integer_p(mrb, v)) return v;
+  if (dtype == GPU_RT_DTYPE_FLOAT32) return mrb_float_value(mrb, (mrb_float)number_to_double(mrb, v));
+  return big_integer_low_bits(mrb, v);
 }
 
 /* Read a shape from method arguments: Integers, or one Array of Integers.
@@ -160,6 +216,9 @@ static uint32_t shape_from_args(mrb_state *mrb, const mrb_value *argv, mrb_int a
       *infer = (int)d;
       shape[d] = 0;
       continue;
+    }
+    if (big_integer_p(mrb, argv[d])) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "array size %v is outside 0 .. %i", argv[d], (mrb_int)UINT32_MAX);
     }
     if (!mrb_integer_p(argv[d])) {
       mrb_raisef(mrb, E_TYPE_ERROR, "an extent must be an Integer, got %C", mrb_obj_class(mrb, argv[d]));
@@ -184,7 +243,7 @@ static uint32_t shape_from_args(mrb_state *mrb, const mrb_value *argv, mrb_int a
  * ========================================================================= */
 
 static void check_number(mrb_state *mrb, mrb_value v) {
-  if (!mrb_integer_p(v) && !mrb_float_p(v)) {
+  if (!mrb_integer_p(v) && !mrb_float_p(v) && !big_integer_p(mrb, v)) {
     mrb_raisef(mrb, E_TYPE_ERROR, "an element must be an Integer or a Float, got %C",
                mrb_obj_class(mrb, v));
   }
@@ -197,7 +256,7 @@ static int64_t double_to_int(double f, double lo, double hi) {
   return (int64_t)f;
 }
 
-/* Does not raise: `v` has passed check_number. */
+/* Does not raise: `v` has passed check_number and element_value. */
 static void elem_set(gpu_rt_dtype dtype, void *m, uint32_t i, mrb_value v) {
   mrb_bool is_int = mrb_integer_p(v);
   int64_t iv = is_int ? (int64_t)mrb_integer(v) : 0;
@@ -243,11 +302,12 @@ static mrb_value narray_s_new(mrb_state *mrb, mrb_value self) {
 }
 
 /* Walk a nested Array whose shape is `shape`. Checks that every level has
- * the extent of its dimension and that the leaves are numbers; with `m` not
- * NULL it also stores them, in row-major order from *pos, and then nothing
- * can raise. */
+ * the extent of its dimension and that the leaves are numbers, and sets
+ * *big if one of them is a big Integer; with `m` not NULL it stores them
+ * instead, in row-major order from *pos, and then nothing can raise. */
 static void nested_walk(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t ndim,
-                        const uint32_t *shape, gpu_rt_dtype dtype, void *m, uint32_t *pos) {
+                        const uint32_t *shape, gpu_rt_dtype dtype, void *m, uint32_t *pos,
+                        mrb_bool *big) {
   if (!m && (!mrb_array_p(ary) || (uint64_t)RARRAY_LEN(ary) != shape[dim])) {
     mrb_raisef(mrb, shape_error(mrb),
       "the nested Array is not rectangular: expected shape %v", shape_str(mrb, ndim, shape));
@@ -255,7 +315,7 @@ static void nested_walk(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t nd
   for (uint32_t i = 0; i < shape[dim]; i++) {
     mrb_value e = RARRAY_PTR(ary)[i];
     if (dim + 1 < ndim) {
-      nested_walk(mrb, e, dim + 1, ndim, shape, dtype, m, pos);
+      nested_walk(mrb, e, dim + 1, ndim, shape, dtype, m, pos, big);
     } else if (m) {
       elem_set(dtype, m, (*pos)++, e);
     } else if (mrb_array_p(e)) {
@@ -263,12 +323,32 @@ static void nested_walk(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t nd
         "the nested Array is not rectangular, or has more than %d dimensions", GPU_RT_MAX_DIMS);
     } else {
       check_number(mrb, e);
+      if (big_integer_p(mrb, e)) *big = TRUE;
     }
   }
 }
 
+/* A copy of a nested Array that nested_walk has checked, with every leaf as
+ * element_value gives it. Only made when a leaf is a big Integer. */
+static mrb_value nested_element_values(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t ndim,
+                                       gpu_rt_dtype dtype) {
+  mrb_int len = RARRAY_LEN(ary);
+  mrb_value copy = mrb_ary_new_capa(mrb, len);
+  int ai = mrb_gc_arena_save(mrb);
+  for (mrb_int i = 0; i < len; i++) {
+    mrb_value e = RARRAY_PTR(ary)[i];
+    mrb_ary_push(mrb, copy, dim + 1 < ndim ? nested_element_values(mrb, e, dim + 1, ndim, dtype)
+                                           : element_value(mrb, dtype, e));
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return copy;
+}
+
 static mrb_value cast_from_array(mrb_state *mrb, struct RClass *klass, mrb_value ary) {
-  gpu_rt_dtype dtype = class_dtype(mrb, klass);
+  /* GPU::SComplex.cast([[re, im], ...]): the nested Array that #to_a gives,
+   * with each element as a pair. It is the float32 buffer as it is. */
+  mrb_bool complex_out = klass == gpu_class(mrb, "SComplex");
+  gpu_rt_dtype dtype = complex_out ? GPU_RT_DTYPE_FLOAT32 : class_dtype(mrb, klass);
   /* The shape is read along the first element of each level. */
   uint32_t shape[GPU_RT_MAX_DIMS], ndim = 0;
   mrb_value level = ary;
@@ -277,14 +357,20 @@ static mrb_value cast_from_array(mrb_state *mrb, struct RClass *klass, mrb_value
     if (RARRAY_LEN(level) == 0) break;
     level = RARRAY_PTR(level)[0];
   }
+  if (complex_out && (ndim < 2 || shape[ndim - 1] != 2)) {
+    mrb_raise(mrb, shape_error(mrb),
+      "GPU::SComplex.cast expects every element as [re, im], nested like #to_a");
+  }
   uint32_t pos = 0;
-  nested_walk(mrb, ary, 0, ndim, shape, dtype, NULL, &pos);   /* raises before anything is mapped */
+  mrb_bool big = FALSE;
+  nested_walk(mrb, ary, 0, ndim, shape, dtype, NULL, &pos, &big);   /* raises before anything is mapped */
+  if (big) ary = nested_element_values(mrb, ary, 0, ndim, dtype);
 
   mrb_value result = narray_create(mrb, klass, dtype, ndim, shape);
   gpu_rt_buffer *buf = gpu_rt_buffer_get(mrb, result);
   if (narray_len(mrb, buf) > 0) {
     void *m = gpu_rt_buffer_map(mrb, buf);
-    nested_walk(mrb, ary, 0, ndim, shape, dtype, m, &pos);
+    nested_walk(mrb, ary, 0, ndim, shape, dtype, m, &pos, &big);
     gpu_rt_buffer_unmap(mrb, buf);
   }
   return result;
@@ -394,8 +480,19 @@ static mrb_value narray_seq(mrb_state *mrb, mrb_value self) {
   gpu_rt_dtype dtype = gpu_rt_buffer_dtype(mrb, buf);
   uint32_t n = narray_len(mrb, buf);
   if (n == 0) return self;
+  /* Everything that can raise comes before the mapping. Integers on an
+   * integer array are added modulo 2**32, so the low bits of a big one do. */
+  mrb_bool integers = dtype != GPU_RT_DTYPE_FLOAT32 && !mrb_float_p(start) && !mrb_float_p(step);
+  double fs = 0.0, fd = 0.0;
+  if (integers) {
+    start = element_value(mrb, dtype, start);
+    step  = element_value(mrb, dtype, step);
+  } else {
+    fs = number_to_double(mrb, start);
+    fd = number_to_double(mrb, step);
+  }
   void *m = gpu_rt_buffer_map(mrb, buf);
-  if (dtype != GPU_RT_DTYPE_FLOAT32 && mrb_integer_p(start) && mrb_integer_p(step)) {
+  if (integers) {
     uint64_t s = (uint64_t)mrb_integer(start), d = (uint64_t)mrb_integer(step);
     switch (dtype) {
       case GPU_RT_DTYPE_UINT8:  for (uint32_t i = 0; i < n; i++) ((uint8_t *)m)[i]  = (uint8_t)(s + d * i);  break;
@@ -403,9 +500,8 @@ static mrb_value narray_seq(mrb_state *mrb, mrb_value self) {
       default:                  for (uint32_t i = 0; i < n; i++) ((uint32_t *)m)[i] = (uint32_t)(s + d * i); break;
     }
   } else {
-    double s = mrb_as_float(mrb, start), d = mrb_as_float(mrb, step);
     for (uint32_t i = 0; i < n; i++) {
-      double v = s + d * (double)i;
+      double v = fs + fd * (double)i;
       if (dtype == GPU_RT_DTYPE_FLOAT32) ((float *)m)[i] = (float)v;
       else elem_set(dtype, m, i, mrb_float_value(mrb, (mrb_float)v));
     }
@@ -423,6 +519,7 @@ static mrb_value narray_fill(mrb_state *mrb, mrb_value self) {
   gpu_rt_dtype dtype = gpu_rt_buffer_dtype(mrb, buf);
   uint32_t n = narray_len(mrb, buf);
   if (n == 0) return self;
+  v = element_value(mrb, dtype, v);
   void *m = gpu_rt_buffer_map(mrb, buf);
   elem_set(dtype, m, 0, v);
   size_t es = gpu_rt_dtype_size(mrb, dtype);
@@ -546,6 +643,26 @@ static gpu_rt_dtype promote(gpu_rt_dtype a, gpu_rt_dtype b) {
   return rank[a] >= rank[b] ? a : b;
 }
 
+/* What complex arrays cannot do yet. */
+static void complex_unsupported(mrb_state *mrb, const char *left, uint32_t op,
+                                const char *right) {
+  static const char *const sym[] = { "+", "-", "*", "/" };
+  mrb_raisef(mrb, E_TYPE_ERROR,
+    "%s %s %s is not supported yet: complex arrays add and subtract each other, and "
+    "multiply and divide by real arrays and numbers (mruby-gpu-narray#15 adds the rest)",
+    left, sym[op], right);
+}
+
+/* The shape of a real operand next to a complex one: S becomes S + [1]. */
+static void append_unit_dim(mrb_state *mrb, uint32_t *ndim, uint32_t shape[GPU_RT_MAX_DIMS]) {
+  if (*ndim >= GPU_RT_MAX_DIMS) {
+    mrb_raisef(mrb, shape_error(mrb),
+      "an array of %d dimensions cannot be combined with a complex array, which has at most %d",
+      GPU_RT_MAX_DIMS, GPU_RT_MAX_DIMS - 1);
+  }
+  shape[(*ndim)++] = 1;
+}
+
 /* c = a (op) b between two arrays, broadcast by NumPy's rules. */
 static mrb_value binop_nn(mrb_state *mrb, mrb_value self, mrb_value other, uint32_t op,
                           const char *label) {
@@ -556,6 +673,21 @@ static mrb_value binop_nn(mrb_state *mrb, mrb_value self, mrb_value other, uint3
   gpu_rt_buffer_shape(mrb, a, as);
   gpu_rt_buffer_shape(mrb, b, bs);
 
+  /* A complex array of shape S is a float32 buffer of shape S + [2]. Two of
+   * them add and subtract as they are. A real array multiplies or divides
+   * both parts, which is broadcasting once its shape is S + [1]. Everything
+   * else needs complex arithmetic, which is not written yet. */
+  mrb_bool ac = is_scomplex(mrb, self), bc = is_scomplex(mrb, other);
+  if (ac && bc) {
+    if (op != OP_ADD && op != OP_SUB) complex_unsupported(mrb, "a complex array", op, "a complex array");
+  } else if (ac) {
+    if (op != OP_MUL && op != OP_DIV) complex_unsupported(mrb, "a complex array", op, "a real array");
+    append_unit_dim(mrb, &bn, bs);
+  } else if (bc) {
+    if (op != OP_MUL) complex_unsupported(mrb, "a real array", op, "a complex array");
+    append_unit_dim(mrb, &an, as);
+  }
+
   /* Shapes are aligned at their last dimension. Two extents fit when they
    * are equal or one of them is 1. */
   uint32_t on = an > bn ? an : bn;
@@ -563,8 +695,9 @@ static mrb_value binop_nn(mrb_state *mrb, mrb_value self, mrb_value other, uint3
     uint32_t ea = k <= an ? as[an - k] : 1;
     uint32_t eb = k <= bn ? bs[bn - k] : 1;
     if (ea != eb && ea != 1 && eb != 1) {
+      /* The shapes as the caller sees them: without the part dimension. */
       mrb_raisef(mrb, shape_error(mrb), "shapes %v and %v do not broadcast (%s)",
-                 shape_str(mrb, an, as), shape_str(mrb, bn, bs), label);
+                 shape_str(mrb, an - (ac || bc), as), shape_str(mrb, bn - (ac || bc), bs), label);
     }
     os[on - k] = ea == 1 ? eb : ea;
   }
@@ -573,7 +706,8 @@ static mrb_value binop_nn(mrb_state *mrb, mrb_value self, mrb_value other, uint3
   gpu_rt_dtype out = promote(adt, bdt);
   /* The class of the operand that already has the result's dtype, so that a
    * subclass (and GPU::SComplex) keeps its class. */
-  struct RClass *klass = out == adt ? mrb_obj_class(mrb, self)
+  struct RClass *klass = ac ? mrb_obj_class(mrb, self) : bc ? mrb_obj_class(mrb, other)
+                       : out == adt ? mrb_obj_class(mrb, self)
                        : out == bdt ? mrb_obj_class(mrb, other) : dtype_class(mrb, out);
   mrb_value result = narray_create(mrb, klass, out, on, os);
   gpu_rt_buffer *c = gpu_rt_buffer_get(mrb, result);
@@ -597,18 +731,23 @@ static mrb_value binop_scalar(mrb_state *mrb, mrb_value self, mrb_value scalar, 
                               const char *label) {
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
   gpu_rt_dtype adt = gpu_rt_buffer_dtype(mrb, a);
+  /* A real number scales both parts of a complex array; adding it to both
+   * would be wrong. */
+  if (is_scomplex(mrb, self) && op != OP_MUL && op != OP_DIV) {
+    complex_unsupported(mrb, "a complex array", op, "a number");
+  }
   ElementwisePush push = {0};
   gpu_rt_dtype out = adt;
 
-  if (adt != GPU_RT_DTYPE_FLOAT32 && mrb_integer_p(scalar)) {
+  if (adt != GPU_RT_DTYPE_FLOAT32 && !mrb_float_p(scalar)) {
     /* Integer arithmetic runs in 32 bits and the store keeps the low bits. */
-    mrb_int v = mrb_integer(scalar);
-    if ((int64_t)v < INT32_MIN || (int64_t)v > INT32_MAX) {
-      mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %i does not fit in 32 bits", v);
+    mrb_int v = big_integer_p(mrb, scalar) ? 0 : mrb_integer(scalar);
+    if (big_integer_p(mrb, scalar) || (int64_t)v < INT32_MIN || (int64_t)v > INT32_MAX) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %v does not fit in 32 bits", scalar);
     }
     push.scalar = (uint32_t)(int32_t)v;
   } else {
-    float f = (float)mrb_as_float(mrb, scalar);
+    float f = (float)number_to_double(mrb, scalar);
     memcpy(&push.scalar, &f, sizeof(f));
     out = GPU_RT_DTYPE_FLOAT32;
   }
@@ -627,7 +766,9 @@ static mrb_value binop(mrb_state *mrb, mrb_value self, uint32_t op, const char *
   mrb_value o;
   mrb_get_args(mrb, "o", &o);
   if (gpu_rt_buffer_check(mrb, o)) return binop_nn(mrb, self, o, op, label);
-  if (mrb_integer_p(o) || mrb_float_p(o)) return binop_scalar(mrb, self, o, op, label);
+  if (mrb_integer_p(o) || mrb_float_p(o) || big_integer_p(mrb, o)) {
+    return binop_scalar(mrb, self, o, op, label);
+  }
   mrb_raisef(mrb, E_TYPE_ERROR,
     "GPU::NArray#%s expects an NArray or a Numeric on the right "
     "(write `narray %s scalar`, not `scalar %s narray`); got %s",
@@ -686,11 +827,10 @@ static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
   uint32_t ndim = shape_from_args(mrb, argv, argc, shape, &infer);
   uint32_t n = narray_len(mrb, a);
 
-  uint64_t known = 1;
-  for (uint32_t d = 0; d < ndim; d++) if ((int)d != infer) known *= shape[d];
+  uint64_t known = shape_count(ndim, shape, infer);   /* TOO_MANY never equals or divides n */
   mrb_bool fits;
   if (infer >= 0) {
-    fits = known != 0 && n % known == 0;
+    fits = known != 0 && known != TOO_MANY && n % known == 0;
     if (fits) shape[infer] = (uint32_t)(n / known);
   } else {
     fits = known == n;
@@ -720,7 +860,8 @@ static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
  *   img[3, 4]                  -> the element, read on the host
  *
  * Outside the dimension, an Integer raises IndexError and a Range raises
- * RangeError, as in Numo. A Range may be empty. */
+ * RangeError, as in Numo. A Range may be empty, and `0..-1` and `..-1` are
+ * the whole dimension also when it is empty. */
 static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
   const mrb_value *argv; mrb_int argc;
   mrb_get_args(mrb, "*", &argv, &argc);
@@ -741,7 +882,10 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
   for (uint32_t d = 0; d < ndim; d++) {
     mrb_value ix = argv[d];
     mrb_int ext = (mrb_int)shape[d], beg, end;
-    if (mrb_integer_p(ix)) {
+    if (big_integer_p(mrb, ix)) {                 /* too large for any dimension */
+      mrb_raisef(mrb, E_INDEX_ERROR, "index %v is out of range for dimension %i of shape %v",
+                 ix, (mrb_int)d, shape_str(mrb, ndim, shape));
+    } else if (mrb_integer_p(ix)) {
       beg = mrb_integer(ix);
       if (beg < 0) beg += ext;
       if (beg < 0 || beg >= ext) {
@@ -755,6 +899,10 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
     } else if (mrb_range_p(ix)) {
       struct RRange *r = mrb_range_ptr(mrb, ix);
       mrb_value rb = RANGE_BEG(r), re = RANGE_END(r);
+      if (big_integer_p(mrb, rb) || big_integer_p(mrb, re)) {
+        mrb_raisef(mrb, E_RANGE_ERROR, "range %v is out of range for dimension %i of shape %v",
+                   ix, (mrb_int)d, shape_str(mrb, ndim, shape));
+      }
       if ((!mrb_nil_p(rb) && !mrb_integer_p(rb)) || (!mrb_nil_p(re) && !mrb_integer_p(re))) {
         mrb_raisef(mrb, E_TYPE_ERROR, "a Range index needs Integer ends, got %v", ix);
       }
@@ -765,7 +913,13 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
       } else {
         end = mrb_integer(re);
         if (end < 0) end += ext;
-        if (end >= 0 && !RANGE_EXCL(r)) end++;    /* `end` is exclusive from here */
+        /* `end` is exclusive from here. An inclusive end at or past the
+         * extent is out of range as it is; adding 1 to the largest Integer
+         * would overflow, so it becomes extent + 1, which the test below
+         * refuses all the same. An inclusive end may be one before the
+         * dimension (-extent - 1 as written): the range is then empty, which
+         * is what `0..-1` means on an empty dimension. */
+        if (end >= -1 && !RANGE_EXCL(r)) end = end < ext ? end + 1 : ext + 1;
       }
       if (beg < 0 || beg > ext || end < 0 || end > ext) {
         mrb_raisef(mrb, E_RANGE_ERROR, "range %v is out of range for dimension %i of shape %v",
@@ -840,56 +994,183 @@ static mrb_value narray_sum(mrb_state *mrb, mrb_value self) {
 }
 
 /* =========================================================================
- * Spectral transform (runs on GPU)
+ * Complex arrays and spectral transforms (run on the GPU)
  *
- * Radix-2 Cooley-Tukey. A length-k complex spectrum lives in a buffer of
- * 2k floats, interleaved (re, im) -- that is what GPU::SComplex wraps.
+ * A complex array of shape S is a float32 buffer of shape S + [2]: (re, im)
+ * interleaved, wrapped in GPU::SComplex. Other gems see an ordinary float32
+ * buffer. The transforms are radix-2 Cooley-Tukey.
  * ========================================================================= */
 
-/* #rfft -> GPU::SComplex, the n-point DFT of this real array.
- *
- * Dispatches once to permute real -> complex into bit-reversed order, then
- * once per butterfly pass (log2(n) of them). The passes are recorded into the
- * same batch with a memory barrier between them, so the whole transform is
- * one submit. Nothing is copied to the host. */
-static mrb_value narray_rfft(mrb_state *mrb, mrb_value self) {
-  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
-  if (gpu_rt_buffer_ndim(mrb, a) != 1) {
-    mrb_raisef(mrb, shape_error(mrb),
-      "rfft works on one-dimensional arrays, got shape %v; "
-      "fft2 for two-dimensional arrays comes later (mruby-gpu-narray#14)",
-      buffer_shape_str(mrb, a));
+static uint32_t log2_exact(uint32_t n) {
+  uint32_t l = 0;
+  while ((1u << l) < n) l++;
+  return l;
+}
+
+/* The twiddle factors of a transform whose longest line has n points:
+ * exp(-2 pi i k / n) for k < n / 2, interleaved, computed in double precision
+ * on the host. The largest table made so far is kept on the GPU module and
+ * serves every shorter transform too (it is read with a larger step), so a
+ * program that transforms one size over and over writes it once. */
+static gpu_rt_buffer *fft_twiddles(mrb_state *mrb, uint32_t n, uint32_t *log2_table) {
+  mrb_value gpu = mrb_obj_value(mrb_module_get(mrb, "GPU"));
+  mrb_sym key = mrb_intern_lit(mrb, "__narray_fft_twiddles");
+  mrb_value table = mrb_iv_get(mrb, gpu, key);
+  if (!mrb_nil_p(table)) {
+    gpu_rt_buffer *t = gpu_rt_buffer_get(mrb, table);
+    uint32_t have = narray_len(mrb, t);          /* 2 floats per entry, n / 2 entries */
+    if (have >= n) {
+      *log2_table = log2_exact(have);
+      return t;
+    }
   }
-  uint32_t n = narray_len(mrb, a);
-  if (n < 2 || (n & (n - 1)) != 0) {
-    mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
-      "rfft needs a power-of-two length >= 2, got %d", (int)n);
+  uint32_t floats = n < 2 ? 2 : n;
+  table = narray_create(mrb, gpu_class(mrb, "SFloat"), GPU_RT_DTYPE_FLOAT32, 1, &floats);
+  gpu_rt_buffer *t = gpu_rt_buffer_get(mrb, table);
+  float *m = (float *)gpu_rt_buffer_map(mrb, t);
+  for (uint32_t k = 0; k < floats / 2; k++) {
+    double ang = -6.283185307179586476925286766559 * (double)k / (double)floats;
+    m[2 * k]     = (float)cos(ang);
+    m[2 * k + 1] = (float)sin(ang);
+  }
+  gpu_rt_buffer_unmap(mrb, t);
+  mrb_iv_set(mrb, gpu, key, table);
+  *log2_table = log2_exact(floats);
+  return t;
+}
+
+/* The push-constant blocks of fft_bitrev.comp and fft_stage.comp. */
+typedef struct { uint32_t log2cols, log2rows, complex_in; float scale; } FftBitrevPush;
+typedef struct {
+  uint32_t count, log2n, log2h, point_step, line_step, tw_shift;
+  float sign;
+} FftStagePush;
+
+/* The transform of `self`, a real (GPU::SFloat) or complex array, over its
+ * one dimension (`dims` 1) or its two (`dims` 2) -> GPU::SComplex.
+ *
+ * One dispatch copies the input into the result in bit-reversed order (both
+ * indices at once in two dimensions), scaled by 1 / points for an inverse
+ * transform. Then every row is transformed in place, log2(cols) passes that
+ * each cover all the rows, and then every column, log2(rows) passes. So a
+ * transform is 1 + log2(rows) + log2(cols) dispatches, all recorded into the
+ * same batch: one submit, and nothing is copied to the host. Every dispatch
+ * is labelled with the operation. */
+static mrb_value fft_dispatch(mrb_state *mrb, mrb_value self, uint32_t dims, mrb_bool inverse,
+                              const char *label) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_bool complex_in = is_scomplex(mrb, self);
+  uint32_t shape[GPU_RT_MAX_DIMS], ndim = gpu_rt_buffer_ndim(mrb, a);
+  gpu_rt_buffer_shape(mrb, a, shape);
+  if (complex_in) ndim--;                        /* without the part dimension */
+  if (ndim != dims) {
+    mrb_raisef(mrb, shape_error(mrb), "%s works on %s arrays, got shape %v%s",
+               label, dims == 1 ? "one-dimensional" : "two-dimensional", shape_str(mrb, ndim, shape),
+               dims == 1 && ndim == 2 ? "; use fft2 for a two-dimensional array" : "");
+  }
+  uint32_t rows = dims == 2 ? shape[0] : 1, cols = shape[dims - 1];
+  uint32_t least = dims == 1 ? 2 : 1;            /* rfft has always refused one point */
+  if (rows < 1 || cols < least || (rows & (rows - 1)) != 0 || (cols & (cols - 1)) != 0) {
+    mrb_raisef(mrb, shape_error(mrb),
+      dims == 1 ? "%s needs a power-of-two length >= 2, got shape %v"
+                : "%s needs power-of-two extents, got shape %v",
+      label, shape_str(mrb, ndim, shape));
   }
   ensure_pipeline(mrb, PIPE_FFT_BITREV);
   ensure_pipeline(mrb, PIPE_FFT_STAGE);
+  uint32_t log2rows = log2_exact(rows), log2cols = log2_exact(cols);
 
-  uint32_t log2n = 0;
-  while ((1u << log2n) < n) log2n++;
-
-  /* Wrapped up front: each of the log2(n) dispatches below can raise, and the
-   * GC can only free a buffer it owns. */
-  uint32_t floats = 2 * n;
-  mrb_value result = narray_create(mrb, gpu_class(mrb, "SComplex"), GPU_RT_DTYPE_FLOAT32, 1, &floats);
+  /* Wrapped up front: each dispatch below can raise, and the GC can only
+   * free a buffer it owns. */
+  shape[ndim] = 2;
+  mrb_value result = narray_create(mrb, gpu_class(mrb, "SComplex"), GPU_RT_DTYPE_FLOAT32, ndim + 1, shape);
   gpu_rt_buffer *x = gpu_rt_buffer_get(mrb, result);
+  uint32_t points = rows * cols;
+
+  uint32_t log2table;
+  gpu_rt_buffer *tw = fft_twiddles(mrb, rows > cols ? rows : cols, &log2table);
 
   gpu_rt_buffer *bitrev_bufs[2] = {a, x};
-  struct { uint32_t n, log2n; } bitrev_push = {n, log2n};
-  dispatch_compute(mrb, PIPE_FFT_BITREV, NULL, bitrev_bufs, 2,
-                   &bitrev_push, sizeof(bitrev_push), (n + 255) / 256, 1, 1);
+  FftBitrevPush bitrev = {
+    .log2cols = log2cols, .log2rows = log2rows, .complex_in = complex_in,
+    .scale = inverse ? (float)(1.0 / (double)points) : 1.0f,
+  };
+  dispatch_compute(mrb, PIPE_FFT_BITREV, label, bitrev_bufs, 2, &bitrev, sizeof(bitrev),
+                   (points + 255) / 256, 1, 1);
 
-  gpu_rt_buffer *stage_bufs[1] = {x};
-  uint32_t groups = (n / 2 + 255) / 256;
-  for (uint32_t h = 1; h < n; h <<= 1) {
-    struct { uint32_t n, h; } stage_push = {n, h};
-    dispatch_compute(mrb, PIPE_FFT_STAGE, NULL, stage_bufs, 1,
-                     &stage_push, sizeof(stage_push), groups, 1, 1);
+  gpu_rt_buffer *stage_bufs[2] = {x, tw};
+  uint32_t groups = (points / 2 + 255) / 256;
+  FftStagePush stage = { .count = points / 2, .sign = inverse ? -1.0f : 1.0f };
+  /* Rows first: a point is one element on, a line is one row down. */
+  stage.log2n = log2cols; stage.point_step = 1; stage.line_step = cols;
+  for (stage.log2h = 0; stage.log2h < log2cols; stage.log2h++) {
+    stage.tw_shift = log2table - 1 - stage.log2h;
+    dispatch_compute(mrb, PIPE_FFT_STAGE, label, stage_bufs, 2, &stage, sizeof(stage), groups, 1, 1);
   }
+  /* Then columns: a point is one row down, a line is one element on. */
+  stage.log2n = log2rows; stage.point_step = cols; stage.line_step = 1;
+  for (stage.log2h = 0; stage.log2h < log2rows; stage.log2h++) {
+    stage.tw_shift = log2table - 1 - stage.log2h;
+    dispatch_compute(mrb, PIPE_FFT_STAGE, label, stage_bufs, 2, &stage, sizeof(stage), groups, 1, 1);
+  }
+  return result;
+}
 
+/* SFloat#rfft -> GPU::SComplex, the n-point DFT of this real array: all n
+ * bins. 1 + log2(n) dispatches. */
+static mrb_value narray_rfft(mrb_state *mrb, mrb_value self) {
+  return fft_dispatch(mrb, self, 1, FALSE, "rfft");
+}
+
+/* #fft2 -> GPU::SComplex, the two-dimensional DFT of a real or complex
+ * [rows, cols] array, like numpy.fft.fft2: the full spectrum, not scaled. */
+static mrb_value narray_fft2(mrb_state *mrb, mrb_value self) {
+  return fft_dispatch(mrb, self, 2, FALSE, "fft2");
+}
+
+/* #ifft2 -> GPU::SComplex, the inverse of #fft2, scaled by 1 / (rows * cols)
+ * like numpy.fft.ifft2. */
+static mrb_value narray_ifft2(mrb_state *mrb, mrb_value self) {
+  return fft_dispatch(mrb, self, 2, TRUE, "ifft2");
+}
+
+/* SComplex#real -> GPU::SFloat of the real parts, with the complex array's
+ * shape: one dispatch, a slice of the part dimension. */
+static mrb_value complex_real(mrb_state *mrb, mrb_value self) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  uint32_t shape[GPU_RT_MAX_DIMS], ndim = gpu_rt_buffer_ndim(mrb, a) - 1;
+  gpu_rt_buffer_shape(mrb, a, shape);
+  uint32_t astr[GPU_RT_MAX_DIMS], stride = 2;    /* the part dimension */
+  for (uint32_t d = ndim; d-- > 0;) {
+    astr[d] = stride;
+    stride *= shape[d];
+  }
+  return copy_dispatch(mrb, a, gpu_class(mrb, "SFloat"), GPU_RT_DTYPE_FLOAT32, ndim, shape, 0, astr, "real");
+}
+
+/* GPU.fftfreq(n, d = 1.0), GPU::SFloat.fftfreq(n, d = 1.0) -> the sample
+ * frequencies of an n-point DFT as a GPU::SFloat, like numpy.fft.fftfreq:
+ * [0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] / (d * n). Computed on the
+ * host in double precision. Both names are one function: called on the GPU
+ * module it makes a GPU::SFloat, and called on a class it makes that class. */
+static mrb_value gpu_s_fftfreq(mrb_state *mrb, mrb_value self) {
+  struct RClass *klass = mrb_class_p(self) ? mrb_class_ptr(self) : gpu_class(mrb, "SFloat");
+  mrb_int n; mrb_float d = 1.0;
+  mrb_get_args(mrb, "i|f", &n, &d);
+  if (n < 1) mrb_raisef(mrb, E_ARGUMENT_ERROR, "fftfreq needs n >= 1, got %i", n);
+  if ((uint64_t)n > (uint64_t)UINT32_MAX) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "array size %i exceeds the maximum of %i", n, (mrb_int)UINT32_MAX);
+  }
+  uint32_t count = (uint32_t)n, positive = (count - 1) / 2 + 1;
+  mrb_value result = narray_create(mrb, klass, GPU_RT_DTYPE_FLOAT32, 1, &count);
+  gpu_rt_buffer *buf = gpu_rt_buffer_get(mrb, result);
+  float *m = (float *)gpu_rt_buffer_map(mrb, buf);
+  double unit = 1.0 / ((double)count * (double)d);
+  for (uint32_t i = 0; i < count; i++) {
+    double k = i < positive ? (double)i : (double)i - (double)count;
+    m[i] = (float)(k * unit);
+  }
+  gpu_rt_buffer_unmap(mrb, buf);
   return result;
 }
 
@@ -900,6 +1181,13 @@ static mrb_value complex_reduce(mrb_state *mrb, mrb_value self, uint32_t square)
   mrb_int count = -1;
   mrb_get_args(mrb, "|i", &count);
   gpu_rt_buffer *x = gpu_rt_buffer_get(mrb, self);
+  if (gpu_rt_buffer_ndim(mrb, x) != 2) {         /* [n, 2] */
+    uint32_t shape[GPU_RT_MAX_DIMS];
+    gpu_rt_buffer_shape(mrb, x, shape);
+    mrb_raisef(mrb, shape_error(mrb),
+      "%s works on a one-dimensional spectrum, got shape %v (mruby-gpu-narray#15 adds abs)",
+      square ? "power_spectrum" : "magnitude", shape_str(mrb, gpu_rt_buffer_ndim(mrb, x) - 1, shape));
+  }
   uint32_t points = narray_len(mrb, x) / 2;
 
   if (count < 0) count = points / 2;          /* omitted -> the useful half */
@@ -990,12 +1278,20 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   }
   /* rfft is on SFloat, not NArray: it reads its receiver as real samples,
    * which is not what an SComplex buffer or an integer array holds. */
-  mrb_define_method(mrb, sfloat, "rfft", narray_rfft, MRB_ARGS_NONE());
+  mrb_define_method(mrb, sfloat, "rfft",  narray_rfft,  MRB_ARGS_NONE());
+  mrb_define_method(mrb, sfloat, "fft2",  narray_fft2,  MRB_ARGS_NONE());
+  mrb_define_method(mrb, sfloat, "ifft2", narray_ifft2, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, sfloat, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
+  mrb_define_module_function(mrb, gpu, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
 
-  /* Interleaved (re, im) FP32 spectrum. The Ruby side (mrblib) adjusts the
-   * inherited size / to_a / head for the two-floats-per-point layout. */
+  /* Complex float32: a float32 buffer whose last dimension is the two parts
+   * (re, im). The Ruby side (mrblib) adjusts the inherited shape, size and
+   * host transfer to count complex elements. */
   struct RClass *scomplex = mrb_define_class_under(mrb, gpu, "SComplex", narray);
   MRB_SET_INSTANCE_TT(scomplex, MRB_TT_CDATA);
+  mrb_define_method(mrb, scomplex, "fft2",  narray_fft2,  MRB_ARGS_NONE());
+  mrb_define_method(mrb, scomplex, "ifft2", narray_ifft2, MRB_ARGS_NONE());
+  mrb_define_method(mrb, scomplex, "real",  complex_real, MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "magnitude", complex_magnitude, MRB_ARGS_OPT(1));
   mrb_define_method(mrb, scomplex, "power_spectrum",
                     complex_power_spectrum, MRB_ARGS_OPT(1));

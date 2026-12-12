@@ -1,6 +1,8 @@
 # mruby-gpu-narray -- known-value tests (no CPU-backend parity; Vulkan only).
 # The first part is the one-dimensional float32 suite; the dtypes, shapes,
-# reshape, slicing, broadcasting and cast are tested from "dtype classes" on.
+# reshape, slicing, broadcasting and cast are tested from "dtype classes" on,
+# and complex arrays, fft2, ifft2 and fftfreq from "complex arrays" on. Run it
+# from the gem's root: the NumPy reference is read from test/fixtures/.
 # Run: mruby test/narray_test.rb
 
 $pass = 0
@@ -674,18 +676,432 @@ if GPU.respond_to?(:profile)
             prof.dispatches.map { |d| d[:label] })
 end
 
-# ---- what stays one-dimensional ----
+# ---- rfft stays one-dimensional ----
 assert_raise("rfft of a two-dimensional array -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(4, 4).rfft }
 begin
   GPU::SFloat.new(4, 4).rfft
 rescue => e
-  assert_true("the rfft error says that fft2 comes later", e.message.include?("fft2"), e.message)
+  assert_true("the rfft error points to fft2", e.message.include?("fft2"), e.message)
 end
 assert_raise("rfft of an integer array -> NoMethodError", NoMethodError) { GPU::Int32.new(8).rfft }
 spec8 = GPU::SFloat.new(8).seq.rfft
-assert_eq("an SComplex is still one-dimensional", [[8], 1, 8], [spec8.shape, spec8.ndim, spec8.size])
+assert_eq("the spectrum of rfft is one-dimensional", [[8], 1, 8], [spec8.shape, spec8.ndim, spec8.size])
 assert_raise("SComplex#reshape -> NoMethodError", NoMethodError) { spec8.reshape(2, 4) }
 assert_raise("SComplex#[] -> NoMethodError", NoMethodError) { spec8[0] }
+
+# ---- complex arrays ----
+# A complex array of shape S is a float32 buffer of shape S + [2]; the class
+# shows S.
+c8 = GPU::SFloat.new(8).seq.rfft
+assert_eq("a spectrum counts complex elements", [[8], 1, 8, 8], [c8.shape, c8.ndim, c8.size, c8.length])
+assert_true("to_a gives [re, im] pairs", c8.to_a.size == 8 && c8.to_a.all? { |e| e.is_a?(Array) && e.size == 2 })
+assert_eq("head gives pairs", [[28.0, 0.0], [-4.0, 4.0]], [c8.head(1)[0], c8.to_a[2].map { |v| v.round }])
+cc = GPU::SComplex.cast([[[1, 2], [3, -4]], [[5, 6], [7, 8]]])
+assert_eq("SComplex.cast of nested pairs", [[2, 2], 2, 4], [cc.shape, cc.ndim, cc.size])
+assert_eq("SComplex to_a round trip", [[[1.0, 2.0], [3.0, -4.0]], [[5.0, 6.0], [7.0, 8.0]]], cc.to_a)
+assert_eq("SComplex inspect, one dimension",
+          "GPU::SComplex(shape=[2]) [(1.0+2.0i), (3.0-4.0i)]", GPU::SComplex.cast([[1, 2], [3, -4]]).inspect)
+assert_eq("SComplex inspect, two dimensions",
+          "GPU::SComplex(shape=[2, 2]) [[(1.0+2.0i), (3.0-4.0i)], ..., (4 total)]", cc.inspect)
+assert_eq("real", [[1.0, 3.0], [5.0, 7.0]], cc.real.to_a)
+assert_true("real is an SFloat of the same shape", cc.real.class == GPU::SFloat && cc.real.shape == [2, 2])
+assert_eq("real of a one-dimensional spectrum", [1.0, 3.0], GPU::SComplex.cast([[1, 2], [3, -4]]).real.to_a)
+assert_raise("SComplex.cast of a flat Array -> GPU::ShapeError", GPU::ShapeError) { GPU::SComplex.cast([1, 2, 3, 4]) }
+assert_raise("SComplex.cast of triples -> GPU::ShapeError", GPU::ShapeError) { GPU::SComplex.cast([[1, 2, 3]]) }
+assert_raise("SComplex.cast of an SFloat -> TypeError", TypeError) { GPU::SComplex.cast(GPU::SFloat[1, 2]) }
+assert_raise("SComplex#fill -> NoMethodError", NoMethodError) { cc.fill(0) }
+
+# What complex arrays do in arithmetic: + and - with each other, * and / by
+# real arrays and numbers. The rest raises until narray#15.
+assert_eq("complex * number", [[[2.0, 4.0], [6.0, -8.0]], [[10.0, 12.0], [14.0, 16.0]]], (cc * 2).to_a)
+assert_eq("complex / number", [[[0.5, 1.0], [1.5, -2.0]], [[2.5, 3.0], [3.5, 4.0]]], (cc / 2).to_a)
+assert_eq("-complex", [[[-1.0, -2.0], [-3.0, 4.0]], [[-5.0, -6.0], [-7.0, -8.0]]], (-cc).to_a)
+assert_eq("complex * real array", [[[1.0, 2.0], [0.0, -0.0]], [[10.0, 12.0], [21.0, 24.0]]],
+          (cc * GPU::SFloat[[1, 0], [2, 3]]).to_a)
+assert_eq("complex * a real row broadcasts", [[[10.0, 20.0], [300.0, -400.0]], [[50.0, 60.0], [700.0, 800.0]]],
+          (cc * GPU::SFloat[10, 100]).to_a)
+assert_eq("complex * a real column broadcasts", [[[10.0, 20.0], [30.0, -40.0]], [[500.0, 600.0], [700.0, 800.0]]],
+          (cc * GPU::SFloat[10, 100].reshape(2, 1)).to_a)
+assert_eq("real array * complex", [[[10.0, 20.0], [300.0, -400.0]], [[50.0, 60.0], [700.0, 800.0]]],
+          (GPU::SFloat[10, 100] * cc).to_a)
+assert_eq("complex * an integer array", [[[2.0, 4.0], [6.0, -8.0]], [[10.0, 12.0], [14.0, 16.0]]], (cc * GPU::UInt8[2, 2]).to_a)
+assert_eq("complex / real array", [[[0.5, 1.0], [0.75, -1.0]], [[2.5, 3.0], [1.75, 2.0]]], (cc / GPU::SFloat[2, 4]).to_a)
+assert_eq("complex + complex", [[[2.0, 4.0], [6.0, -8.0]], [[10.0, 12.0], [14.0, 16.0]]], (cc + cc).to_a)
+assert_eq("complex - complex", [[[0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0], [0.0, 0.0]]], (cc - cc).to_a)
+assert_eq("complex + a complex row broadcasts", [[[2.0, 4.0], [6.0, -8.0]], [[6.0, 8.0], [10.0, 4.0]]],
+          (cc + GPU::SComplex.cast([[1, 2], [3, -4]])).to_a)
+[cc * 2, cc * GPU::SFloat[1, 2], GPU::SFloat[1, 2] * cc, cc + cc, -cc].each_with_index do |r, i|
+  assert_true("complex arithmetic gives an SComplex (#{i})", r.class == GPU::SComplex && r.shape == [2, 2], r.inspect)
+end
+assert_raise("complex * complex -> TypeError", TypeError) { cc * cc }
+assert_raise("complex / complex -> TypeError", TypeError) { cc / cc }
+assert_raise("complex + number -> TypeError", TypeError) { cc + 1 }
+assert_raise("complex - number -> TypeError", TypeError) { cc - 1.5 }
+assert_raise("complex + real array -> TypeError", TypeError) { cc + GPU::SFloat[1, 2] }
+assert_raise("real array + complex -> TypeError", TypeError) { GPU::SFloat[1, 2] + cc }
+assert_raise("real array / complex -> TypeError", TypeError) { GPU::SFloat[1, 2] / cc }
+assert_raise("complex * a real array that does not broadcast -> GPU::ShapeError", GPU::ShapeError) { cc * GPU::SFloat[1, 2, 3] }
+begin
+  cc * GPU::SFloat[1, 2, 3]
+rescue => e
+  assert_true("the error shows the complex shape, not the buffer's", e.message.include?("[2, 2]") && e.message.include?("[3]"), e.message)
+end
+begin
+  cc * cc
+rescue => e
+  assert_true("the error names the issue that adds the rest", e.message.include?("#15"), e.message)
+end
+
+# ---- fft2 / ifft2 / fftfreq against NumPy ----
+# test/fixtures/fft_numpy.txt holds small cases from tools/fft_reference.py:
+# NumPy's results in double precision for float32 inputs. The tolerance is
+# the documented one: every element within 1e-5 of the reference, relative to
+# the root mean square of the reference's magnitudes.
+FFT_TOL = 1e-5
+
+# name => { "rows" => r, "cols" => c, key => rows of Floats }
+def read_fixture(path)
+  cases = {}
+  cur = nil
+  File.read(path).each_line do |l|
+    w = l.split(" ")
+    next if w.empty? || w[0] == "#"
+    if w[0] == "case"
+      cur = cases[w[1]] = { "rows" => w[2].to_i, "cols" => w[3].to_i }
+    else
+      (cur[w[0]] ||= []) << w[1..-1].map { |v| v.to_f }
+    end
+  end
+  cases
+end
+
+# Rows of interleaved (re, im) -> rows of [re, im] pairs, as SComplex.cast takes.
+def pairs(rows)
+  rows.map { |r| (0...r.size / 2).map { |i| [r[2 * i], r[2 * i + 1]] } }
+end
+
+# The largest distance between `got` and `want`, divided by the root mean
+# square of `want`. `parts` is 2 for complex data (rows of interleaved floats).
+def rel_error(got, want, parts)
+  g = got.flatten
+  w = want.flatten
+  return 1.0 / 0.0 if g.size != w.size
+  max_err = 0.0
+  sq = 0.0
+  i = 0
+  while i < w.size
+    e = 0.0
+    parts.times do |k|
+      e += (g[i + k] - w[i + k])**2
+      sq += w[i + k]**2
+    end
+    max_err = e if e > max_err
+    i += parts
+  end
+  rms = Math.sqrt(sq / (w.size / parts))
+  Math.sqrt(max_err) / (rms > 0.0 ? rms : 1.0)
+end
+
+def assert_close(label, got, want, parts, tol = FFT_TOL)
+  err = rel_error(got, want, parts)
+  err <= tol ? ok(label) : ng(label, "relative error #{err} > #{tol}")
+end
+
+fixture = "test/fixtures/fft_numpy.txt"
+if Object.const_defined?(:File) && File.exist?(fixture)
+  read_fixture(fixture).each do |name, c|
+    if name.start_with?("fft2_real")
+      x = GPU::SFloat.cast(c["in"])
+      assert_eq("#{name}: the shape of fft2", [c["rows"], c["cols"]], x.fft2.shape)
+      assert_close("#{name}: fft2 matches NumPy", x.fft2.to_a, c["fft2"], 2)
+      assert_close("#{name}: ifft2 matches NumPy", x.ifft2.to_a, c["ifft2"], 2)
+      assert_close("#{name}: ifft2(fft2(x)).real is x", x.fft2.ifft2.real.to_a, c["in"], 1)
+    elsif name.start_with?("fft2_complex")
+      z = GPU::SComplex.cast(pairs(c["in"]))
+      assert_close("#{name}: fft2 matches NumPy", z.fft2.to_a, c["fft2"], 2)
+      assert_close("#{name}: ifft2 matches NumPy", z.ifft2.to_a, c["ifft2"], 2)
+      assert_close("#{name}: fft2(ifft2(z)) is z", z.ifft2.fft2.to_a, c["in"], 2)
+    elsif name.start_with?("example1")
+      img = GPU::SFloat.cast(c["in"])
+      mask = GPU::SFloat.cast(c["mask"])
+      assert_close("#{name}: ifft2(fft2(img) * mask).real matches NumPy", (img.fft2 * mask).ifft2.real.to_a, c["out"], 1)
+    elsif name.start_with?("fft_real")
+      assert_close("#{name}: rfft matches numpy.fft.fft", GPU::SFloat.cast(c["in"][0]).rfft.to_a, c["fft"], 2)
+    elsif name.start_with?("fftfreq")
+      n = c["cols"]
+      d = c["d"][0][0]
+      f = d == 1.0 ? GPU::SFloat.fftfreq(n) : GPU::SFloat.fftfreq(n, d)
+      assert_true("#{name}: an SFloat of shape [#{n}]", f.class == GPU::SFloat && f.shape == [n], f.inspect)
+      # float32 holds each frequency to within 6e-8 of its value.
+      worst = (0...n).map { |i| (f.to_a[i] - c["freq"][0][i]).abs / [c["freq"][0][i].abs, 1e-30].max }.max
+      assert_true("#{name}: matches numpy.fft.fftfreq", n == 1 ? f.to_a == [0.0] : worst <= 1e-7, "relative error #{worst}")
+    else
+      ng(name, "the test has no branch for this case")
+    end
+  end
+else
+  puts "SKIP the NumPy comparison: #{fixture} cannot be read (run from the gem's root, with mruby-io)"
+end
+
+# fftfreq without the fixture: even and odd n, by NumPy's definition.
+assert_ary("fftfreq(8)", [0.0, 0.125, 0.25, 0.375, -0.5, -0.375, -0.25, -0.125], GPU::SFloat.fftfreq(8).to_a, 1e-7)
+assert_ary("fftfreq(5)", [0.0, 0.2, 0.4, -0.4, -0.2], GPU::SFloat.fftfreq(5).to_a, 1e-7)
+assert_ary("fftfreq(4, 0.25)", [0.0, 1.0, -2.0, -1.0], GPU::SFloat.fftfreq(4, 0.25).to_a, 1e-7)
+assert_eq("fftfreq(256).reshape(256, 1)", [256, 1], GPU::SFloat.fftfreq(256).reshape(256, 1).shape)
+assert_raise("fftfreq(0) -> ArgumentError", ArgumentError) { GPU::SFloat.fftfreq(0) }
+# GPU.fftfreq is the same function, as the grant's example writes it.
+gf = GPU.fftfreq(8)
+assert_true("GPU.fftfreq gives an SFloat", gf.class == GPU::SFloat && gf.shape == [8], gf.inspect)
+assert_eq("GPU.fftfreq(8) is GPU::SFloat.fftfreq(8)", GPU::SFloat.fftfreq(8).to_a, gf.to_a)
+assert_eq("GPU.fftfreq(7, 0.5) is GPU::SFloat.fftfreq(7, 0.5)", GPU::SFloat.fftfreq(7, 0.5).to_a, GPU.fftfreq(7, 0.5).to_a)
+assert_eq("GPU.fftfreq(256).reshape(1, 256)", [1, 256], GPU.fftfreq(256).reshape(1, 256).shape)
+assert_raise("GPU.fftfreq(0) -> ArgumentError", ArgumentError) { GPU.fftfreq(0) }
+assert_raise("GPU.fftfreq without n -> ArgumentError", ArgumentError) { GPU.fftfreq }
+assert_raise("fftfreq is SFloat's", NoMethodError) { GPU::Int32.fftfreq(8) }
+
+# Known spectra. A constant has only the first bin; one point has every bin.
+k48 = GPU::SFloat.new(4, 8).fill(2.0).fft2.to_a
+assert_near("fft2 of a constant: the first bin is the sum", 64.0, k48[0][0][0])
+assert_true("fft2 of a constant: every other bin is 0", k48.flatten.map { |v| v.abs }.sum < 64.0 + 1e-4)
+delta = GPU::SFloat.zeros(4, 4) + GPU::SFloat[1, 0, 0, 0].reshape(4, 1) * GPU::SFloat[1, 0, 0, 0]
+assert_eq("fft2 of one point is all ones", [[[1.0, 0.0]] * 4] * 4, delta.fft2.to_a)
+assert_eq("a [1, 1] array is its own transform", [[[5.0, 0.0]]], GPU::SFloat[[5]].fft2.to_a)
+assert_eq("ifft2 of a real array", [[[2.5, 0.0], [-0.5, 0.0]], [[-1.0, 0.0], [0.0, 0.0]]], GPU::SFloat[[1, 2], [3, 4]].ifft2.to_a)
+
+# ---- 256 x 256, the size of Example 1 ----
+N2 = 256
+# A plane wave of 3 cycles across and 5 down, on a constant.
+wave = (0...N2).map { |y| (0...N2).map { |x| 10.0 + Math.cos(2 * PI * (3 * x + 5 * y) / N2) } }
+gwave = GPU::SFloat.cast(wave)
+GPU.sync
+wspec = gwave.fft2
+assert_true("fft2 of 256 x 256 is 17 dispatches in one batch", GPU.pending == 17, "pending = #{GPU.pending}")
+assert_eq("its shape", [N2, N2], wspec.shape)
+wrows = wspec.to_a
+assert_near("the constant lands in bin [0, 0]", 10.0 * N2 * N2, wrows[0][0][0], 1.0)
+assert_near("the wave lands in bin [5, 3]", N2 * N2 / 2.0, wrows[5][3][0], 1.0)
+assert_near("and in its mirror [251, 253]", N2 * N2 / 2.0, wrows[251][253][0], 1.0)
+assert_near("and nowhere else", 0.0, wrows[3][5][0].abs + wrows[5][3][1].abs + wrows[128][128][0].abs, 1.0)
+assert_close("ifft2(fft2(x)).real is x on 256 x 256", wspec.ifft2.real.to_a, wave, 1)
+noise = (0...N2).map { |y| (0...N2).map { |x| ((x * 31 + y * 17 + (x * y) % 13) % 256).to_f } }
+assert_close("the round trip of camera-like values", GPU::SFloat.cast(noise).fft2.ifft2.real.to_a, noise, 1)
+
+# Example 1: ifft2(fft2(img) * mask).real, with a low-pass mask from fftfreq.
+# The image is a constant, a slow wave across (4 cycles) and a fast wave down
+# (100 cycles). The mask keeps frequencies below 0.1, so the fast wave goes.
+img1 = GPU::SFloat.cast((0...N2).map { |y| (0...N2).map { |x|
+  100.0 + 50.0 * Math.cos(2 * PI * 4 * x / N2) + 20.0 * Math.cos(2 * PI * 100 * y / N2) } })
+fy = GPU::SFloat.fftfreq(N2).reshape(N2, 1)
+fx = GPU::SFloat.fftfreq(N2).reshape(1, N2)
+r2 = (fy * fy + fx * fx).to_a                 # GPU.fuse will build the mask on the GPU
+mask1 = GPU::SFloat.cast(r2.map { |row| row.map { |v| v < 0.1 * 0.1 ? 1.0 : 0.0 } })
+GPU.sync
+out1 = (img1.fft2 * mask1).ifft2.real
+assert_true("Example 1 is 36 dispatches in one batch", GPU.pending == 36, "pending = #{GPU.pending}")
+assert_true("its result is an SFloat [256, 256]", out1.class == GPU::SFloat && out1.shape == [N2, N2], out1.inspect)
+expected1 = (0...N2).map { |y| (0...N2).map { |x| 100.0 + 50.0 * Math.cos(2 * PI * 4 * x / N2) } }
+assert_close("Example 1 keeps the slow wave and drops the fast one", out1.to_a, expected1, 1)
+
+# The grant's example, without the camera and the colormap: the frame is an
+# SFloat [480, 640] made on the host, as GPU::SFloat.cast(cam.read_gray)
+# would give, and the mask is built by broadcasting where the example uses
+# GPU.fuse (mruby-gpu-kernel):
+#
+#   img = GPU::SFloat.cast(cam.read_gray)[112...368, 192...448]
+#   f   = GPU.fftfreq(256)
+#   low = GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) }
+#   out = (img.fft2 * low.(f.reshape(1, 256), f.reshape(256, 1))).ifft2.real
+#
+# Inside the crop, column x and row y of the frame are (x - 192) and
+# (y - 112). There the frame is a constant, a slow wave across (6 cycles in
+# 256, frequency 0.023), a slow diagonal wave (3 across, 4 down: 0.020) and
+# a fast wave down (60 cycles: 0.23). x * x + y * y < 0.01 keeps frequencies
+# below 0.1, so only the fast wave goes.
+slow = lambda { |x, y| 120.0 + 40.0 * Math.cos(2 * PI * 6 * (x - 192) / N2) +
+                       25.0 * Math.sin(2 * PI * (3 * (x - 192) + 4 * (y - 112)) / N2) }
+frame_f = GPU::SFloat.cast((0...480).map { |y| (0...640).map { |x|
+  slow.call(x, y) + 30.0 * Math.cos(2 * PI * 60 * (y - 112) / N2) } })
+assert_eq("the frame is an SFloat [480, 640]", [GPU::SFloat, [480, 640]], [frame_f.class, frame_f.shape])
+f_g   = GPU.fftfreq(256)
+fx_g  = f_g.reshape(1, 256)
+fy_g  = f_g.reshape(256, 1)
+r2_g  = fx_g * fx_g + fy_g * fy_g              # x * x + y * y, broadcast to [256, 256]
+low_g = GPU::SFloat.cast(r2_g.to_a.map { |row| row.map { |v| v < 0.01 ? 1.0 : 0.0 } })
+kept  = low_g.sum
+assert_true("the mask keeps a disc of radius 0.1 around frequency 0", kept > 1900 && kept < 2200, "kept #{kept} bins")
+GPU.sync                                       # reading the mask ran the batch; count from zero
+img_g = frame_f[112...368, 192...448]
+out_g = (img_g.fft2 * low_g).ifft2.real
+assert_true("the example is slice, fft2, mul, ifft2 and real: 37 dispatches in one batch",
+            GPU.pending == 37, "pending = #{GPU.pending}")
+assert_true("its result is an SFloat [256, 256]", out_g.class == GPU::SFloat && out_g.shape == [N2, N2], out_g.inspect)
+expected_g = (112...368).map { |y| (192...448).map { |x| slow.call(x, y) } }
+assert_close("the example drops the high frequencies of the crop", out_g.to_a, expected_g, 1)
+assert_near("and leaves the low ones as they were", slow.call(192 + 17, 112 + 201), out_g[201, 17], 1e-2)
+
+if GPU.respond_to?(:profile)
+  prof2 = GPU.profile { (GPU::SFloat.new(4, 8).seq.fft2 * 2).ifft2.real.to_a; GPU::SFloat.new(8).seq.rfft.to_a }
+  assert_eq("the transforms are labelled with their operation",
+            ["fft2"] * 6 + ["mul"] + ["ifft2"] * 6 + ["real"] + ["rfft"] * 4, prof2.dispatches.map { |d| d[:label] })
+end
+
+# ---- fft2 errors ----
+assert_raise("fft2 of [3, 4] -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(3, 4).fft2 }
+assert_raise("fft2 of [4, 6] -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(4, 6).fft2 }
+assert_raise("ifft2 of [4, 6] -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(4, 6).ifft2 }
+assert_raise("fft2 of an empty array -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(0, 4).fft2 }
+assert_raise("fft2 of one dimension -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(4).fft2 }
+assert_raise("fft2 of three dimensions -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(2, 4, 4).fft2 }
+assert_raise("fft2 of a one-dimensional spectrum -> GPU::ShapeError", GPU::ShapeError) { c8.fft2 }
+assert_raise("ifft2 of a one-dimensional spectrum -> GPU::ShapeError", GPU::ShapeError) { c8.ifft2 }
+assert_raise("fft2 of an integer array -> NoMethodError", NoMethodError) { GPU::UInt8.new(4, 4).fft2 }
+assert_raise("magnitude of a two-dimensional spectrum -> GPU::ShapeError", GPU::ShapeError) { cc.magnitude }
+assert_raise("SComplex#rfft -> NoMethodError", NoMethodError) { c8.rfft }
+begin
+  GPU::SFloat.new(4, 6).fft2
+rescue => e
+  assert_true("the fft2 error shows the shape", e.message.include?("[4, 6]"), e.message)
+end
+
+# ---- from the review of #26 ----
+# A complex array next to real arrays of other ranks. Before the complex
+# layout, `spectrum + SFloat.new(2, 1)` gave an SComplex whose buffer had two
+# rows while its shape said one. The result must be well formed: its buffer
+# is its shape plus the part dimension, or the operation raises.
+def well_formed(z)
+  z.class == GPU::SComplex && GPU::NArray.instance_method(:shape).bind(z).call == z.shape + [2] &&
+    z.size == z.shape.inject(1) { |a, b| a * b } && z.ndim == z.shape.size
+end
+rspec = GPU::SFloat.new(8).seq.rfft
+rcol = GPU::SFloat.new(2, 1).fill(2)
+rv = rspec.to_a
+assert_raise("spectrum + a [2, 1] real -> TypeError", TypeError) { rspec + rcol }
+assert_raise("spectrum - a [2, 1] real -> TypeError", TypeError) { rspec - rcol }
+assert_raise("a [2, 1] real + spectrum -> TypeError", TypeError) { rcol + rspec }
+assert_raise("a [2, 1] real - spectrum -> TypeError", TypeError) { rcol - rspec }
+assert_raise("a [2, 1] real / spectrum -> TypeError", TypeError) { rcol / rspec }
+assert_raise("an Int32 [16] + spectrum -> TypeError", TypeError) { GPU::Int32.new(16).fill(0) + rspec }
+rmul = rspec * rcol
+assert_true("spectrum * a [2, 1] real is a well-formed [2, 8]", well_formed(rmul) && rmul.shape == [2, 8], rmul.inspect)
+assert_eq("its rows are the spectrum times 2", [rv.map { |c| [c[0] * 2, c[1] * 2] }] * 2, rmul.to_a)
+rdiv = rspec / rcol
+assert_true("spectrum / a [2, 1] real is a well-formed [2, 8]", well_formed(rdiv) && rdiv.shape == [2, 8], rdiv.inspect)
+assert_eq("its rows are the spectrum over 2", [rv.map { |c| [c[0] / 2, c[1] / 2] }] * 2, rdiv.to_a)
+rrev = rcol * rspec
+assert_true("a [2, 1] real * spectrum is a well-formed [2, 8]", well_formed(rrev) && rrev.to_a == rmul.to_a, rrev.inspect)
+r3 = rspec * GPU::SFloat.new(2, 3, 1).fill(1)
+assert_true("spectrum * a [2, 3, 1] real is a well-formed [2, 3, 8]", well_formed(r3) && r3.shape == [2, 3, 8], r3.inspect)
+assert_eq("each of its rows is the spectrum", rv, r3.to_a[1][2])
+r1 = rspec * GPU::SFloat[3]
+assert_true("spectrum * a [1] real is a well-formed [8]", well_formed(r1) && r1.shape == [8], r1.inspect)
+assert_raise("spectrum * a four-dimensional real -> GPU::ShapeError", GPU::ShapeError) { rspec * GPU::SFloat.new(2, 2, 3, 1).fill(1) }
+assert_raise("spectrum * a [2, 3] real -> GPU::ShapeError", GPU::ShapeError) { rspec * GPU::SFloat.new(2, 3) }
+rz = GPU::SComplex.cast([[[[1, 2]], [[3, 4]]]])            # shape [1, 2, 1]
+rz3 = rz * GPU::SFloat.new(1, 3).fill(1)
+assert_true("a [1, 2, 1] complex * a [1, 3] real is a well-formed [1, 2, 3]", well_formed(rz3) && rz3.shape == [1, 2, 3], rz3.inspect)
+rsum = rspec + GPU::SComplex.cast([[[1, 1]], [[2, 2]]])    # [8] + [2, 1]
+assert_true("a [8] complex + a [2, 1] complex is a well-formed [2, 8]", well_formed(rsum) && rsum.shape == [2, 8], rsum.inspect)
+assert_eq("its second row is the spectrum plus 2+2i", rv.map { |c| [c[0] + 2, c[1] + 2] }, rsum.to_a[1])
+assert_raise("magnitude of the [2, 8] result -> GPU::ShapeError", GPU::ShapeError) { rmul.magnitude }
+
+# A Range whose end is the largest Integer: the inclusive end used to be
+# incremented before it was compared with the extent, a signed overflow.
+MAXI = 2**62 + (2**62 - 1)
+rng5 = GPU::Int32.new(5).seq
+if MAXI.is_a?(Integer)
+  assert_raise("a[0..(2**63 - 1)] -> RangeError", RangeError) { rng5[0..MAXI] }
+  assert_raise("a[2..(2**63 - 1)] -> RangeError", RangeError) { rng5[2..MAXI] }
+  assert_raise("a[0...(2**63 - 1)] -> RangeError", RangeError) { rng5[0...MAXI] }
+  assert_raise("a[(-2**63)..2] -> RangeError", RangeError) { rng5[(-MAXI - 1)..2] }
+  assert_raise("a[2**63 - 1] -> IndexError", IndexError) { rng5[MAXI] }
+  assert_raise("a[-2**63] -> IndexError", IndexError) { rng5[-MAXI - 1] }
+end
+assert_ints("a[0..4] is still the whole array", [0, 1, 2, 3, 4], rng5[0..4].to_a)
+assert_raise("a[0..5] is still out of range", RangeError) { rng5[0..5] }
+
+# `0..-1` and `..-1` are the whole dimension, also when it is empty; they
+# used to raise RangeError there, while `0..` worked.
+e30 = GPU::Int32.new(3, 0)
+assert_eq("[true, 0..-1] of a [3, 0] array", [3, 0], e30[true, 0..-1].shape)
+assert_eq("[true, ..-1] of a [3, 0] array", [3, 0], e30[true, ..-1].shape)
+assert_eq("[true, 0..] of a [3, 0] array", [3, 0], e30[true, 0..].shape)
+assert_eq("[0..-1, 0..-1] of a [3, 0] array", [[3, 0], [[], [], []]], [e30[0..-1, 0..-1].shape, e30[0..-1, 0..-1].to_a])
+assert_eq("[0..-1] of an empty array", [0], GPU::Int32.new(0)[0..-1].shape)
+assert_ints("[0..-1] is still the whole array", [0, 1, 2, 3, 4], rng5[0..-1].to_a)
+assert_eq("an inclusive end one before the dimension is an empty range", [0], rng5[0..-6].shape)
+assert_raise("an inclusive end further before it -> RangeError", RangeError) { rng5[0..-7] }
+assert_raise("an exclusive end before the dimension -> RangeError", RangeError) { rng5[0...-6] }
+assert_raise("[0...-1] of an empty array -> RangeError", RangeError) { GPU::Int32.new(0)[0...-1] }
+assert_raise("[1..-1] of an empty array -> RangeError", RangeError) { GPU::Int32.new(0)[1..-1] }
+
+# An array with an extent of 0 is empty wherever the 0 stands. The size
+# check used to multiply the extents in order, so [70000, 70000, 0] was
+# refused and [0, 70000, 70000] was not.
+[[70000, 70000, 0], [0, 70000, 70000], [70000, 0, 70000], [65536, 65536, 65536, 0]].each do |sh|
+  z = GPU::UInt8.new(*sh)
+  assert_eq("new(#{sh.join(', ')}) is an empty array", [sh, 0], [z.shape, z.size])
+end
+assert_eq("zeros(70000, 70000, 0)", [70000, 70000, 0], GPU::SFloat.zeros(70000, 70000, 0).shape)
+assert_eq("a broadcast to [70000, 70000, 0]", [70000, 70000, 0],
+          (GPU::UInt8.new(70000, 1, 1) + GPU::UInt8.new(1, 70000, 0)).shape)
+assert_eq("reshape of an empty array to [70000, 70000, 0]", [70000, 70000, 0], GPU::SFloat.new(0).reshape(70000, 70000, 0).shape)
+assert_eq("reshape of an empty array to [0, 70000, 70000]", [0, 70000, 70000], GPU::SFloat.new(0).reshape(0, 70000, 70000).shape)
+assert_eq("reshape(-1, 3) of an empty array", [0, 3], GPU::SFloat.new(0).reshape(-1, 3).shape)
+assert_raise("[70000, 70000] is still too large", ArgumentError) { GPU::UInt8.new(70000, 70000) }
+assert_raise("[70000, 70000, 1] is still too large", ArgumentError) { GPU::UInt8.new(70000, 70000, 1) }
+# A product that overflows 64 bits must not pass for the size it wraps to.
+assert_raise("reshape of an empty array to 65536 ** 4 elements -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat.new(0).reshape(65536, 65536, 65536, 65536)
+end
+assert_raise("reshape of one element to (2**32 - 1) ** 4 -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat.new(1).reshape(4294967295, 4294967295, 4294967295, 4294967295)
+end
+assert_raise("reshape(65536, 65536, 65536, -1) of 65536 elements -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat.new(65536).reshape(65536, 65536, 65536, -1)
+end
+assert_raise("reshape(0, -1) cannot infer an extent -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(0).reshape(0, -1) }
+
+# Integers too large for mrb_int. With mruby-bigint, which the default gembox
+# has, 2**64 is such an Integer, and the rules for Integers hold for it: it
+# wraps around in an integer array, is a float32 in an SFloat, and is out of
+# range as a scalar of integer arithmetic, as an extent and as an index.
+# They used to raise TypeError "... got Integer".
+big = begin
+  2**64
+rescue StandardError
+  nil
+end
+if big.is_a?(Integer) && big > 2**62
+  assert_ints("Int32.cast of big Integers wraps", [0, 5, -5, -2147483648, 7],
+              GPU::Int32.cast([big, big + 5, -big - 5, big + 2**31, 7]).to_a)
+  assert_ints("UInt8.cast of nested big Integers wraps", [[44, 1], [255, 2]], GPU::UInt8.cast([[big + 300, 1], [-big - 1, 2]]).to_a)
+  assert_ints("UInt16[] of a big Integer wraps", [4464, 65535], GPU::UInt16[big + 70000, -big - 1].to_a)
+  assert_ints("fill with a big Integer wraps", [4464, 4464], GPU::UInt16.new(2).fill(big + 70000).to_a)
+  assert_ints("seq with big Integers wraps", [5, 7, 9], GPU::Int32.new(3).seq(big + 5, big + 2).to_a)
+  assert_ints("seq with a big Integer and a Float saturates", [2147483647, 2147483647], GPU::Int32.new(2).seq(big, 0.5).to_a)
+  assert_eq("SFloat.cast of a big Integer", [big.to_f, 1.0, 2.5], GPU::SFloat.cast([big, 1, 2.5]).to_a)
+  assert_eq("SFloat#fill with a big Integer", [big.to_f, big.to_f], GPU::SFloat.new(2).fill(big).to_a)
+  assert_eq("SFloat#seq with big Integers", [big.to_f, 2 * big.to_f], GPU::SFloat.new(2).seq(big, big).to_a)
+  assert_eq("SComplex.cast of a big Integer", [[big.to_f, 1.0]], GPU::SComplex.cast([[big, 1]]).to_a)
+  assert_eq("SFloat + a big Integer", [big.to_f], (GPU::SFloat[1.0] + big).to_a)
+  assert_eq("SFloat * a big Integer", [2 * big.to_f], (GPU::SFloat[2.0] * big).to_a)
+  assert_raise("Int32 + a big Integer -> RangeError", RangeError) { GPU::Int32[1] + big }
+  assert_raise("UInt8 * a negative big Integer -> RangeError", RangeError) { GPU::UInt8[1] * -big }
+  assert_raise("Int32 / a big Integer -> RangeError", RangeError) { GPU::Int32[1] / big }
+  assert_raise("new with a big extent -> ArgumentError", ArgumentError) { GPU::SFloat.new(big) }
+  assert_raise("new with a negative big extent -> ArgumentError", ArgumentError) { GPU::SFloat.new(2, -big) }
+  assert_raise("reshape with a big extent -> ArgumentError", ArgumentError) { GPU::SFloat.new(2).reshape(big) }
+  assert_raise("a big Integer index -> IndexError", IndexError) { rng5[big] }
+  assert_raise("a negative big Integer index -> IndexError", IndexError) { rng5[-big] }
+  assert_raise("a Range that ends at a big Integer -> RangeError", RangeError) { rng5[0..big] }
+  assert_raise("a Range that starts at a negative big Integer -> RangeError", RangeError) { rng5[-big..2] }
+else
+  puts "NOTE the tests for Integers too large for mrb_int need mruby-bigint"
+end
+# Integers that mrb_int holds, past 32 bits, follow the same rules.
+assert_raise("Int32 + 2**40 -> RangeError", RangeError) { GPU::Int32[1] + 2**40 }
+assert_ints("Int32.cast([2**40 + 3]) wraps", [3], GPU::Int32.cast([2**40 + 3]).to_a)
+assert_eq("SFloat + 2**40", [2.0**40], (GPU::SFloat[0.0] + 2**40).to_a)
 
 # ---- summary ----
 puts

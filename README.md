@@ -19,6 +19,11 @@ frame = GPU::UInt8.new(480, 640)                      # a camera frame, [height,
 img   = GPU::SFloat.cast(frame[112...368, 192...448]) # crop + cast: two dispatches, shape [256, 256]
 f     = GPU::SFloat.new(256).seq
 grid  = f.reshape(1, 256) + f.reshape(256, 1)         # broadcast to [256, 256]
+
+spec = img.fft2                                       # SFloat [256, 256] -> SComplex [256, 256]
+out  = (spec * mask).ifft2.real                       # NumPy: ifft2(fft2(img) * mask).real
+f    = GPU.fftfreq(256)                               # NumPy: np.fft.fftfreq(256)
+fy   = f.reshape(256, 1)
 ```
 
 ## Motivation
@@ -56,7 +61,8 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
 | Shape | `#reshape(2, 3)`, `#[]` with a Range, an Integer or `true` per dimension |
 | Reduction | `#sum`, `#mean` |
-| Spectral | `SFloat#rfft` → `GPU::SComplex`; `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
+| Spectral | `#fft2`, `#ifft2` → `GPU::SComplex`; `SComplex#real`; `GPU.fftfreq(n, d)`; `SFloat#rfft`, `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
+| Complex | `GPU::SComplex` (complex float32): `+ -` with each other, `* /` by real arrays and numbers |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
 | Device | `GPU.info` (device, API version, backend, `:max_workgroups`) and `GPU.device_name`, from [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime); `GPU.init` (optional) |
@@ -121,7 +127,8 @@ GPU::SFloat.cast(frame)               # from another array, on the GPU
 ```
 
 A nested Array must be rectangular (`GPU::ShapeError` otherwise; Numo fills the gaps
-with 0) and hold Integers and Floats. `GPU::NArray` and `GPU::SComplex` cannot be constructed.
+with 0) and hold Integers and Floats. `GPU::NArray` cannot be constructed, and a
+`GPU::SComplex` only by `cast` from nested pairs (see [Complex arrays and FFT](#complex-arrays-and-fft)).
 
 ### Host transfer
 
@@ -148,6 +155,11 @@ truncated toward zero and saturated. Numo wraps an Integer too; NumPy 2 raises
 - The shader computes in 32-bit signed integers and the store keeps the low bits.
   So an Integer scalar is not reduced to the array's dtype first: `GPU::UInt8[200] / 300`
   is `[0]`. An Integer scalar outside 32 bits raises `RangeError`.
+
+These rules hold for every Integer, also one too large for mruby's native integer
+(`2**64`, with mruby-bigint): it wraps around when written into an integer array, is
+the nearest float32 in an `SFloat`, raises `RangeError` as a scalar of integer
+arithmetic, and is out of range as an extent or an index.
 
 Float arithmetic is IEEE float32, as before.
 
@@ -201,7 +213,10 @@ img[3, 4]                   # one element, read on the host
 Outside the dimension, an Integer raises `IndexError` and a Range raises `RangeError`,
 as in Numo; NumPy and Ruby's Array clip a range instead. A range may be empty (`3...3`,
 or one that starts at the extent) and gives an extent of 0, as in NumPy; Numo raises
-`RangeError` for it. When every index is an Integer the result is the element, and
+`RangeError` for it. So `0..-1` and `..-1` are the whole dimension also when the
+dimension is empty, like `0..`: an inclusive end may be one position before the
+dimension (`0..-6` on five elements), which is an empty range, and anything further
+out raises. When every index is an Integer the result is the element, and
 reading it waits for the batch like `to_a`. Ranges with a step, index arrays and
 assignment to a slice are not supported yet.
 
@@ -228,12 +243,89 @@ rgb * GPU::SFloat[0.299, 0.587, 0.114]  # [h, w, 3] with [3]
 Shapes that do not fit raise `GPU::ShapeError` (an `ArgumentError`) with both shapes
 in the message.
 
-### What stays one-dimensional
+### Complex arrays and FFT
 
-`rfft` works on a one-dimensional `SFloat` and raises `GPU::ShapeError` on anything
-else, saying that `fft2` comes later. `GPU::SComplex`, its result, is unchanged: one
-dimension, and without `reshape`, `[]` and `cast_to`. `sum` and `mean` reduce over
-every element; reductions along an axis are not there yet.
+```ruby
+spec = img.fft2                  # SFloat [256, 256] -> SComplex [256, 256]
+out  = (spec * mask).ifft2.real  # mask: SFloat [256, 256]; out: SFloat [256, 256]
+f    = GPU.fftfreq(256)
+fy   = f.reshape(256, 1)
+fx   = f.reshape(1, 256)
+```
+
+**The layout.** `GPU::SComplex` is complex float32, of one to three dimensions. A
+complex array of shape S is a float32 runtime buffer of shape S + `[2]`: the real and
+the imaginary part of each element, side by side. The runtime has no complex dtype
+and needs none, and a gem that reads the buffer through the C API sees a well-formed
+float32 buffer whose last dimension is 2. The class shows S: `shape`, `ndim` and
+`size` count complex elements. `to_a` gives `[re, im]` pairs, nested like the shape
+(Numo gives `Complex` objects), `head(k)` gives the first `k` pairs, and
+`GPU::SComplex.cast([[re, im], ...])` builds an array from such pairs. The spectrum
+of `rfft` has the same layout: `[n, 2]` in the buffer, shape `[n]`.
+
+**Arithmetic.** What works is what the layout gives for free:
+
+| Operation | Result |
+|---|---|
+| `complex * real`, `real * complex`, `complex / real` (arrays, broadcast) | `SComplex` |
+| `complex * number`, `complex / number`, `-complex` | `SComplex` |
+| `complex + complex`, `complex - complex` (broadcast) | `SComplex` |
+| `complex.real` | `SFloat` of the same shape, one dispatch |
+
+A real array next to a complex one broadcasts over S, as it would against a real
+array of shape S: `spec * mask` multiplies both parts of each element by the mask.
+Everything else raises `TypeError` until mruby-gpu-narray#15: complex times complex,
+division by a complex array, and a real number or array added to a complex array
+(adding it to both parts would be wrong). `imag`, `abs`, `conj`, `sum`, `mean`,
+`reshape`, `[]`, `fill` and `seq` are not defined on a complex array yet either
+(`NoMethodError`). `magnitude` and `power_spectrum` work on a one-dimensional
+spectrum, as before.
+
+**fft2 and ifft2** take a real (`SFloat`) or complex array of shape `[rows, cols]`
+and return an `SComplex` of that shape, like `numpy.fft.fft2` and `ifft2`: a real
+input gives the full spectrum, `fft2` is not scaled, and `ifft2` is scaled by
+1 / (rows · cols). Both extents must be powers of two (1 is allowed); any other
+shape raises `GPU::ShapeError`. Integer arrays do not have them: cast first.
+
+**fftfreq.** `GPU.fftfreq(n, d = 1.0)` is `numpy.fft.fftfreq`, as a `GPU::SFloat`
+(`GPU::SFloat.fftfreq(n, d)` is the same function under the class's name):
+`[0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] / (d * n)`, for even and odd `n`. It is
+computed on the host in double precision and stored as float32 (NumPy returns
+float64).
+
+**rfft** still works on a one-dimensional `SFloat` only, and raises `GPU::ShapeError`
+on a two-dimensional array, pointing to `fft2`.
+
+**Tolerance.** The result is float32; NumPy 2 also returns complex64 for float32
+input. The reference is NumPy's transform in double precision of the same float32
+values. For each element, the error is its distance from the reference (in the
+complex plane for a complex element), and it is taken relative to the root mean
+square of the reference's magnitudes, because a spectrum spans many orders of
+magnitude: its first bin is the sum of the image.
+
+| Apple M6 (MoltenVK), camera-like values 0 to 255 | largest error / RMS | RMS error / RMS |
+|---|---|---|
+| `fft2`, 256 × 256 | 2.9e-7 | 7.1e-8 |
+| `ifft2(fft2(img) * mask).real`, 256 × 256 | 3.8e-7 | 8.3e-8 |
+| `ifft2(fft2(img)).real` against `img`, 256 × 256 | 5.2e-7 | 1.0e-7 |
+| `fft2`, 1024 × 1024 | 6.6e-6 | 8.1e-8 |
+
+The documented tolerance for a 256 × 256 transform is **1e-5**: every element is
+within 1e-5 of NumPy's, relative to the RMS. It is what the tests accept, with a
+margin of about 30 over the measurement, for devices that round differently. (The
+largest error at 1024 × 1024 is in the first bin, 1.3e8, where neighbouring float32
+values are 8 apart.) To measure it on another device:
+
+```sh
+python3 -m venv tools/.venv && tools/.venv/bin/pip install numpy
+tools/.venv/bin/python tools/fft_reference.py 256 /tmp/fft256.txt
+mruby tools/fft_tolerance.rb /tmp/fft256.txt
+```
+
+`tools/fft_reference.py` without arguments writes `test/fixtures/fft_numpy.txt`, the
+small cases that `test/narray_test.rb` compares with.
+
+`sum` and `mean` reduce over every element; reductions along an axis are not there yet.
 
 ### 8-bit and 16-bit storage
 
@@ -405,16 +497,39 @@ the process on the Pi. An operation in a loop pays once.
 to one partial, and the host adds the partials: floats in double precision, and
 integers as 64-bit partials, so an integer sum is exact.
 
-`rfft` is a radix-2 Cooley–Tukey transform, `1 + log2(n)` dispatches over one complex
-buffer of `2n` floats (interleaved re/im, wrapped as `GPU::SComplex`):
+`rfft`, `fft2` and `ifft2` are one radix-2 Cooley–Tukey transform, in place in the
+result's buffer, and `1 + log2(rows) + log2(cols)` dispatches in one batch: 17 for
+256 × 256, and `1 + log2(n)` for `rfft`.
 
-1. `fft_bitrev` widens the real input to complex and permutes it into bit-reversed
-   order, so the butterflies afterwards run in natural order and in place.
-2. `fft_stage` runs once per pass with a doubling half-size `h = 1, 2, … n/2`. Each
-   invocation owns one butterfly, and a pass's pairs partition `[0, n)` exactly — so
-   the in-place writes don't race, and the memory barrier recorded after each pass
-   orders it before the next.
-3. `cmag` reduces the spectrum to a real `GPU::SFloat` of magnitudes or powers.
+1. `fft_bitrev` copies the real or complex input into the result in bit-reversed
+   order, so the butterflies afterwards run in natural order and in place. In two
+   dimensions it reverses the row index and the column index in the same dispatch.
+   An inverse transform gets its 1 / (rows · cols) here.
+2. `fft_stage` runs once per pass with a doubling half-size `h = 1, 2, … n/2`, over
+   many lines at once. A line is a row (its points are 1 element apart) or a column
+   (its points are `cols` elements apart), so the row passes and then the column
+   passes work on the same buffer, with no transpose and no copy between them. Each
+   invocation owns one butterfly of one line, and a pass's pairs partition the buffer
+   exactly — so the in-place writes don't race, and the memory barrier recorded after
+   each pass orders it before the next.
+3. The twiddle factors are read from a table, `exp(-2πik/N)` for `k < N/2`, that the
+   host computes in double precision; an inverse transform conjugates them. So the
+   result does not depend on how exact the device's `sin` and `cos` are. The largest
+   table made so far is kept and serves shorter transforms too, so a loop over frames
+   of one size writes it once.
+4. `cmag` reduces a one-dimensional spectrum to a real `GPU::SFloat` of magnitudes or
+   powers.
+
+Both shaders use shifts and masks where they would divide: every size is a power of
+two. The dispatches of a transform are labelled `rfft`, `fft2` or `ifft2`.
+
+| Apple M6 (MoltenVK), 256 × 256, `GPU.profile` | dispatches | GPU time |
+|---|---|---|
+| `fft2` | 17 | 0.10 to 0.27 ms |
+| `ifft2` | 17 | 0.09 to 0.27 ms |
+| `(img.fft2 * mask).ifft2.real`, read back | 36, one batch, one wait | 0.2 to 0.6 ms; 0.9 to 1.3 ms in all |
+
+The GPU time is from timestamp queries and varies from run to run by that much.
 
 ### Deferred submission
 
@@ -481,16 +596,17 @@ driver limitation: the shaders are built into mruby, so there is nothing to buil
 
 ## Roadmap
 
-- **FFT growth**: the radix-2 transform above is in place. Next: an inverse transform,
-  batching the `log2(n)` passes into one command buffer instead of one submit each, a
-  real-input packing that halves the work, and non-power-of-two lengths.
+- **FFT growth**: the radix-2 transform above is in place, in one and two dimensions,
+  forward and inverse (two dimensions). Next: a one-dimensional inverse, a real-input
+  packing that halves the work, and non-power-of-two lengths.
   [VkFFT](https://github.com/DTolm/VkFFT) was considered instead of writing this by hand
   and rejected for now: its Vulkan backend generates kernels at run time and so needs
   **glslang as a runtime dependency**, which would break the "only link dependency is the
   Vulkan loader" rule. It stays an option if the hand-written transform runs out of road.
 - **L2 — kernel DSL**: turn a Ruby block into a compute shader by tracing operator
   overloads → GLSL → SPIR-V, so `na.map { |x| x * 2 + sin(x) }` runs on the GPU.
-- **L1 growth**: `fft2` and two-dimensional complex arrays, assignment to slices,
+- **L1 growth**: the rest of complex arithmetic (`conj`, `abs`, `imag`, complex times
+  complex), assignment to slices,
   reductions along an axis, more element-wise ops (`sqrt`/`exp`/`sin`), `min`/`max`,
   scalar-on-left coercion.
 - **Backends**: a CUDA backend for Jetson behind the same mruby API.

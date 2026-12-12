@@ -91,7 +91,16 @@ make -C shader     # shader/*.comp -> src/shader/<name>_spv.h
 
 `test/narray_test.rb` uses known-value assertions (there is no CPU-backend
 parity yet). Please add cases there for any behavior you change or add, and make
-sure it prints `ALL TESTS PASSED` before opening a PR.
+sure it prints `ALL TESTS PASSED` before opening a PR. Run it from the gem's
+root: it reads `test/fixtures/fft_numpy.txt`, NumPy's results for the FFT tests.
+
+That fixture is written by `tools/fft_reference.py`. To change it, make a NumPy
+environment inside the tree (it is not committed), and commit the new fixture:
+
+```sh
+python3 -m venv tools/.venv && tools/.venv/bin/pip install numpy
+tools/.venv/bin/python tools/fft_reference.py
+```
 
 ## Error handling
 
@@ -133,8 +142,8 @@ GPU behavior is environment-specific, so please include:
 scalar arithmetic, `sum` / `mean`, and a radix-2 `#rfft` with its spectral
 helpers. `v0.2.0`, the baseline for the Ruby Association Grant 2026 work,
 records dispatches into one batch and submits it when a result is read, checks
-every Vulkan result, and runs the tests on lavapipe in CI. Work in progress:
-N-dimensional (2-D) support, an inverse transform, and a kernel DSL. Dense
+every Vulkan result, and runs the tests on lavapipe in CI. Since then: integer
+dtypes, arrays of up to four dimensions, complex arrays and `fft2` / `ifft2`. Dense
 linear algebra (GEMM / SVD) is intentionally **out of scope on Vulkan** (see
 the README roadmap for why). If you're unsure whether a change fits, please
 open an issue first.
