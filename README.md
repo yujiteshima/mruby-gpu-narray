@@ -383,8 +383,14 @@ need the gem's source tree.
 `GPU.init` is optional: the first GPU operation starts the device and creates the
 pipelines of `sum` and the FFT. Call `GPU.init` to do that at a time of your choosing.
 The pipeline of an element-wise operation is created the first time the operation runs
-on its dtypes (see [How it works](#how-it-works)), so to have those ready too, run the
-operations once on small arrays. Up to 0.2.0,
+(see [How it works](#how-it-works)). To have those ready too, run the program's
+operations once before the part that must not wait, on arrays of the dtypes and
+shapes it will really use: one frame of the camera loop, not a small stand-in. The
+shapes matter because a broadcast or a slice gets its pipeline by how many dimensions
+its index has left and by whether the extents it divides by are powers of two, so a
+warm-up on `[3, 5]` arrays does not make the pipelines that `[256, 256]` needs.
+
+Up to 0.2.0,
 `GPU.init(dir)` loaded the shaders from the `.spv` files in `dir`; the argument is
 still accepted, but it is ignored, with a warning on stderr.
 
@@ -433,8 +439,11 @@ What a dispatch does is in two places:
   operation on known dtypes, with no test left in it.
 - **Push constants**, 64 bytes of the 128 that Vulkan guarantees: the element count,
   the scalar, and the output's shape with the steps of each input along it, which is
-  what broadcasting and slicing are. `a * 2` and `a * 3` share a pipeline, and so do
-  two slices of different sizes.
+  what broadcasting and slicing are. `a * 2` and `a * 3` share a pipeline. Two slices
+  or two broadcasts of different sizes share one when their indices have the same
+  number of dimensions left (see below) and the extents they divide by are powers of
+  two in both or in neither: `a[0...4, 0...4]` and `a[0...2, 0...2]` of an `[8, 8]`
+  array do, and `a[0...3, 0...3]` gets another.
 
 An output element that does not read `a[i]` and `b[i]` has to turn its flat index into
 one index per dimension, which costs a division for each dimension after the first.
@@ -495,7 +504,9 @@ the start. On the Raspberry Pi 5 that takes 2 to 8 ms the first time the machine
 the combination (3.5 ms on average over 24 of them) and 0.3 ms once Mesa's shader
 cache has it; on the Apple M6, 6.5 ms. `GPU.init` got shorter by what it no longer
 creates (127 ms to 68 ms on a Pi without the cache). The 24 pipelines added 1.6 MB to
-the process on the Pi. An operation in a loop pays once.
+the process on the Pi. An operation in a loop pays once. If a pipeline cannot be created
+for lack of memory, the operation raises `GPU::OutOfMemoryError` and tries again at its
+next use; a shader that the driver rejects is not compiled again.
 
 `sum` is a two-level reduction: each workgroup reduces 256 elements in shared memory
 to one partial, and the host adds the partials: floats in double precision, and

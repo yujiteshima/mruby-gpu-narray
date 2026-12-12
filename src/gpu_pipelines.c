@@ -116,34 +116,54 @@ static int g_variant_count = 0, g_variant_capa = 0;
  * (high half) and its opcode (low half).
  *
  *   OpDecorate      target-id SpecId constant_id
- *   OpSpecConstant  type-id result-id value        (a 32-bit scalar) */
+ *   OpSpecConstant  type-id result-id value        (a 32-bit scalar)
+ *
+ * A specialization constant can also be a Boolean (OpSpecConstantTrue,
+ * OpSpecConstantFalse), a 64-bit scalar (OpSpecConstant with two value
+ * words), a composite or an expression. This file sets none of those. */
 enum {
   SPV_MAGIC = 0x07230203, SPV_HEADER_WORDS = 5,
-  SPV_OP_SPEC_CONSTANT = 50, SPV_OP_DECORATE = 71, SPV_DECORATION_SPEC_ID = 1,
+  SPV_OP_SPEC_CONSTANT_TRUE = 48, SPV_OP_SPEC_CONSTANT = 50, SPV_OP_SPEC_CONSTANT_OP = 52,
+  SPV_OP_DECORATE = 71, SPV_DECORATION_SPEC_ID = 1,
 };
 
+typedef enum {
+  SPEC_SET = 0,
+  SPEC_MALFORMED,   /* not a module, or an instruction runs past its end */
+  SPEC_MISSING,     /* no constant has this constant_id */
+  SPEC_OTHER_KIND   /* it is not a 32-bit scalar; *found_op and *found_len say what it is */
+} SpecResult;
+
 /* Set the default value of the specialization constant `constant_id` of the
- * module `words`. Returns whether the module has that constant. */
-static mrb_bool spirv_set_spec_constant(uint32_t *words, size_t count,
-                                        uint32_t constant_id, uint32_t value) {
-  if (count < SPV_HEADER_WORDS || words[0] != SPV_MAGIC) return FALSE;
+ * module `words`, which must be a 32-bit scalar. */
+static SpecResult spirv_set_spec_constant(uint32_t *words, size_t count,
+                                          uint32_t constant_id, uint32_t value,
+                                          uint32_t *found_op, uint32_t *found_len) {
+  if (count < SPV_HEADER_WORDS || words[0] != SPV_MAGIC) return SPEC_MALFORMED;
   uint32_t target = 0;   /* an id is never 0 */
   for (int pass = 0; pass < 2; pass++) {
     for (size_t i = SPV_HEADER_WORDS; i < count;) {
       uint32_t len = words[i] >> 16, op = words[i] & 0xffff;
-      if (len == 0 || len > count - i) return FALSE;
+      if (len == 0 || len > count - i) return SPEC_MALFORMED;
       if (pass == 0 && op == SPV_OP_DECORATE && len == 4 &&
           words[i + 2] == SPV_DECORATION_SPEC_ID && words[i + 3] == constant_id) {
         target = words[i + 1];
-      } else if (pass == 1 && op == SPV_OP_SPEC_CONSTANT && len == 4 && words[i + 2] == target) {
+      } else if (pass == 1 && op >= SPV_OP_SPEC_CONSTANT_TRUE && op <= SPV_OP_SPEC_CONSTANT_OP &&
+                 len >= 3 && words[i + 2] == target) {
+        /* Every OpSpecConstant* is: type-id result-id operands. */
+        if (op != SPV_OP_SPEC_CONSTANT || len != 4) {
+          *found_op = op;
+          *found_len = len;
+          return SPEC_OTHER_KIND;
+        }
         words[i + 3] = value;
-        return TRUE;
+        return SPEC_SET;
       }
       i += len;
     }
-    if (target == 0) return FALSE;
+    if (target == 0) return SPEC_MISSING;
   }
-  return FALSE;
+  return SPEC_MISSING;   /* decorated, but never defined */
 }
 
 /* "elementwise_f32(op 2, a 1, b 0, bkind 2, rank 2, pow2 1)", for error messages. */
@@ -180,20 +200,43 @@ static ElementwiseEntry *elementwise_entry(mrb_state *mrb, const ElementwiseVari
   char name[96];
   variant_name(v, name, sizeof(name));
   for (uint32_t id = 0; id < ELEMENTWISE_SPEC_COUNT; id++) {
-    if (!spirv_set_spec_constant(words, pipe_shaders[module].size / sizeof(uint32_t), id, v->spec[id])) {
-      mrb_raisef(mrb, E_RUNTIME_ERROR,
-        "mruby-gpu-narray: shader '%s' has no specialization constant %i; "
-        "its header does not match src/gpu_pipelines.c", pipe_shaders[module].name, (mrb_int)id);
+    uint32_t op = 0, len = 0;
+    switch (spirv_set_spec_constant(words, pipe_shaders[module].size / sizeof(uint32_t), id,
+                                    v->spec[id], &op, &len)) {
+      case SPEC_SET:
+        break;
+      case SPEC_MISSING:
+        mrb_raisef(mrb, E_RUNTIME_ERROR,
+          "mruby-gpu-narray: shader '%s' has no specialization constant %i; "
+          "its header does not match src/gpu_pipelines.c", pipe_shaders[module].name, (mrb_int)id);
+        break;
+      case SPEC_OTHER_KIND:
+        mrb_raisef(mrb, E_RUNTIME_ERROR,
+          "mruby-gpu-narray: specialization constant %i of shader '%s' is not a 32-bit scalar "
+          "(SPIR-V opcode %i, %i words), and src/gpu_pipelines.c sets only those: "
+          "declare it as uint or int, not bool or a 64-bit type",
+          (mrb_int)id, pipe_shaders[module].name, (mrb_int)op, (mrb_int)len);
+        break;
+      case SPEC_MALFORMED:
+        mrb_raisef(mrb, E_RUNTIME_ERROR,
+          "mruby-gpu-narray: the header of shader '%s' does not hold a SPIR-V module",
+          pipe_shaders[module].name);
+        break;
     }
   }
 
   ElementwiseEntry *e = &g_variants[g_variant_count];
   e->variant = *v;
-  /* A rejected shader does not raise here: dispatch_elementwise reports it,
-   * at this use and at every later one. */
+  /* A failure does not raise here: dispatch_elementwise reports it. */
   e->pipeline = gpu_rt_pipeline_create(mrb, gpu_rt_context_get(mrb), words, pipe_shaders[module].size,
                                        &pipe_layouts[module], name, &e->error);
-  g_variant_count++;
+  /* A shader that the driver rejects will be rejected again, so that entry is
+   * kept, and every later use reports it without compiling again. Running
+   * out of memory says nothing about the shader, and may pass: that entry is
+   * not kept (it stays valid until the next call), so the next use tries
+   * again. Pipelines are made in the middle of a program, one per
+   * combination, and one bad moment must not disable an operation for good. */
+  if (e->pipeline || e->error.kind != GPU_RT_ERROR_OUT_OF_MEMORY) g_variant_count++;
   mrb_gc_arena_restore(mrb, ai);
   return e;
 }
@@ -206,6 +249,12 @@ void dispatch_elementwise(mrb_state *mrb, const ElementwiseVariant *variant, con
   if (!e->pipeline) {
     char name[96];
     variant_name(variant, name, sizeof(name));
+    if (e->error.kind == GPU_RT_ERROR_OUT_OF_MEMORY) {
+      mrb_raisef(mrb, gpu_rt_error_class(mrb, e->error.kind),
+        "no memory to create the pipeline of shader '%s' (%s): %s (VkResult %d). "
+        "It is created again at the next use of this operation, so free some arrays and retry.",
+        name, label, e->error.reason, (int)e->error.vk_result);
+    }
     mrb_raisef(mrb, gpu_rt_error_class(mrb, e->error.kind),
       "the Vulkan driver rejected shader '%s': %s (VkResult %d). "
       "The shader is built into mruby, so this is a device or driver "

@@ -665,6 +665,31 @@ chain = ((mixed + 1) * GPU::UInt8.new(6).seq - GPU::UInt16.new(6).fill(2)) / 2.0
 assert_true("pipelines made while a batch is recorded", GPU.pending == 4, "pending = #{GPU.pending}")
 assert_eq("and the batch gives the values", [-1.0, 0.0, 2.0, 5.0, 9.0, 14.0], chain.to_a)
 
+# Which operations share a pipeline (README, "How it works"). The count is
+# the runtime's, read through its test bindings, so this runs only in a build
+# that has mruby-gpu-runtime's test/capi gem.
+if Object.const_defined?(:GPURuntimeTest) && GPURuntimeTest.respond_to?(:pipeline_count)
+  made = lambda do |&block|
+    GPU.sync
+    before = GPURuntimeTest.pipeline_count
+    block.call
+    GPU.sync
+    GPURuntimeTest.pipeline_count - before
+  end
+  share = GPU::SFloat.new(8, 8).seq
+  made.call { share * 2; share[0...4, 0...4]; share[0...3, 0...3]; share + share[0...1, true] }
+  assert_eq("an operation done again makes no pipeline", 0, made.call { share * 2 })
+  assert_eq("a * 2 and a * 3 share a pipeline", 0, made.call { share * 3 })
+  assert_eq("an array of another shape shares it too", 0, made.call { GPU::SFloat.new(3, 5, 7).seq * 4 })
+  assert_eq("slices of power-of-two extents share a pipeline", 0, made.call { share[0...2, 4...8] })
+  assert_eq("and so do slices of other extents", 0, made.call { share[1...7, 2...5] })
+  assert_eq("a broadcast of another size shares one", 0,
+            made.call { GPU::SFloat.new(16, 16).seq + GPU::SFloat.new(1, 16).seq })
+  # No test above multiplies two UInt16 arrays with broadcasting.
+  fresh = made.call { GPU::UInt16.new(4, 4).seq * GPU::UInt16.new(4, 1).seq }
+  assert_eq("an operation on dtypes not used before makes one", 1, fresh)
+end
+
 # ---- labels: GPU.profile names each operation ----
 if GPU.respond_to?(:profile)
   pa = GPU::Int32[[1, 2], [3, 4]]
