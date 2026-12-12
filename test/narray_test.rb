@@ -1,8 +1,10 @@
 # mruby-gpu-narray -- known-value tests (no CPU-backend parity; Vulkan only).
 # The first part is the one-dimensional float32 suite; the dtypes, shapes,
 # reshape, slicing, broadcasting and cast are tested from "dtype classes" on,
-# and complex arrays, fft2, ifft2 and fftfreq from "complex arrays" on. Run it
-# from the gem's root: the NumPy reference is read from test/fixtures/.
+# complex arrays, fft2, ifft2 and fftfreq from "complex arrays" on, and
+# save_npy and load_npy from ".npy files" on. Run it from the gem's root: the
+# NumPy references are read from test/fixtures/, and the .npy tests write
+# test/tmp_written.npy and delete it.
 # Run: mruby test/narray_test.rb
 
 $pass = 0
@@ -1187,6 +1189,168 @@ end
 assert_raise("Int32 + 2**40 -> RangeError", RangeError) { GPU::Int32[1] + 2**40 }
 assert_ints("Int32.cast([2**40 + 3]) wraps", [3], GPU::Int32.cast([2**40 + 3]).to_a)
 assert_eq("SFloat + 2**40", [2.0**40], (GPU::SFloat[0.0] + 2**40).to_a)
+
+# ---- .npy files ----
+#
+# test/fixtures/npy/ holds files that NumPy wrote (tools/npy_fixtures.py):
+# arrays that load_npy must load, with their values spelled out again here,
+# and files that it must reject, named bad_*.npy. save_npy is checked against
+# the same files: what it writes for an array must be byte for byte what
+# numpy.save wrote for it, so that numpy.load reads it. (tools/npy_fixtures.py
+# --check runs numpy.load itself on files written here; CI has no NumPy.)
+NPY_DIR = "test/fixtures/npy"
+NPY_TMP = "test/tmp_written.npy"
+
+def assert_npy_error(label, name, part, klass = GPU::NArray)
+  begin
+    klass.load_npy("#{NPY_DIR}/#{name}.npy")
+  rescue GPU::NpyError => e
+    return e.message.include?(part) && e.message.start_with?("#{NPY_DIR}/#{name}.npy: ") ?
+      ok(label) : ng(label, "the message is #{e.message.inspect}, without #{part.inspect} or the path")
+  rescue => e
+    return ng(label, "expected GPU::NpyError, got #{e.class}: #{e.message}")
+  end
+  ng(label, "expected GPU::NpyError, but nothing was raised")
+end
+
+if Object.const_defined?(:File) && File.exist?("#{NPY_DIR}/f32_2d.npy")
+  npy_k = (0...8).map { |k| [k.to_f, 0.25 - 0.5 * k] }
+  # name => [class, shape, to_a]
+  npy_arrays = {
+    "f32_1d"      => [GPU::SFloat, [5], [-1.0, -0.5, 0.0, 0.5, 1.0]],
+    "f32_2d"      => [GPU::SFloat, [3, 4], GPU::SFloat.new(3, 4).seq(0, 0.25).to_a],
+    "f32_4d"      => [GPU::SFloat, [2, 3, 4, 5], GPU::SFloat.new(2, 3, 4, 5).seq.to_a],
+    # The largest float32 and the smallest subnormal, as powers of two, so
+    # that they are exact.
+    "f32_special" => [GPU::SFloat, [5], [INF, -INF, (2.0 - 2.0**-23) * 2.0**127, 2.0**-149, -0.0]],
+    "u8_2d"       => [GPU::UInt8, [2, 3], [[0, 1, 127], [128, 254, 255]]],
+    "u16_1d"      => [GPU::UInt16, [5], [0, 1, 255, 256, 65535]],
+    "i32_2d"      => [GPU::Int32, [2, 2], [[-2147483648, -1], [0, 2147483647]]],
+    "c64_1d"      => [GPU::SComplex, [3], [[1.0, 2.0], [-3.5, 0.0], [0.0, -0.25]]],
+    "c64_3d"      => [GPU::SComplex, [2, 2, 2], [[npy_k[0, 2], npy_k[2, 2]], [npy_k[4, 2], npy_k[6, 2]]]],
+    "empty_f32"   => [GPU::SFloat, [0], []],
+    "empty_u8"    => [GPU::UInt8, [2, 0, 3], [[], []]],
+    "empty_c64"   => [GPU::SComplex, [0, 4], []],
+  }
+
+  npy_arrays.each do |name, (klass, shape, values)|
+    path = "#{NPY_DIR}/#{name}.npy"
+    a = GPU::NArray.load_npy(path)
+    assert_eq("load_npy #{name}: the class", klass, a.class)
+    assert_eq("load_npy #{name}: the shape", shape, a.shape)
+    klass == GPU::SFloat || klass == GPU::SComplex ?
+      assert_eq("load_npy #{name}: the values", values, a.to_a) :
+      assert_ints("load_npy #{name}: the values", values, a.to_a)
+
+    # What was loaded, saved again, is the file that NumPy wrote. This also
+    # holds the bits that == does not see: the sign of -0.0.
+    assert_true("save_npy #{name}: returns the array", a.save_npy(NPY_TMP).equal?(a))
+    assert_true("save_npy #{name}: the bytes that numpy.save writes", File.read(NPY_TMP) == File.read(path))
+
+    # The same from an array made here, not read from the file. An empty
+    # GPU::SComplex cannot be made from an Array.
+    next if name == "empty_c64"
+    made = values.empty? || values.flatten.empty? ? klass.new(*shape) : klass.cast(values)
+    made.save_npy(NPY_TMP)
+    assert_true("save_npy #{name}: an array made here gives the same bytes", File.read(NPY_TMP) == File.read(path))
+  end
+
+  # A dtype class loads its own dtype, and says so when the file holds another.
+  assert_eq("GPU::SFloat.load_npy of float32", GPU::SFloat, GPU::SFloat.load_npy("#{NPY_DIR}/f32_1d.npy").class)
+  assert_eq("GPU::SComplex.load_npy of complex64", [3], GPU::SComplex.load_npy("#{NPY_DIR}/c64_1d.npy").shape)
+  assert_raise("GPU::SFloat.load_npy of uint8 -> TypeError", TypeError) { GPU::SFloat.load_npy("#{NPY_DIR}/u8_2d.npy") }
+  assert_raise("GPU::SFloat.load_npy of complex64 -> TypeError", TypeError) { GPU::SFloat.load_npy("#{NPY_DIR}/c64_1d.npy") }
+  assert_raise("GPU::SComplex.load_npy of float32 -> TypeError", TypeError) { GPU::SComplex.load_npy("#{NPY_DIR}/f32_2d.npy") }
+  begin
+    GPU::Int32.load_npy("#{NPY_DIR}/u16_1d.npy")
+    ng("the TypeError names both dtypes", "nothing was raised")
+  rescue TypeError => e
+    assert_true("the TypeError names both dtypes",
+                e.message.include?("GPU::Int32") && e.message.include?("uint16") && e.message.include?("GPU::UInt16"), e.message)
+  end
+
+  # complex64 keeps its shape: [3] in the file, a float32 buffer of [3, 2] here.
+  z = GPU::NArray.load_npy("#{NPY_DIR}/c64_1d.npy")
+  assert_eq("a loaded complex64 array computes", [[2.0, 4.0], [-7.0, 0.0], [0.0, -0.5]], (z * 2.0).to_a)
+  # A float32 array whose last dimension is 2 stays float32.
+  GPU::SFloat[[1, 2], [3, 4], [5, 6]].save_npy(NPY_TMP)
+  pair = GPU::NArray.load_npy(NPY_TMP)
+  assert_eq("an SFloat of shape [3, 2] stays an SFloat", [GPU::SFloat, [3, 2]], [pair.class, pair.shape])
+
+  # Headers that numpy.save does not write today, and numpy.load reads.
+  f32_2d = npy_arrays["f32_2d"][2]
+  { "f32_2d_v2"    => "format version 2.0",
+    "f32_2d_v3"    => "format version 3.0",
+    "f32_2d_plain" => "keys in another order, double quotes, no padding" }.each do |name, what|
+    a = GPU::NArray.load_npy("#{NPY_DIR}/#{name}.npy")
+    assert_eq("load_npy: #{what}", [GPU::SFloat, f32_2d], [a.class, a.to_a])
+  end
+  assert_ints("load_npy: Python 2's (5L,), padded to 16", [0, 1, 255, 256, 65535],
+              GPU::NArray.load_npy("#{NPY_DIR}/u16_1d_py2.npy").to_a)
+  assert_ints("load_npy: '<u1' is uint8", [[0, 1, 127], [128, 254, 255]],
+              GPU::UInt8.load_npy("#{NPY_DIR}/u8_2d_lt.npy").to_a)
+
+  # Saving reads the array, so it waits for the batch: results of GPU work.
+  (GPU::SFloat[[1, 2], [3, 4]] + GPU::SFloat[[10, 20], [30, 40]]).save_npy(NPY_TMP)
+  assert_eq("save_npy of a pending result", [[11.0, 22.0], [33.0, 44.0]], GPU::NArray.load_npy(NPY_TMP).to_a)
+  spec = GPU::SFloat.new(8).seq.rfft
+  spec.save_npy(NPY_TMP)
+  back = GPU::NArray.load_npy(NPY_TMP)
+  assert_eq("save_npy of a spectrum round-trips", [GPU::SComplex, [8], spec.to_a], [back.class, back.shape, back.to_a])
+  assert_eq("a loaded array is an operand", [[2.0, 4.0], [6.0, 8.0]],
+            (GPU::NArray.load_npy("#{NPY_DIR}/f32_2d.npy")[0...2, 0...2] * 8 + GPU::SFloat[[2, 2], [-2, -2]]).to_a)
+  # 300,000 elements: more than one page, and past stdio's buffer.
+  big = GPU::Int32.new(300, 1000).seq(-150000)
+  big.save_npy(NPY_TMP)
+  big_back = GPU::Int32.load_npy(NPY_TMP)
+  assert_eq("a larger array round-trips", [[300, 1000], big.sum, -150000, 149999],
+            [big_back.shape, big_back.sum, big_back[0, 0], big_back[299, 999]])
+  assert_eq("its file is the header and the data", 128 + 4 * 300000, File.size(NPY_TMP))
+
+  # ---- what the gem cannot hold: GPU::NpyError, with the reason ----
+  assert_npy_error("Fortran order is rejected", "bad_fortran", "Fortran (column-major) order")
+  assert_npy_error("big-endian float32 is rejected", "bad_big_endian", "big-endian ('>f4')")
+  assert_npy_error("big-endian complex64 is rejected", "bad_big_endian_c64", "big-endian ('>c8')")
+  { "bad_f64" => "<f8", "bad_f16" => "<f2", "bad_i64" => "<i8", "bad_i16" => "<i2", "bad_i8" => "|i1",
+    "bad_u32" => "<u4", "bad_bool" => "|b1", "bad_c128" => "<c16", "bad_str" => "<U2",
+    "bad_object" => "|O" }.each do |name, descr|
+    assert_npy_error("dtype #{descr} is rejected", name, "dtype '#{descr}' is not supported")
+  end
+  assert_npy_error("a structured dtype is rejected", "bad_structured", "structured dtype")
+  assert_npy_error("five dimensions are rejected", "bad_5d", "5 dimensions")
+  assert_npy_error("a complex64 array of four dimensions is rejected", "bad_c64_4d", "1 to 3 dimensions")
+  assert_npy_error("a zero-dimensional array is rejected", "bad_0d", "zero-dimensional")
+  assert_npy_error("more than 2**32 - 1 elements are rejected", "bad_too_many", "too large")
+  assert_npy_error("an extent past 2**32 - 1 is rejected", "bad_extent", "too large")
+  assert_npy_error("format version 4.0 is rejected", "bad_version", "version 4.0")
+  assert_npy_error("a dtype class rejects them the same way", "bad_f64", "dtype '<f8'", GPU::SFloat)
+
+  # ---- not a .npy file, or a damaged one ----
+  assert_npy_error("a file without the magic string", "bad_magic", "not a .npy file")
+  assert_npy_error("an empty file", "bad_empty", "not a .npy file")
+  assert_npy_error("a file cut inside the version and length", "bad_cut_prefix", "ends inside its header")
+  assert_npy_error("a file cut inside the header", "bad_cut_header", "ends inside its header")
+  assert_npy_error("a file cut inside the data", "bad_cut_data", "describes 48 bytes of data, and it holds 43")
+  assert_npy_error("a header without 'shape'", "bad_no_shape", "no 'shape'")
+  assert_npy_error("a header with another key", "bad_extra_key", "unexpected key 'x'")
+  assert_npy_error("a header that is not a dictionary", "bad_not_dict", "not a dictionary")
+  assert_npy_error("a negative extent", "bad_shape", "not a number")
+  assert_npy_error("a file that does not exist", "no_such_file", "cannot open the file for reading")
+
+  # ---- arguments, and files that cannot be written ----
+  assert_raise("save_npy into a directory that does not exist -> GPU::NpyError", GPU::NpyError) do
+    GPU::SFloat[1, 2].save_npy("test/no_such_directory/a.npy")
+  end
+  assert_raise("GPU::NpyError is a StandardError", StandardError) { GPU::NArray.load_npy("#{NPY_DIR}/bad_magic.npy") }
+  assert_raise("load_npy without a path -> ArgumentError", ArgumentError) { GPU::NArray.load_npy }
+  assert_raise("load_npy of a non-String -> TypeError", TypeError) { GPU::NArray.load_npy(1) }
+  assert_raise("save_npy of a non-String -> TypeError", TypeError) { GPU::SFloat[1].save_npy(nil) }
+  assert_raise("a path with a NUL byte -> ArgumentError", ArgumentError) { GPU::NArray.load_npy("a\0b.npy") }
+
+  File.delete(NPY_TMP) if File.exist?(NPY_TMP)
+else
+  puts "SKIP the .npy tests: #{NPY_DIR} cannot be read (run from the gem's root, with mruby-io)"
+end
 
 # ---- summary ----
 puts

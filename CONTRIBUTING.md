@@ -92,7 +92,9 @@ make -C shader     # shader/*.comp -> src/shader/<name>_spv.h
 `test/narray_test.rb` uses known-value assertions (there is no CPU-backend
 parity yet). Please add cases there for any behavior you change or add, and make
 sure it prints `ALL TESTS PASSED` before opening a PR. Run it from the gem's
-root: it reads `test/fixtures/fft_numpy.txt`, NumPy's results for the FFT tests.
+root: it reads `test/fixtures/fft_numpy.txt`, NumPy's results for the FFT tests, and
+the `.npy` files in `test/fixtures/npy/`, and it writes `test/tmp_written.npy` and
+deletes it.
 
 That fixture is written by `tools/fft_reference.py`. To change it, make a NumPy
 environment inside the tree (it is not committed), and commit the new fixture:
@@ -101,6 +103,39 @@ environment inside the tree (it is not committed), and commit the new fixture:
 python3 -m venv tools/.venv && tools/.venv/bin/pip install numpy
 tools/.venv/bin/python tools/fft_reference.py
 ```
+
+The `.npy` tests read `test/fixtures/npy/`: files that NumPy wrote, some to load and
+some (`bad_*.npy`) to reject. `tools/npy_fixtures.py` writes them, with the same
+environment:
+
+```sh
+tools/.venv/bin/python tools/npy_fixtures.py
+```
+
+The test script compares what `save_npy` writes with those files, byte for byte, since
+CI has no NumPy. To have NumPy itself load files written by the gem, after a change
+to `src/npy.c`:
+
+```sh
+mkdir -p /tmp/npy && mruby tools/npy_write.rb /tmp/npy
+tools/.venv/bin/python tools/npy_fixtures.py --check /tmp/npy    # expect: ALL FILES LOADED
+```
+
+The arrays are written out three times, in `tools/npy_fixtures.py`,
+`tools/npy_write.rb` and `test/narray_test.rb`: change them together.
+
+## Core and binding
+
+New C is laid out in two layers, so that it can also be compiled without mruby:
+
+- a **core** in plain C, which includes no mruby header (and so not `gpu_runtime.h`
+  either), takes and returns C types and buffers, and reports an error as a value: a
+  status and a message. `src/npy.h` and `src/npy.c` are one.
+- a **binding for mruby**, which parses arguments, wraps buffers in classes, defines
+  the methods and raises the core's errors: `src/gpu_narray_npy.c`.
+
+A core function must not leave something open that the binding would have to release
+before raising: `npy.c` closes its file before it returns.
 
 ## Error handling
 
