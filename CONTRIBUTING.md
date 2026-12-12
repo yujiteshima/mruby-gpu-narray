@@ -78,6 +78,14 @@ make -C shader     # shader/*.comp -> src/shader/<name>_spv.h
 - A shader can have several builds, each with a `-D` define and a header of
   its own: `elementwise.comp` has one per output dtype, and `sum.comp` has
   `sum` and `sum_int`. `shader/Makefile` lists them.
+- `elementwise.comp` reads its operation and the dtypes of its inputs from
+  specialization constants (`layout(constant_id = N)`), and
+  `src/gpu_pipelines.c` makes one pipeline for each combination in use by
+  writing the values into a copy of the module. The `constant_id` numbers are
+  the indices of `ElementwiseVariant.spec` in `src/narray_internal.h`: change
+  them together. Do not move such a choice into a push constant: an `if` on a
+  push constant is paid for by every element
+  ([#27](https://github.com/yujiteshima/mruby-gpu-narray/issues/27)).
 
 ## Tests
 

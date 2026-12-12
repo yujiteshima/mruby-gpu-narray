@@ -532,17 +532,17 @@ static mrb_value narray_fill(mrb_state *mrb, mrb_value self) {
  * Element-wise operations (run on the GPU)
  *
  * One shader does all of them (shader/elementwise.comp), built once per
- * output dtype. A dispatch says, in push constants, which operation it is,
- * the dtypes of its inputs, and where each output element reads its inputs:
- * that is what broadcasting and slicing are.
+ * output dtype. Which operation a dispatch is, the dtypes of its inputs and
+ * how an output element finds its inputs choose the pipeline
+ * (ElementwiseVariant). Where each output element reads its inputs is in
+ * push constants: that is what broadcasting and slicing are.
  * ========================================================================= */
 
 enum { OP_ADD = 0, OP_SUB, OP_MUL, OP_DIV, OP_COPY };
-enum { FLAG_A_DIRECT = 1, FLAG_B_DIRECT = 2, FLAG_B_SCALAR = 4 };
 
 /* The push-constant block of elementwise.comp. */
 typedef struct {
-  uint32_t n, op, adtype, bdtype, flags, scalar, aoff, pad;
+  uint32_t n, scalar, aoff, pad;
   uint32_t oshape[4], astr[4], bstr[4];
 } ElementwisePush;
 
@@ -551,41 +551,86 @@ static uint32_t elems_per_word(gpu_rt_dtype dtype) {
   return dtype == GPU_RT_DTYPE_UINT8 ? 4 : dtype == GPU_RT_DTYPE_UINT16 ? 2 : 1;
 }
 
-/* Record c = a (op) b. `b` is NULL for a scalar and for a copy; the binding
- * still needs a buffer, so `a` is bound there and not read. One invocation
- * writes one word of c, so the dispatch covers c's words, not its elements. */
-static void elementwise_dispatch(mrb_state *mrb, gpu_rt_buffer *a, gpu_rt_buffer *b,
-                                 gpu_rt_buffer *c, ElementwisePush *push, const char *label) {
-  gpu_rt_dtype out = gpu_rt_buffer_dtype(mrb, c);
-  PipeId pipe = (PipeId)(PIPE_ELEMENTWISE_F32 + out);
-  ensure_pipeline(mrb, pipe);
+/* Record c = a (op) b. `b` is NULL for a scalar (`bkind` says which) and for
+ * a copy; the binding still needs a buffer, so `a` is bound there and not
+ * read. `rank` is 0 when output element i reads a[i] and b[i], and otherwise
+ * what push_index returned. One invocation writes one word of c, so the
+ * dispatch covers c's words, not its elements. */
+static void elementwise_dispatch(mrb_state *mrb, uint32_t op, uint32_t bkind, uint32_t rank,
+                                 gpu_rt_buffer *a, gpu_rt_buffer *b, gpu_rt_buffer *c,
+                                 ElementwisePush *push, const char *label) {
+  /* What the pipeline does not read is 0, so that fewer pipelines are made. */
+  ElementwiseVariant variant = {
+    .spec = { op, gpu_rt_buffer_dtype(mrb, a), b ? gpu_rt_buffer_dtype(mrb, b) : 0, bkind, rank,
+              rank > 1 },
+    .out = gpu_rt_buffer_dtype(mrb, c),
+  };
+  /* The shader divides by the last rank - 1 extents, and shifts instead when
+   * they are all powers of two. */
+  for (uint32_t d = 5 - rank; rank > 1 && d < 4; d++) {
+    if ((push->oshape[d] & (push->oshape[d] - 1)) != 0) variant.spec[5] = 0;
+  }
   push->n = narray_len(mrb, c);
-  push->adtype = gpu_rt_buffer_dtype(mrb, a);
-  push->bdtype = b ? gpu_rt_buffer_dtype(mrb, b) : 0;
-  uint32_t epw = elems_per_word(out);
+  uint32_t epw = elems_per_word(variant.out);
   uint32_t words = push->n / epw + (push->n % epw ? 1 : 0);
   gpu_rt_buffer *bufs[3] = {a, b ? b : a, c};
-  dispatch_compute(mrb, pipe, label, bufs, 3, push, sizeof(*push),
-                   words / 256 + (words % 256 ? 1 : 0), 1, 1);
+  dispatch_elementwise(mrb, &variant, label, bufs, push, sizeof(*push),
+                       words / 256 + (words % 256 ? 1 : 0));
 }
 
-/* The output shape, padded on the left with 1 to four dimensions. */
-static void push_out_shape(ElementwisePush *push, uint32_t ndim, const uint32_t *shape) {
-  for (uint32_t d = 0; d < 4; d++) push->oshape[d] = 1;
-  for (uint32_t d = 0; d < ndim; d++) push->oshape[4 - ndim + d] = shape[d];
-}
-
-/* The steps of an operand of shape `shape` broadcast to the output: its
- * row-major stride where it has the dimension, and
- * 0 where it is missing or has extent 1, so that every output index reads its
- * one element there. */
-static void broadcast_strides(uint32_t ndim, const uint32_t *shape, uint32_t str[4]) {
-  for (uint32_t d = 0; d < 4; d++) str[d] = 0;
+/* The steps of an operand of shape `shape` broadcast to an output of `ndim`
+ * dimensions, aligned at the last one: its row-major stride where it has the
+ * dimension, and 0 where it is missing or has extent 1, so that every output
+ * index reads its one element there. */
+static void broadcast_strides(uint32_t ndim, uint32_t opnd_ndim, const uint32_t *shape,
+                              uint32_t str[GPU_RT_MAX_DIMS]) {
+  for (uint32_t d = 0; d < ndim; d++) str[d] = 0;
   uint32_t stride = 1;
-  for (uint32_t d = ndim; d-- > 0;) {
-    str[4 - ndim + d] = shape[d] == 1 ? 0 : stride;
+  for (uint32_t d = opnd_ndim; d-- > 0;) {
+    str[ndim - opnd_ndim + d] = shape[d] == 1 ? 0 : stride;
     stride *= shape[d];
   }
+}
+
+/* Fill the indexed part of the block: the output's shape and the steps of a
+ * and b (`bstr` is NULL when there is no b), one entry per output dimension.
+ * Returns the rank the shader has to index with, 1 to 4.
+ *
+ * The shader divides once per dimension after the first, and a division is
+ * slow where the GPU has no instruction for it (V3D), so the dimensions are
+ * reduced first:
+ *  - a dimension of extent 1 is dropped: its index is always 0;
+ *  - two neighbours become one where both operands step through them as
+ *    through a single dimension: the outer step is the inner step times the
+ *    inner extent. Both steps being 0 is such a case.
+ * So [h, w, 2] * [h, w, 1] runs as [h * w, 2] * [h * w, 1] with one division,
+ * and a slice of a one-dimensional array, or an operand of one element, with
+ * none. */
+static uint32_t push_index(ElementwisePush *push, uint32_t ndim, const uint32_t *shape,
+                           const uint32_t *astr, const uint32_t *bstr) {
+  uint32_t os[GPU_RT_MAX_DIMS], as[GPU_RT_MAX_DIMS], bs[GPU_RT_MAX_DIMS], rank = 0;
+  for (uint32_t d = 0; d < ndim; d++) {
+    uint32_t sa = astr[d], sb = bstr ? bstr[d] : 0;
+    if (shape[d] == 1) continue;
+    if (rank > 0 && as[rank - 1] == sa * shape[d] && bs[rank - 1] == sb * shape[d]) {
+      os[rank - 1] *= shape[d];
+      as[rank - 1] = sa;
+      bs[rank - 1] = sb;
+    } else {
+      os[rank] = shape[d]; as[rank] = sa; bs[rank] = sb;
+      rank++;
+    }
+  }
+  for (uint32_t d = 0; d < 4; d++) {
+    push->oshape[d] = 1;
+    push->astr[d] = push->bstr[d] = 0;
+  }
+  for (uint32_t d = 0; d < rank; d++) {
+    push->oshape[4 - rank + d] = os[d];
+    push->astr[4 - rank + d] = as[d];
+    push->bstr[4 - rank + d] = bs[d];
+  }
+  return rank ? rank : 1;
 }
 
 /* The dtype of an operation between two arrays: float32 if either is, else
@@ -667,14 +712,16 @@ static mrb_value binop_nn(mrb_state *mrb, mrb_value self, mrb_value other, uint3
   mrb_value result = narray_create(mrb, klass, out, on, os);
   gpu_rt_buffer *c = gpu_rt_buffer_get(mrb, result);
 
-  ElementwisePush push = { .op = op };
-  push_out_shape(&push, on, os);
-  broadcast_strides(an, as, push.astr);
-  broadcast_strides(bn, bs, push.bstr);
+  ElementwisePush push = {0};
+  uint32_t rank = 0;
   /* An operand with as many elements as the output is not broadcast. */
-  if (narray_len(mrb, a) == narray_len(mrb, c)) push.flags |= FLAG_A_DIRECT;
-  if (narray_len(mrb, b) == narray_len(mrb, c)) push.flags |= FLAG_B_DIRECT;
-  elementwise_dispatch(mrb, a, b, c, &push, label);
+  if (narray_len(mrb, a) != narray_len(mrb, c) || narray_len(mrb, b) != narray_len(mrb, c)) {
+    uint32_t astr[GPU_RT_MAX_DIMS], bstr[GPU_RT_MAX_DIMS];
+    broadcast_strides(on, an, as, astr);
+    broadcast_strides(on, bn, bs, bstr);
+    rank = push_index(&push, on, os, astr, bstr);
+  }
+  elementwise_dispatch(mrb, op, ELEMENTWISE_B_ARRAY, rank, a, b, c, &push, label);
   return result;
 }
 
@@ -689,7 +736,7 @@ static mrb_value binop_scalar(mrb_state *mrb, mrb_value self, mrb_value scalar, 
   if (is_scomplex(mrb, self) && op != OP_MUL && op != OP_DIV) {
     complex_unsupported(mrb, "a complex array", op, "a number");
   }
-  ElementwisePush push = { .op = op, .flags = FLAG_A_DIRECT | FLAG_B_SCALAR };
+  ElementwisePush push = {0};
   gpu_rt_dtype out = adt;
 
   if (adt != GPU_RT_DTYPE_FLOAT32 && !mrb_float_p(scalar)) {
@@ -709,8 +756,8 @@ static mrb_value binop_scalar(mrb_state *mrb, mrb_value self, mrb_value scalar, 
   gpu_rt_buffer_shape(mrb, a, shape);
   struct RClass *klass = out == adt ? mrb_obj_class(mrb, self) : dtype_class(mrb, out);
   mrb_value result = narray_create(mrb, klass, out, ndim, shape);
-  push_out_shape(&push, ndim, shape);
-  elementwise_dispatch(mrb, a, NULL, gpu_rt_buffer_get(mrb, result), &push, label);
+  elementwise_dispatch(mrb, op, ELEMENTWISE_B_SCALAR, 0, a, NULL, gpu_rt_buffer_get(mrb, result),
+                       &push, label);
   return result;
 }
 
@@ -741,16 +788,17 @@ static mrb_value narray_neg(mrb_state *mrb, mrb_value self) {
 }
 
 /* A copy of `a` with the given class, dtype and shape, converted on the GPU.
- * With `push` NULL the elements are taken in order (cast, reshape). */
+ * With `astr` NULL the elements are taken in order (cast, reshape). Otherwise
+ * output element (i0, i1, ...) is a's element aoff + i0 * astr[0] + ...
+ * (slicing). */
 static mrb_value copy_dispatch(mrb_state *mrb, gpu_rt_buffer *a, struct RClass *klass,
                                gpu_rt_dtype dtype, uint32_t ndim, const uint32_t *shape,
-                               ElementwisePush *push, const char *label) {
-  ElementwisePush direct = { .flags = FLAG_A_DIRECT };
-  if (!push) push = &direct;
-  push->op = OP_COPY;
+                               uint32_t aoff, const uint32_t *astr, const char *label) {
+  ElementwisePush push = { .aoff = aoff };
   mrb_value result = narray_create(mrb, klass, dtype, ndim, shape);
-  push_out_shape(push, ndim, shape);
-  elementwise_dispatch(mrb, a, NULL, gpu_rt_buffer_get(mrb, result), push, label);
+  uint32_t rank = astr ? push_index(&push, ndim, shape, astr, NULL) : 0;
+  elementwise_dispatch(mrb, OP_COPY, ELEMENTWISE_B_NONE, rank, a, NULL,
+                       gpu_rt_buffer_get(mrb, result), &push, label);
   return result;
 }
 
@@ -764,7 +812,7 @@ static mrb_value cast_from_narray(mrb_state *mrb, struct RClass *klass, mrb_valu
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, src);
   uint32_t shape[GPU_RT_MAX_DIMS];
   gpu_rt_buffer_shape(mrb, a, shape);
-  return copy_dispatch(mrb, a, klass, dtype, gpu_rt_buffer_ndim(mrb, a), shape, NULL, "cast");
+  return copy_dispatch(mrb, a, klass, dtype, gpu_rt_buffer_ndim(mrb, a), shape, 0, NULL, "cast");
 }
 
 /* #reshape(2, 3), #reshape([2, 3]) -> a new array with the same elements in
@@ -799,7 +847,7 @@ static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
                buffer_shape_str(mrb, a), (mrb_int)n, want);
   }
   return copy_dispatch(mrb, a, mrb_obj_class(mrb, self), gpu_rt_buffer_dtype(mrb, a),
-                       ndim, shape, NULL, "reshape");
+                       ndim, shape, 0, NULL, "reshape");
 }
 
 /* #[] with one index per dimension. An index is an Integer (negative counts
@@ -896,10 +944,8 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
     return v;
   }
 
-  ElementwisePush push = { .aoff = (uint32_t)offset };
-  for (uint32_t d = 0; d < out_ndim; d++) push.astr[4 - out_ndim + d] = out_stride[d];
   return copy_dispatch(mrb, a, mrb_obj_class(mrb, self), gpu_rt_buffer_dtype(mrb, a),
-                       out_ndim, out_shape, &push, "slice");
+                       out_ndim, out_shape, (uint32_t)offset, out_stride, "slice");
 }
 
 /* #sum -> the sum of every element: a Float for float32, an Integer for the
@@ -1094,13 +1140,12 @@ static mrb_value complex_real(mrb_state *mrb, mrb_value self) {
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
   uint32_t shape[GPU_RT_MAX_DIMS], ndim = gpu_rt_buffer_ndim(mrb, a) - 1;
   gpu_rt_buffer_shape(mrb, a, shape);
-  ElementwisePush push = {0};
-  uint32_t stride = 2;                           /* the part dimension */
+  uint32_t astr[GPU_RT_MAX_DIMS], stride = 2;    /* the part dimension */
   for (uint32_t d = ndim; d-- > 0;) {
-    push.astr[4 - ndim + d] = stride;
+    astr[d] = stride;
     stride *= shape[d];
   }
-  return copy_dispatch(mrb, a, gpu_class(mrb, "SFloat"), GPU_RT_DTYPE_FLOAT32, ndim, shape, &push, "real");
+  return copy_dispatch(mrb, a, gpu_class(mrb, "SFloat"), GPU_RT_DTYPE_FLOAT32, ndim, shape, 0, astr, "real");
 }
 
 /* GPU.fftfreq(n, d = 1.0), GPU::SFloat.fftfreq(n, d = 1.0) -> the sample
