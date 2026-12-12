@@ -156,6 +156,11 @@ truncated toward zero and saturated. Numo wraps an Integer too; NumPy 2 raises
   So an Integer scalar is not reduced to the array's dtype first: `GPU::UInt8[200] / 300`
   is `[0]`. An Integer scalar outside 32 bits raises `RangeError`.
 
+These rules hold for every Integer, also one too large for mruby's native integer
+(`2**64`, with mruby-bigint): it wraps around when written into an integer array, is
+the nearest float32 in an `SFloat`, raises `RangeError` as a scalar of integer
+arithmetic, and is out of range as an extent or an index.
+
 Float arithmetic is IEEE float32, as before.
 
 ### Type promotion

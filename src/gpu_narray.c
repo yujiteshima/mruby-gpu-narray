@@ -158,6 +158,44 @@ static mrb_value narray_create(mrb_state *mrb, struct RClass *klass, gpu_rt_dtyp
   return gpu_rt_buffer_wrap(mrb, klass, buf);
 }
 
+/* An Integer too large for mrb_int. With mruby-bigint (in the default
+ * gembox) 2**64 is such an Integer, and mrb_integer_p() is false for it. The
+ * rules for Integers hold for these too, so every place that takes a number
+ * asks this as well. Without mruby-bigint there is no such object. */
+static mrb_bool big_integer_p(mrb_state *mrb, mrb_value v) {
+  return !mrb_integer_p(v) && !mrb_float_p(v) && mrb_obj_is_kind_of(mrb, v, mrb->integer_class);
+}
+
+/* A number as a double. A big Integer goes through its own to_f, since the
+ * C API has no public way to read one. */
+static double number_to_double(mrb_state *mrb, mrb_value v) {
+  if (big_integer_p(mrb, v)) v = mrb_funcall_argv(mrb, v, mrb_intern_lit(mrb, "to_f"), 0, NULL);
+  return (double)mrb_as_float(mrb, v);
+}
+
+/* The low 32 bits of a big Integer, as an Integer that mrb_int holds: what
+ * wrapping around keeps. Taken 16 bits at a time with Ruby's % and /, which
+ * round toward negative infinity, so a negative value gives its two's
+ * complement, and so that 32-bit mrb_int builds work too. */
+static mrb_value big_integer_low_bits(mrb_state *mrb, mrb_value v) {
+  mrb_value k = mrb_fixnum_value(65536);
+  mrb_value lo = mrb_funcall_argv(mrb, v, mrb_intern_lit(mrb, "%"), 1, &k);
+  mrb_value hi = mrb_funcall_argv(mrb, v, mrb_intern_lit(mrb, "/"), 1, &k);
+  hi = mrb_funcall_argv(mrb, hi, mrb_intern_lit(mrb, "%"), 1, &k);
+  uint32_t bits = ((uint32_t)mrb_integer(hi) << 16) | (uint32_t)mrb_integer(lo);
+  return mrb_int_value(mrb, (mrb_int)(int32_t)bits);
+}
+
+/* The value that a number has as an element of `dtype`, in a form that
+ * elem_set can store without raising. Only a big Integer changes: it becomes
+ * its low 32 bits in an integer array (an Integer wraps around), and a Float
+ * in a float32 array. */
+static mrb_value element_value(mrb_state *mrb, gpu_rt_dtype dtype, mrb_value v) {
+  if (!big_integer_p(mrb, v)) return v;
+  if (dtype == GPU_RT_DTYPE_FLOAT32) return mrb_float_value(mrb, (mrb_float)number_to_double(mrb, v));
+  return big_integer_low_bits(mrb, v);
+}
+
 /* Read a shape from method arguments: Integers, or one Array of Integers.
  * `infer`, if not NULL, receives the index of the one extent given as nil or
  * -1 (reshape), or -1 when there is none. */
@@ -178,6 +216,9 @@ static uint32_t shape_from_args(mrb_state *mrb, const mrb_value *argv, mrb_int a
       *infer = (int)d;
       shape[d] = 0;
       continue;
+    }
+    if (big_integer_p(mrb, argv[d])) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "array size %v is outside 0 .. %i", argv[d], (mrb_int)UINT32_MAX);
     }
     if (!mrb_integer_p(argv[d])) {
       mrb_raisef(mrb, E_TYPE_ERROR, "an extent must be an Integer, got %C", mrb_obj_class(mrb, argv[d]));
@@ -202,7 +243,7 @@ static uint32_t shape_from_args(mrb_state *mrb, const mrb_value *argv, mrb_int a
  * ========================================================================= */
 
 static void check_number(mrb_state *mrb, mrb_value v) {
-  if (!mrb_integer_p(v) && !mrb_float_p(v)) {
+  if (!mrb_integer_p(v) && !mrb_float_p(v) && !big_integer_p(mrb, v)) {
     mrb_raisef(mrb, E_TYPE_ERROR, "an element must be an Integer or a Float, got %C",
                mrb_obj_class(mrb, v));
   }
@@ -215,7 +256,7 @@ static int64_t double_to_int(double f, double lo, double hi) {
   return (int64_t)f;
 }
 
-/* Does not raise: `v` has passed check_number. */
+/* Does not raise: `v` has passed check_number and element_value. */
 static void elem_set(gpu_rt_dtype dtype, void *m, uint32_t i, mrb_value v) {
   mrb_bool is_int = mrb_integer_p(v);
   int64_t iv = is_int ? (int64_t)mrb_integer(v) : 0;
@@ -261,11 +302,12 @@ static mrb_value narray_s_new(mrb_state *mrb, mrb_value self) {
 }
 
 /* Walk a nested Array whose shape is `shape`. Checks that every level has
- * the extent of its dimension and that the leaves are numbers; with `m` not
- * NULL it also stores them, in row-major order from *pos, and then nothing
- * can raise. */
+ * the extent of its dimension and that the leaves are numbers, and sets
+ * *big if one of them is a big Integer; with `m` not NULL it stores them
+ * instead, in row-major order from *pos, and then nothing can raise. */
 static void nested_walk(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t ndim,
-                        const uint32_t *shape, gpu_rt_dtype dtype, void *m, uint32_t *pos) {
+                        const uint32_t *shape, gpu_rt_dtype dtype, void *m, uint32_t *pos,
+                        mrb_bool *big) {
   if (!m && (!mrb_array_p(ary) || (uint64_t)RARRAY_LEN(ary) != shape[dim])) {
     mrb_raisef(mrb, shape_error(mrb),
       "the nested Array is not rectangular: expected shape %v", shape_str(mrb, ndim, shape));
@@ -273,7 +315,7 @@ static void nested_walk(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t nd
   for (uint32_t i = 0; i < shape[dim]; i++) {
     mrb_value e = RARRAY_PTR(ary)[i];
     if (dim + 1 < ndim) {
-      nested_walk(mrb, e, dim + 1, ndim, shape, dtype, m, pos);
+      nested_walk(mrb, e, dim + 1, ndim, shape, dtype, m, pos, big);
     } else if (m) {
       elem_set(dtype, m, (*pos)++, e);
     } else if (mrb_array_p(e)) {
@@ -281,8 +323,25 @@ static void nested_walk(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t nd
         "the nested Array is not rectangular, or has more than %d dimensions", GPU_RT_MAX_DIMS);
     } else {
       check_number(mrb, e);
+      if (big_integer_p(mrb, e)) *big = TRUE;
     }
   }
+}
+
+/* A copy of a nested Array that nested_walk has checked, with every leaf as
+ * element_value gives it. Only made when a leaf is a big Integer. */
+static mrb_value nested_element_values(mrb_state *mrb, mrb_value ary, uint32_t dim, uint32_t ndim,
+                                       gpu_rt_dtype dtype) {
+  mrb_int len = RARRAY_LEN(ary);
+  mrb_value copy = mrb_ary_new_capa(mrb, len);
+  int ai = mrb_gc_arena_save(mrb);
+  for (mrb_int i = 0; i < len; i++) {
+    mrb_value e = RARRAY_PTR(ary)[i];
+    mrb_ary_push(mrb, copy, dim + 1 < ndim ? nested_element_values(mrb, e, dim + 1, ndim, dtype)
+                                           : element_value(mrb, dtype, e));
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return copy;
 }
 
 static mrb_value cast_from_array(mrb_state *mrb, struct RClass *klass, mrb_value ary) {
@@ -303,13 +362,15 @@ static mrb_value cast_from_array(mrb_state *mrb, struct RClass *klass, mrb_value
       "GPU::SComplex.cast expects every element as [re, im], nested like #to_a");
   }
   uint32_t pos = 0;
-  nested_walk(mrb, ary, 0, ndim, shape, dtype, NULL, &pos);   /* raises before anything is mapped */
+  mrb_bool big = FALSE;
+  nested_walk(mrb, ary, 0, ndim, shape, dtype, NULL, &pos, &big);   /* raises before anything is mapped */
+  if (big) ary = nested_element_values(mrb, ary, 0, ndim, dtype);
 
   mrb_value result = narray_create(mrb, klass, dtype, ndim, shape);
   gpu_rt_buffer *buf = gpu_rt_buffer_get(mrb, result);
   if (narray_len(mrb, buf) > 0) {
     void *m = gpu_rt_buffer_map(mrb, buf);
-    nested_walk(mrb, ary, 0, ndim, shape, dtype, m, &pos);
+    nested_walk(mrb, ary, 0, ndim, shape, dtype, m, &pos, &big);
     gpu_rt_buffer_unmap(mrb, buf);
   }
   return result;
@@ -419,8 +480,19 @@ static mrb_value narray_seq(mrb_state *mrb, mrb_value self) {
   gpu_rt_dtype dtype = gpu_rt_buffer_dtype(mrb, buf);
   uint32_t n = narray_len(mrb, buf);
   if (n == 0) return self;
+  /* Everything that can raise comes before the mapping. Integers on an
+   * integer array are added modulo 2**32, so the low bits of a big one do. */
+  mrb_bool integers = dtype != GPU_RT_DTYPE_FLOAT32 && !mrb_float_p(start) && !mrb_float_p(step);
+  double fs = 0.0, fd = 0.0;
+  if (integers) {
+    start = element_value(mrb, dtype, start);
+    step  = element_value(mrb, dtype, step);
+  } else {
+    fs = number_to_double(mrb, start);
+    fd = number_to_double(mrb, step);
+  }
   void *m = gpu_rt_buffer_map(mrb, buf);
-  if (dtype != GPU_RT_DTYPE_FLOAT32 && mrb_integer_p(start) && mrb_integer_p(step)) {
+  if (integers) {
     uint64_t s = (uint64_t)mrb_integer(start), d = (uint64_t)mrb_integer(step);
     switch (dtype) {
       case GPU_RT_DTYPE_UINT8:  for (uint32_t i = 0; i < n; i++) ((uint8_t *)m)[i]  = (uint8_t)(s + d * i);  break;
@@ -428,9 +500,8 @@ static mrb_value narray_seq(mrb_state *mrb, mrb_value self) {
       default:                  for (uint32_t i = 0; i < n; i++) ((uint32_t *)m)[i] = (uint32_t)(s + d * i); break;
     }
   } else {
-    double s = mrb_as_float(mrb, start), d = mrb_as_float(mrb, step);
     for (uint32_t i = 0; i < n; i++) {
-      double v = s + d * (double)i;
+      double v = fs + fd * (double)i;
       if (dtype == GPU_RT_DTYPE_FLOAT32) ((float *)m)[i] = (float)v;
       else elem_set(dtype, m, i, mrb_float_value(mrb, (mrb_float)v));
     }
@@ -448,6 +519,7 @@ static mrb_value narray_fill(mrb_state *mrb, mrb_value self) {
   gpu_rt_dtype dtype = gpu_rt_buffer_dtype(mrb, buf);
   uint32_t n = narray_len(mrb, buf);
   if (n == 0) return self;
+  v = element_value(mrb, dtype, v);
   void *m = gpu_rt_buffer_map(mrb, buf);
   elem_set(dtype, m, 0, v);
   size_t es = gpu_rt_dtype_size(mrb, dtype);
@@ -620,15 +692,15 @@ static mrb_value binop_scalar(mrb_state *mrb, mrb_value self, mrb_value scalar, 
   ElementwisePush push = { .op = op, .flags = FLAG_A_DIRECT | FLAG_B_SCALAR };
   gpu_rt_dtype out = adt;
 
-  if (adt != GPU_RT_DTYPE_FLOAT32 && mrb_integer_p(scalar)) {
+  if (adt != GPU_RT_DTYPE_FLOAT32 && !mrb_float_p(scalar)) {
     /* Integer arithmetic runs in 32 bits and the store keeps the low bits. */
-    mrb_int v = mrb_integer(scalar);
-    if ((int64_t)v < INT32_MIN || (int64_t)v > INT32_MAX) {
-      mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %i does not fit in 32 bits", v);
+    mrb_int v = big_integer_p(mrb, scalar) ? 0 : mrb_integer(scalar);
+    if (big_integer_p(mrb, scalar) || (int64_t)v < INT32_MIN || (int64_t)v > INT32_MAX) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %v does not fit in 32 bits", scalar);
     }
     push.scalar = (uint32_t)(int32_t)v;
   } else {
-    float f = (float)mrb_as_float(mrb, scalar);
+    float f = (float)number_to_double(mrb, scalar);
     memcpy(&push.scalar, &f, sizeof(f));
     out = GPU_RT_DTYPE_FLOAT32;
   }
@@ -647,7 +719,9 @@ static mrb_value binop(mrb_state *mrb, mrb_value self, uint32_t op, const char *
   mrb_value o;
   mrb_get_args(mrb, "o", &o);
   if (gpu_rt_buffer_check(mrb, o)) return binop_nn(mrb, self, o, op, label);
-  if (mrb_integer_p(o) || mrb_float_p(o)) return binop_scalar(mrb, self, o, op, label);
+  if (mrb_integer_p(o) || mrb_float_p(o) || big_integer_p(mrb, o)) {
+    return binop_scalar(mrb, self, o, op, label);
+  }
   mrb_raisef(mrb, E_TYPE_ERROR,
     "GPU::NArray#%s expects an NArray or a Numeric on the right "
     "(write `narray %s scalar`, not `scalar %s narray`); got %s",
@@ -760,7 +834,10 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
   for (uint32_t d = 0; d < ndim; d++) {
     mrb_value ix = argv[d];
     mrb_int ext = (mrb_int)shape[d], beg, end;
-    if (mrb_integer_p(ix)) {
+    if (big_integer_p(mrb, ix)) {                 /* too large for any dimension */
+      mrb_raisef(mrb, E_INDEX_ERROR, "index %v is out of range for dimension %i of shape %v",
+                 ix, (mrb_int)d, shape_str(mrb, ndim, shape));
+    } else if (mrb_integer_p(ix)) {
       beg = mrb_integer(ix);
       if (beg < 0) beg += ext;
       if (beg < 0 || beg >= ext) {
@@ -774,6 +851,10 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
     } else if (mrb_range_p(ix)) {
       struct RRange *r = mrb_range_ptr(mrb, ix);
       mrb_value rb = RANGE_BEG(r), re = RANGE_END(r);
+      if (big_integer_p(mrb, rb) || big_integer_p(mrb, re)) {
+        mrb_raisef(mrb, E_RANGE_ERROR, "range %v is out of range for dimension %i of shape %v",
+                   ix, (mrb_int)d, shape_str(mrb, ndim, shape));
+      }
       if ((!mrb_nil_p(rb) && !mrb_integer_p(rb)) || (!mrb_nil_p(re) && !mrb_integer_p(re))) {
         mrb_raisef(mrb, E_TYPE_ERROR, "a Range index needs Integer ends, got %v", ix);
       }

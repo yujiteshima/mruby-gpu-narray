@@ -922,7 +922,7 @@ assert_raise("magnitude of the [2, 8] result -> GPU::ShapeError", GPU::ShapeErro
 # incremented before it was compared with the extent, a signed overflow.
 MAXI = 2**62 + (2**62 - 1)
 rng5 = GPU::Int32.new(5).seq
-if MAXI.is_a?(Integer) && MAXI + 1 > MAXI    # the largest 64-bit Integer here
+if MAXI.is_a?(Integer)
   assert_raise("a[0..(2**63 - 1)] -> RangeError", RangeError) { rng5[0..MAXI] }
   assert_raise("a[2..(2**63 - 1)] -> RangeError", RangeError) { rng5[2..MAXI] }
   assert_raise("a[0...(2**63 - 1)] -> RangeError", RangeError) { rng5[0...MAXI] }
@@ -974,6 +974,48 @@ assert_raise("reshape(65536, 65536, 65536, -1) of 65536 elements -> GPU::ShapeEr
   GPU::SFloat.new(65536).reshape(65536, 65536, 65536, -1)
 end
 assert_raise("reshape(0, -1) cannot infer an extent -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(0).reshape(0, -1) }
+
+# Integers too large for mrb_int. With mruby-bigint, which the default gembox
+# has, 2**64 is such an Integer, and the rules for Integers hold for it: it
+# wraps around in an integer array, is a float32 in an SFloat, and is out of
+# range as a scalar of integer arithmetic, as an extent and as an index.
+# They used to raise TypeError "... got Integer".
+big = begin
+  2**64
+rescue StandardError
+  nil
+end
+if big.is_a?(Integer) && big > 2**62
+  assert_ints("Int32.cast of big Integers wraps", [0, 5, -5, -2147483648, 7],
+              GPU::Int32.cast([big, big + 5, -big - 5, big + 2**31, 7]).to_a)
+  assert_ints("UInt8.cast of nested big Integers wraps", [[44, 1], [255, 2]], GPU::UInt8.cast([[big + 300, 1], [-big - 1, 2]]).to_a)
+  assert_ints("UInt16[] of a big Integer wraps", [4464, 65535], GPU::UInt16[big + 70000, -big - 1].to_a)
+  assert_ints("fill with a big Integer wraps", [4464, 4464], GPU::UInt16.new(2).fill(big + 70000).to_a)
+  assert_ints("seq with big Integers wraps", [5, 7, 9], GPU::Int32.new(3).seq(big + 5, big + 2).to_a)
+  assert_ints("seq with a big Integer and a Float saturates", [2147483647, 2147483647], GPU::Int32.new(2).seq(big, 0.5).to_a)
+  assert_eq("SFloat.cast of a big Integer", [big.to_f, 1.0, 2.5], GPU::SFloat.cast([big, 1, 2.5]).to_a)
+  assert_eq("SFloat#fill with a big Integer", [big.to_f, big.to_f], GPU::SFloat.new(2).fill(big).to_a)
+  assert_eq("SFloat#seq with big Integers", [big.to_f, 2 * big.to_f], GPU::SFloat.new(2).seq(big, big).to_a)
+  assert_eq("SComplex.cast of a big Integer", [[big.to_f, 1.0]], GPU::SComplex.cast([[big, 1]]).to_a)
+  assert_eq("SFloat + a big Integer", [big.to_f], (GPU::SFloat[1.0] + big).to_a)
+  assert_eq("SFloat * a big Integer", [2 * big.to_f], (GPU::SFloat[2.0] * big).to_a)
+  assert_raise("Int32 + a big Integer -> RangeError", RangeError) { GPU::Int32[1] + big }
+  assert_raise("UInt8 * a negative big Integer -> RangeError", RangeError) { GPU::UInt8[1] * -big }
+  assert_raise("Int32 / a big Integer -> RangeError", RangeError) { GPU::Int32[1] / big }
+  assert_raise("new with a big extent -> ArgumentError", ArgumentError) { GPU::SFloat.new(big) }
+  assert_raise("new with a negative big extent -> ArgumentError", ArgumentError) { GPU::SFloat.new(2, -big) }
+  assert_raise("reshape with a big extent -> ArgumentError", ArgumentError) { GPU::SFloat.new(2).reshape(big) }
+  assert_raise("a big Integer index -> IndexError", IndexError) { rng5[big] }
+  assert_raise("a negative big Integer index -> IndexError", IndexError) { rng5[-big] }
+  assert_raise("a Range that ends at a big Integer -> RangeError", RangeError) { rng5[0..big] }
+  assert_raise("a Range that starts at a negative big Integer -> RangeError", RangeError) { rng5[-big..2] }
+else
+  puts "NOTE the tests for Integers too large for mrb_int need mruby-bigint"
+end
+# Integers that mrb_int holds, past 32 bits, follow the same rules.
+assert_raise("Int32 + 2**40 -> RangeError", RangeError) { GPU::Int32[1] + 2**40 }
+assert_ints("Int32.cast([2**40 + 3]) wraps", [3], GPU::Int32.cast([2**40 + 3]).to_a)
+assert_eq("SFloat + 2**40", [2.0**40], (GPU::SFloat[0.0] + 2**40).to_a)
 
 # ---- summary ----
 puts
