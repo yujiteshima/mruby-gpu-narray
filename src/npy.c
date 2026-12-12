@@ -87,12 +87,27 @@ static npy_status fail(npy_error *error, npy_status status, const char *fmt, ...
   return status;
 }
 
-/* Put "path: " in front of a message. */
+/* Add `text` to the string of `length` characters in `buffer`, cut to what
+ * fits in `size` bytes with the NUL. Returns the new length. */
+static size_t append(char *buffer, size_t size, size_t length, const char *text) {
+  size_t n = strlen(text);
+  if (n > size - 1 - length) n = size - 1 - length;
+  memcpy(buffer + length, text, n);
+  buffer[length + n] = '\0';
+  return length + n;
+}
+
+/* Put "path: " in front of a message, cut to the buffer if it is too long.
+ * Not snprintf("%s: %s"): gcc warns that it may truncate, which is meant. */
 static npy_status with_path(npy_error *error, const char *path) {
   char message[NPY_MESSAGE_SIZE];
+  size_t n = 0;
   memcpy(message, error->message, sizeof(message));
   message[sizeof(message) - 1] = '\0';
-  snprintf(error->message, sizeof(error->message), "%s: %s", path, message);
+  error->message[0] = '\0';
+  n = append(error->message, sizeof(error->message), n, path);
+  n = append(error->message, sizeof(error->message), n, ": ");
+  append(error->message, sizeof(error->message), n, message);
   return error->status;
 }
 
@@ -494,7 +509,7 @@ npy_status npy_open(const char *path, npy_reader **reader, npy_header *header,
   npy_header parsed;
   uint8_t first[12];
   uint8_t *bytes = NULL;
-  size_t header_size, got, more;
+  size_t header_size = 0, got, more;   /* 0: gcc cannot see that npy_header_size() sets it */
   npy_status st;
   if (!error) error = &local;
   *reader = NULL;
