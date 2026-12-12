@@ -123,21 +123,36 @@ static uint32_t narray_len(mrb_state *mrb, gpu_rt_buffer *buf) {
   return (uint32_t)n;
 }
 
+/* The number of elements of a shape, leaving out dimension `skip` (-1 for
+ * none): 0 if an extent is 0, whatever the others are and in whatever order,
+ * as in the runtime; else the product, or TOO_MANY once it passes what an
+ * array can hold. So the product never overflows. */
+#define TOO_MANY ((uint64_t)UINT32_MAX + 1)
+static uint64_t shape_count(uint32_t ndim, const uint32_t *shape, int skip) {
+  uint64_t count = 1;
+  for (uint32_t d = 0; d < ndim; d++) {
+    if ((int)d != skip && shape[d] == 0) return 0;
+  }
+  for (uint32_t d = 0; d < ndim; d++) {
+    if ((int)d == skip) continue;
+    count *= shape[d];
+    if (count > (uint64_t)UINT32_MAX) return TOO_MANY;
+  }
+  return count;
+}
+
 /* A new array of `klass`, with undefined contents. The buffer is wrapped
  * before this returns, so the GC owns it whatever raises next. */
 static mrb_value narray_create(mrb_state *mrb, struct RClass *klass, gpu_rt_dtype dtype,
                                uint32_t ndim, const uint32_t *shape) {
   gpu_rt_buffer_desc desc = { .usage = GPU_RT_BUFFER_STORAGE, .dtype = dtype, .ndim = ndim };
-  /* Element counts are uint32_t on the GPU side. */
-  uint64_t count = 1;
-  for (uint32_t d = 0; d < ndim; d++) {
-    desc.shape[d] = shape[d];
-    count *= shape[d];
-    if (count > (uint64_t)UINT32_MAX) {
-      mrb_raisef(mrb, E_ARGUMENT_ERROR, "an array of shape %v exceeds the maximum of %i elements",
-                 shape_str(mrb, ndim, shape), (mrb_int)UINT32_MAX);
-    }
+  /* Element counts are uint32_t on the GPU side. An array with an extent of
+   * 0 has no elements, however large its other extents are. */
+  if (shape_count(ndim, shape, -1) == TOO_MANY) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "an array of shape %v exceeds the maximum of %i elements",
+               shape_str(mrb, ndim, shape), (mrb_int)UINT32_MAX);
   }
+  for (uint32_t d = 0; d < ndim; d++) desc.shape[d] = shape[d];
   ensure_initialized(mrb);
   gpu_rt_buffer *buf = gpu_rt_buffer_create(mrb, gpu_rt_context_get(mrb), &desc);
   return gpu_rt_buffer_wrap(mrb, klass, buf);
@@ -690,11 +705,10 @@ static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
   uint32_t ndim = shape_from_args(mrb, argv, argc, shape, &infer);
   uint32_t n = narray_len(mrb, a);
 
-  uint64_t known = 1;
-  for (uint32_t d = 0; d < ndim; d++) if ((int)d != infer) known *= shape[d];
+  uint64_t known = shape_count(ndim, shape, infer);   /* TOO_MANY never equals or divides n */
   mrb_bool fits;
   if (infer >= 0) {
-    fits = known != 0 && n % known == 0;
+    fits = known != 0 && known != TOO_MANY && n % known == 0;
     if (fits) shape[infer] = (uint32_t)(n / known);
   } else {
     fits = known == n;

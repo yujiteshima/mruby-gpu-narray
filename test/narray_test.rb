@@ -948,6 +948,33 @@ assert_raise("an exclusive end before the dimension -> RangeError", RangeError) 
 assert_raise("[0...-1] of an empty array -> RangeError", RangeError) { GPU::Int32.new(0)[0...-1] }
 assert_raise("[1..-1] of an empty array -> RangeError", RangeError) { GPU::Int32.new(0)[1..-1] }
 
+# An array with an extent of 0 is empty wherever the 0 stands. The size
+# check used to multiply the extents in order, so [70000, 70000, 0] was
+# refused and [0, 70000, 70000] was not.
+[[70000, 70000, 0], [0, 70000, 70000], [70000, 0, 70000], [65536, 65536, 65536, 0]].each do |sh|
+  z = GPU::UInt8.new(*sh)
+  assert_eq("new(#{sh.join(', ')}) is an empty array", [sh, 0], [z.shape, z.size])
+end
+assert_eq("zeros(70000, 70000, 0)", [70000, 70000, 0], GPU::SFloat.zeros(70000, 70000, 0).shape)
+assert_eq("a broadcast to [70000, 70000, 0]", [70000, 70000, 0],
+          (GPU::UInt8.new(70000, 1, 1) + GPU::UInt8.new(1, 70000, 0)).shape)
+assert_eq("reshape of an empty array to [70000, 70000, 0]", [70000, 70000, 0], GPU::SFloat.new(0).reshape(70000, 70000, 0).shape)
+assert_eq("reshape of an empty array to [0, 70000, 70000]", [0, 70000, 70000], GPU::SFloat.new(0).reshape(0, 70000, 70000).shape)
+assert_eq("reshape(-1, 3) of an empty array", [0, 3], GPU::SFloat.new(0).reshape(-1, 3).shape)
+assert_raise("[70000, 70000] is still too large", ArgumentError) { GPU::UInt8.new(70000, 70000) }
+assert_raise("[70000, 70000, 1] is still too large", ArgumentError) { GPU::UInt8.new(70000, 70000, 1) }
+# A product that overflows 64 bits must not pass for the size it wraps to.
+assert_raise("reshape of an empty array to 65536 ** 4 elements -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat.new(0).reshape(65536, 65536, 65536, 65536)
+end
+assert_raise("reshape of one element to (2**32 - 1) ** 4 -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat.new(1).reshape(4294967295, 4294967295, 4294967295, 4294967295)
+end
+assert_raise("reshape(65536, 65536, 65536, -1) of 65536 elements -> GPU::ShapeError", GPU::ShapeError) do
+  GPU::SFloat.new(65536).reshape(65536, 65536, 65536, -1)
+end
+assert_raise("reshape(0, -1) cannot infer an extent -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(0).reshape(0, -1) }
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"
