@@ -449,7 +449,7 @@ static npy_status parse_dict(cursor *c, npy_header *header, npy_error *error) {
 
 npy_status npy_header_parse(const uint8_t *bytes, size_t size, npy_header *header,
                             npy_error *error) {
-  size_t header_size;
+  size_t header_size = 0;   /* 0: gcc cannot see that npy_header_size() sets it */
   npy_status st = npy_header_size(bytes, size, &header_size, error);
   if (st != NPY_OK) return st;
   if (size < header_size) {
@@ -509,7 +509,7 @@ npy_status npy_open(const char *path, npy_reader **reader, npy_header *header,
   npy_header parsed;
   uint8_t first[12];
   uint8_t *bytes = NULL;
-  size_t header_size = 0, got, more;   /* 0: gcc cannot see that npy_header_size() sets it */
+  size_t header_size = 0, got, more;   /* 0: as in npy_header_parse() */
   npy_status st;
   if (!error) error = &local;
   *reader = NULL;
