@@ -579,6 +579,117 @@ assert_near("arithmetic on the cropped image", frame_rows[112 + 7][192 + 9] / 25
 back = GPU::UInt8.cast(img * 2)
 assert_ints("back to UInt8, saturated", (192...448).map { |x| [frame_rows[367][x] * 2, 255].min }, back[255, true].to_a)
 
+# ---- how an output element finds its inputs ----
+# Each operation runs in a pipeline made for it: its operation, the dtypes of
+# its inputs, and how many dimensions the index has left once the host has
+# dropped the extents of 1 and merged the dimensions that both inputs step
+# through as one (rank 0: none, element i reads a[i] and b[i]). Extents that
+# are powers of two are shifted by, and others divided by. These run every
+# rank both ways, on a 32-bit dtype and on the packed ones, against the same
+# operation on the host's nested Arrays.
+
+# x (op) y on nested Arrays, broadcast by NumPy's rules.
+def host_depth(x)
+  x.is_a?(Array) ? 1 + host_depth(x[0]) : 0
+end
+
+def host_broadcast(x, y, &op)
+  return op.call(x, y) unless x.is_a?(Array) || y.is_a?(Array)
+  x = [x] while host_depth(x) < host_depth(y)
+  y = [y] while host_depth(y) < host_depth(x)
+  n = x.size > y.size ? x.size : y.size
+  (0...n).map { |i| host_broadcast(x[x.size == 1 ? 0 : i], y[y.size == 1 ? 0 : i], &op) }
+end
+
+def host_slice(x, ranges)
+  return x if ranges.empty?
+  x[ranges[0]].map { |e| host_slice(e, ranges[1..-1]) }
+end
+
+[
+  ["rank 1, a one-element operand",            [3, 5],       [1]],
+  ["rank 1, a slice of a row as an operand",   [4, 8],       [1, 1]],
+  ["rank 2, shifted",                          [4, 8],       [4, 1]],
+  ["rank 2, shifted, the other operand",       [1, 8],       [4, 8]],
+  ["rank 2, divided",                          [3, 5],       [3, 1]],
+  ["rank 2, a column and a row",               [5, 1],       [1, 7]],
+  ["rank 2 from three dimensions merged",      [4, 4, 2],    [4, 4, 1]],
+  ["rank 2 from four dimensions merged",       [2, 3, 5, 2], [5, 1]],
+  ["rank 3, shifted",                          [2, 4, 8],    [2, 1, 8]],
+  ["rank 3, divided",                          [2, 3, 5],    [2, 1, 5]],
+  ["rank 3, one extent a power of two",        [3, 4, 5],    [3, 1, 5]],
+  ["rank 4, shifted",                          [2, 2, 4, 8], [2, 1, 4, 1]],
+  ["rank 4, divided",                          [2, 3, 5, 7], [1, 3, 1, 7]],
+  ["rank 4, both operands broadcast",          [2, 1, 5, 1], [3, 1, 7]],
+].each do |label, sa, sb|
+  [GPU::Int32, GPU::UInt8, GPU::UInt16, GPU::SFloat].each do |klass|
+    x = klass.new(*sa).seq(1)
+    y = klass.new(*sb).seq(3, 2)
+    name = "#{klass.name.split('::').last} #{sa.inspect} and #{sb.inspect} (#{label})"
+    wrap = { GPU::UInt8 => 256, GPU::UInt16 => 65536 }[klass]
+    assert_eq("#{name}: -", host_broadcast(x.to_a, y.to_a) { |p, q| wrap ? (p - q) % wrap : p - q },
+              (x - y).to_a)
+    assert_eq("#{name}: / the other way", host_broadcast(y.to_a, x.to_a) { |p, q| klass == GPU::SFloat ? p / q : p.div(q) },
+              (y / x).to_a) unless klass == GPU::SFloat
+  end
+end
+# Two dtypes, broadcast: the Int32 operand is read where the UInt8 one says.
+assert_ints("UInt8 [3, 5] * Int32 [5]", host_broadcast((0...15).each_slice(5).to_a, [1000, 2000, 3000, 4000, 5000]) { |p, q| p * q },
+            (GPU::UInt8.new(3, 5).seq * GPU::Int32[1000, 2000, 3000, 4000, 5000]).to_a)
+
+[
+  ["rank 1, one dimension",                  [40],          [3...40]],
+  ["rank 1, whole rows",                     [6, 10],       [1...5, true]],
+  ["rank 1, a column",                       [6, 10],       [true, 3..3]],
+  ["rank 2, shifted",                        [6, 10],       [1...5, 1...9]],
+  ["rank 2, divided",                        [6, 10],       [1...5, 2...9]],
+  ["rank 2 from three dimensions",           [4, 6, 10],    [1...3, 2...5, true]],
+  ["rank 3, shifted",                        [4, 6, 10],    [0...2, 1...5, 2...10]],
+  ["rank 3, divided",                        [4, 6, 10],    [1...3, 2...5, 3...8]],
+  ["rank 4, shifted",                        [3, 4, 5, 6],  [1..2, 1..2, 0..3, 1..4]],
+  ["rank 4, divided",                        [3, 4, 5, 6],  [0..2, 1..3, 1..3, 2..4]],
+].each do |label, shape, ranges|
+  [GPU::Int32, GPU::UInt8, GPU::UInt16, GPU::SFloat].each do |klass|
+    x = klass.new(*shape).seq
+    host_ranges = ranges.each_with_index.map { |r, d| r == true ? (0...shape[d]) : r }
+    assert_eq("#{klass.name.split('::').last} #{shape.inspect}#{ranges.inspect} (#{label})",
+              host_slice(x.to_a, host_ranges), x[*ranges].to_a)
+  end
+end
+
+# The same operation on other dtypes, or after another operation, is another
+# pipeline: each is made at its first use, also in the middle of a batch.
+GPU.sync
+mixed = GPU::Int32.new(6).seq
+chain = ((mixed + 1) * GPU::UInt8.new(6).seq - GPU::UInt16.new(6).fill(2)) / 2.0
+assert_true("pipelines made while a batch is recorded", GPU.pending == 4, "pending = #{GPU.pending}")
+assert_eq("and the batch gives the values", [-1.0, 0.0, 2.0, 5.0, 9.0, 14.0], chain.to_a)
+
+# Which operations share a pipeline (README, "How it works"). The count is
+# the runtime's, read through its test bindings, so this runs only in a build
+# that has mruby-gpu-runtime's test/capi gem.
+if Object.const_defined?(:GPURuntimeTest) && GPURuntimeTest.respond_to?(:pipeline_count)
+  made = lambda do |&block|
+    GPU.sync
+    before = GPURuntimeTest.pipeline_count
+    block.call
+    GPU.sync
+    GPURuntimeTest.pipeline_count - before
+  end
+  share = GPU::SFloat.new(8, 8).seq
+  made.call { share * 2; share[0...4, 0...4]; share[0...3, 0...3]; share + share[0...1, true] }
+  assert_eq("an operation done again makes no pipeline", 0, made.call { share * 2 })
+  assert_eq("a * 2 and a * 3 share a pipeline", 0, made.call { share * 3 })
+  assert_eq("an array of another shape shares it too", 0, made.call { GPU::SFloat.new(3, 5, 7).seq * 4 })
+  assert_eq("slices of power-of-two extents share a pipeline", 0, made.call { share[0...2, 4...8] })
+  assert_eq("and so do slices of other extents", 0, made.call { share[1...7, 2...5] })
+  assert_eq("a broadcast of another size shares one", 0,
+            made.call { GPU::SFloat.new(16, 16).seq + GPU::SFloat.new(1, 16).seq })
+  # No test above multiplies two UInt16 arrays with broadcasting.
+  fresh = made.call { GPU::UInt16.new(4, 4).seq * GPU::UInt16.new(4, 1).seq }
+  assert_eq("an operation on dtypes not used before makes one", 1, fresh)
+end
+
 # ---- labels: GPU.profile names each operation ----
 if GPU.respond_to?(:profile)
   pa = GPU::Int32[[1, 2], [3, 4]]

@@ -381,7 +381,16 @@ built `mruby` keeps working after it is moved to another directory, and does not
 need the gem's source tree.
 
 `GPU.init` is optional: the first GPU operation starts the device and creates the
-pipelines. Call `GPU.init` to do that at a time of your choosing. Up to 0.2.0,
+pipelines of `sum` and the FFT. Call `GPU.init` to do that at a time of your choosing.
+The pipeline of an element-wise operation is created the first time the operation runs
+(see [How it works](#how-it-works)). To have those ready too, run the program's
+operations once before the part that must not wait, on arrays of the dtypes and
+shapes it will really use: one frame of the camera loop, not a small stand-in. The
+shapes matter because a broadcast or a slice gets its pipeline by how many dimensions
+its index has left and by whether the extents it divides by are powers of two, so a
+warm-up on `[3, 5]` arrays does not make the pipelines that `[256, 256]` needs.
+
+Up to 0.2.0,
 `GPU.init(dir)` loaded the shaders from the `.spv` files in `dir`; the argument is
 still accepted, but it is ignored, with a warning on stderr.
 
@@ -404,7 +413,8 @@ src/gpu_narray.c    dtypes and shapes; picks a pipeline; keeps results on the GP
 mruby-gpu-runtime   dispatch_pipeline(): descriptor set → recorded into one command buffer, + barrier
                     gpu_flush():         submit → fence, once per batch, when a result is read
    ▼
-shader/*.comp       elementwise (one build per output dtype) / sum / sum_int
+shader/*.comp       elementwise (one build per output dtype, and one pipeline per
+                    operation and dtypes in use) / sum / sum_int
                     fft_bitrev / fft_stage / cmag            (GLSL → SPIR-V,
                     built into the binary from src/shader/*_spv.h)
    ▼
@@ -414,13 +424,89 @@ Vulkan driver → GPU (VideoCore VII on the Pi, or Metal via MoltenVK on macOS)
 One shader, `shader/elementwise.comp`, does every element-wise operation: `+ - * /`
 between arrays and with a scalar, and the copies behind `cast`, `reshape` and slicing.
 It is built four times, once per output dtype (`-DOUT_F32`, `-DOUT_I32`, `-DOUT_U16`,
-`-DOUT_U8` in `shader/Makefile`), and each build gives one committed header. The
-operation, the dtypes of the two inputs, and where each output element reads its
-inputs (the steps of broadcasting, and the offset and steps of a slice) are push
-constants, 80 bytes of the 128 that Vulkan guarantees. So four pipelines serve every
-combination of operation and dtypes, and a mixed operation such as `UInt8 + SFloat` is
-still one dispatch. Each dispatch is labelled with its operation (`add`, `sub`, `mul`,
-`div`, `neg`, `cast`, `reshape`, `slice`, `sum`), which is what `GPU.profile` shows.
+`-DOUT_U8` in `shader/Makefile`), and each build gives one committed header. A mixed
+operation such as `UInt8 + SFloat` is still one dispatch. Each dispatch is labelled
+with its operation (`add`, `sub`, `mul`, `div`, `neg`, `cast`, `reshape`, `slice`,
+`sum`), which is what `GPU.profile` shows.
+
+What a dispatch does is in two places:
+
+- **Fixed in the pipeline**, as specialization constants of the shader: the operation,
+  the dtypes of the two inputs, whether the right operand is a scalar, and how an
+  output element finds its inputs. `src/gpu_pipelines.c` writes the values into a
+  copy of the module and makes a pipeline of it, the first time a program uses that
+  combination; the pipeline is kept until mruby closes. The driver compiles one
+  operation on known dtypes, with no test left in it.
+- **Push constants**, 64 bytes of the 128 that Vulkan guarantees: the element count,
+  the scalar, and the output's shape with the steps of each input along it, which is
+  what broadcasting and slicing are. `a * 2` and `a * 3` share a pipeline. Two slices
+  or two broadcasts of different sizes share one when their indices have the same
+  number of dimensions left (see below) and the extents they divide by are powers of
+  two in both or in neither: `a[0...4, 0...4]` and `a[0...2, 0...2]` of an `[8, 8]`
+  array do, and `a[0...3, 0...3]` gets another.
+
+An output element that does not read `a[i]` and `b[i]` has to turn its flat index into
+one index per dimension, which costs a division for each dimension after the first.
+The host first drops the extents of 1 and merges the dimensions that both inputs step
+through as one, so `[h, w, 2] * [h, w, 1]` runs as `[h * w, 2] * [h * w, 1]` with one
+division, and a slice of a one-dimensional array with none. Where the extents to divide
+by are powers of two, the pipeline shifts instead.
+
+#### Why the operation is fixed in the pipeline
+
+Until [#27](https://github.com/yujiteshima/mruby-gpu-narray/issues/27) the operation
+and the dtypes were push constants, tested for every element, and four pipelines
+served everything. On the Raspberry Pi 5 that was 5 times slower than the
+single-purpose shaders before it. On V3D:
+
+- The compiled shader had 566 instructions where `a + scalar` used to have 28. V3D ran
+  the cheap-looking sides of each `if` and kept one result, so every element paid for
+  three buffer reads per operand (one per dtype) and for six integer divisions of the
+  index, which V3D has no instruction for, whatever the operation was.
+- With the divisions taken out, `a + 1` on 1,048,576 float32 went from 9.2 ms to 4.1 ms;
+  with the dtype fixed instead, to 3.3 ms.
+- Written so that the driver did branch, each test of the operation still cost about
+  0.3 ms, and reading an element whatever its dtype 0.5 ms, on an operation that takes
+  1.7 ms without them.
+
+GPU time of each dispatch, from `GPU.profile` with timestamp queries: the fastest of
+15 runs on the Pi, and of four times 15 on the Mac, whose times move between runs.
+"0.2.0" is the gem before the dtypes, with one shader per operation, float32 only.
+
+| Raspberry Pi 5 (V3D 7.1.10.2, Mesa 25.2.8) | 0.2.0 | one general shader (#26) | now |
+|---|---|---|---|
+| `a * 2 + 1 - 3 + 4`, 1,048,576 float32, the four dispatches | 6.80 ms | 36.80 ms | 6.82 ms |
+| `(a + b) * b / b`, 1,048,576 float32, the three dispatches | 6.31 ms | 33.25 ms | 6.36 ms |
+| `frame[112...368, 192...448]`, UInt8 [480, 640] to [256, 256] | – | 0.575 ms | 0.076 ms |
+| `GPU::SFloat.cast` of that UInt8 [256, 256] | – | 0.528 ms | 0.140 ms |
+| `[256, 1] + [1, 256]`, float32 | – | 1.360 ms | 0.139 ms |
+| `[256, 256, 2] * [256, 256, 1]`, float32 | – | 1.972 ms | 0.326 ms |
+| `u + 3`, 1,048,576 UInt8 (packed words) | – | 7.27 ms | 0.96 ms |
+| `u * v`, 1,048,576 UInt8 | – | 8.47 ms | 1.19 ms |
+| the `mul` of `(img.fft2 * mask).ifft2.real`, 256 × 256: SComplex times SFloat | – | 1.99 ms | 0.33 ms |
+| the `real` of it | – | 0.856 ms | 0.156 ms |
+
+| Apple M6 (MoltenVK) | 0.2.0 | one general shader (#26) | now |
+|---|---|---|---|
+| `a * 2 + 1 - 3 + 4`, 1,048,576 float32, the four dispatches | 155 µs | 206 µs | 150 µs |
+| `(a + b) * b / b`, 1,048,576 float32, the three dispatches | 188 µs | 181 µs | 167 µs |
+| `frame[112...368, 192...448]`, UInt8 [480, 640] to [256, 256] | – | 10 µs | 7 µs |
+| `GPU::SFloat.cast` of that UInt8 [256, 256] | – | 5 µs | 2 µs |
+| `[256, 1] + [1, 256]`, float32 | – | 9 µs | 6 µs |
+| `[256, 256, 2] * [256, 256, 1]`, float32 | – | 13 µs | 12 µs |
+| `u + 3`, 1,048,576 UInt8 (packed words) | – | 54 µs | 20 µs |
+| `u * v`, 1,048,576 UInt8 | – | 66 µs | 35 µs |
+| the `mul` of `(img.fft2 * mask).ifft2.real`, 256 × 256: SComplex times SFloat | – | 27 µs | 10 µs |
+| the `real` of it | – | 14 µs | 5 µs |
+
+The price is that a pipeline is made at the first use of each combination, not all at
+the start. On the Raspberry Pi 5 that takes 2 to 8 ms the first time the machine sees
+the combination (3.5 ms on average over 24 of them) and 0.3 ms once Mesa's shader
+cache has it; on the Apple M6, 6.5 ms. `GPU.init` got shorter by what it no longer
+creates (127 ms to 68 ms on a Pi without the cache). The 24 pipelines added 1.6 MB to
+the process on the Pi. An operation in a loop pays once. If a pipeline cannot be created
+for lack of memory, the operation raises `GPU::OutOfMemoryError` and tries again at its
+next use; a shader that the driver rejects is not compiled again.
 
 `sum` is a two-level reduction: each workgroup reduces 256 elements in shared memory
 to one partial, and the host adds the partials: floats in double precision, and
