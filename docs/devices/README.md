@@ -24,13 +24,16 @@ added the same way.
 |---|---|---|---|---|
 | Raspberry Pi 5 | pending | | | |
 | [Apple M6](apple-m6/) | MoltenVK (1.4.2) | 1.4.357 | macOS 27.2.1, Darwin 27.2.0, arm64 | 2026-12-12 |
-| lavapipe on x86_64 | pending | | | |
-| lavapipe on aarch64 | pending | | | |
+| [lavapipe on x86_64](lavapipe-x86_64/): llvmpipe (LLVM 20.1.2, 256 bits) | llvmpipe (Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)) | 1.4.318 | Ubuntu 24.04.5 LTS, Linux 7.0.0-1020-azure, x86_64: CI's `ubuntu-24.04` runner | 2026-12-12 |
+| [lavapipe on aarch64](lavapipe-aarch64/): llvmpipe (LLVM 20.1.2, 128 bits) | llvmpipe (Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)) | 1.4.318 | Ubuntu 24.04.5 LTS, Linux 7.0.0-1020-azure, aarch64: CI's `ubuntu-24.04-arm` runner | 2026-12-12 |
 | Jetson AGX Orin | not recorded yet | | | |
 | GeForce GTX 1080 Ti | not recorded yet | | | |
 
 Driver is `driverName (driverInfo)` and Vulkan is the device's `apiVersion`, from
-vulkaninfo.
+vulkaninfo. lavapipe is Mesa's Vulkan driver on the CPU, as CI installs it
+(`mesa-vulkan-drivers` 25.2.8-0ubuntu0.24.04.5 on both runners). Its device name says
+how wide the vectors are that LLVM gives it: 256 bits on the x86_64 runner and 128 on
+the aarch64 one.
 
 ## What each device offers
 
@@ -39,6 +42,8 @@ From vulkaninfo, for the device the runtime uses and the queue family it uses:
 | Device | `timestampComputeAndGraphics` | `timestampPeriod` (ns) | `timestampValidBits` | `storageBuffer8BitAccess` | Subgroup size | Subgroup operations | `VK_EXT_memory_budget` |
 |---|---|---|---|---|---|---|---|
 | [Apple M6](apple-m6/) | true | 1 | 64 | true | 32 (4 to 32) | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad, rotate, rotate_clustered | yes |
+| [lavapipe on x86_64](lavapipe-x86_64/) | true | 1 | 64 | true | 8 | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad | yes |
+| [lavapipe on aarch64](lavapipe-aarch64/) | true | 1 | 64 | true | 4 | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad | yes |
 
 - `timestampValidBits` is that of the queue family the runtime uses, the first one with
   `QUEUE_COMPUTE_BIT`. With 0 there are no timestamps on it, whatever
@@ -46,7 +51,8 @@ From vulkaninfo, for the device the runtime uses and the queue family it uses:
   `timestampComputeAndGraphics`.
 - Subgroup size is `subgroupSize`. Where `minSubgroupSize` and `maxSubgroupSize`
   differ, so that a pipeline may ask for another size (subgroup size control, core in
-  Vulkan 1.3), they follow in parentheses.
+  Vulkan 1.3), they follow in parentheses. On lavapipe it is the vector width over 32
+  bits, so the same CI test runs with subgroups of 8 on one runner and 4 on the other.
 - Subgroup operations are `subgroupSupportedOperations`. On every device here compute
   is one of `subgroupSupportedStages`, so they are all available to compute shaders. A
   reduction with `subgroupAdd` needs `arithmetic`.
@@ -58,6 +64,8 @@ From `tools/vulkan_features.rb`, run on the device:
 | Device | `GPU.info[:api_version]` | `storage_8bit` | `timestamp_query` | `subgroups` | `memory_budget` | `GPU.memory[:heap_bytes]` | `GPU.profile` clock |
 |---|---|---|---|---|---|---|---|
 | [Apple M6](apple-m6/) | 1.1.357 | true | true | true | true | 24.96 GiB (budget) | gpu |
+| [lavapipe on x86_64](lavapipe-x86_64/) | 1.4.318 | true | true | true | true | 15.61 GiB (size) | gpu |
+| [lavapipe on aarch64](lavapipe-aarch64/) | 1.4.318 | true | true | true | true | 15.57 GiB (size) | gpu |
 
 - The four features are those of `GPU.info[:features]`. On every device here each one
   follows from the values in the table before by the runtime's rules, which `probe.txt`
@@ -65,7 +73,8 @@ From `tools/vulkan_features.rb`, run on the device:
 - `heap_bytes` is the heap the runtime counts for its early GC, whose threshold is an
   eighth of it and at most 256 MiB: the heap's budget where the device has
   `VK_EXT_memory_budget` and reports a budget smaller than the heap, and the heap's
-  size otherwise.
+  size otherwise. lavapipe has the extension, but its budget is the heap's whole size,
+  the runner's memory.
 - The clock is that of `GPU::Profile` for two dispatches: `gpu` when their times come
   from timestamp queries.
 - `api_version` is not always the device's. MoltenVK reports to an instance no higher
@@ -94,7 +103,7 @@ to change a shader, and then version 16.6.0
 |---|---|
 | Raspberry Pi 5 | pending |
 | Apple M6 | 16.6.0, Homebrew's `glslang` |
-| lavapipe (CI) | pending |
+| lavapipe (CI) | 15.1.0, Ubuntu's `glslang-tools` (15.1.0-2~ubuntu0.24.04.2), which CI installs |
 | Jetson AGX Orin | not checked yet |
 | GeForce GTX 1080 Ti | not checked yet |
 
@@ -135,3 +144,6 @@ The rows here were recorded so:
 
 - Apple M6: mruby 4.0.0 built on the Mac with mruby-gpu-runtime b8ec9c7 and this gem,
   both by path, with Homebrew's Vulkan loader 1.4.363 and MoltenVK 1.4.2.
+- lavapipe: the workflow's run on this gem's pull request #34
+  ([run 49004285366](https://github.com/yujiteshima/mruby-gpu-narray/actions/runs/49004285366)),
+  with mruby 4.0.0, mruby-gpu-runtime b8ec9c7 from GitHub, and this gem at adc64d2.
