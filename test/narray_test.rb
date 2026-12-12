@@ -933,6 +933,21 @@ end
 assert_ints("a[0..4] is still the whole array", [0, 1, 2, 3, 4], rng5[0..4].to_a)
 assert_raise("a[0..5] is still out of range", RangeError) { rng5[0..5] }
 
+# `0..-1` and `..-1` are the whole dimension, also when it is empty; they
+# used to raise RangeError there, while `0..` worked.
+e30 = GPU::Int32.new(3, 0)
+assert_eq("[true, 0..-1] of a [3, 0] array", [3, 0], e30[true, 0..-1].shape)
+assert_eq("[true, ..-1] of a [3, 0] array", [3, 0], e30[true, ..-1].shape)
+assert_eq("[true, 0..] of a [3, 0] array", [3, 0], e30[true, 0..].shape)
+assert_eq("[0..-1, 0..-1] of a [3, 0] array", [[3, 0], [[], [], []]], [e30[0..-1, 0..-1].shape, e30[0..-1, 0..-1].to_a])
+assert_eq("[0..-1] of an empty array", [0], GPU::Int32.new(0)[0..-1].shape)
+assert_ints("[0..-1] is still the whole array", [0, 1, 2, 3, 4], rng5[0..-1].to_a)
+assert_eq("an inclusive end one before the dimension is an empty range", [0], rng5[0..-6].shape)
+assert_raise("an inclusive end further before it -> RangeError", RangeError) { rng5[0..-7] }
+assert_raise("an exclusive end before the dimension -> RangeError", RangeError) { rng5[0...-6] }
+assert_raise("[0...-1] of an empty array -> RangeError", RangeError) { GPU::Int32.new(0)[0...-1] }
+assert_raise("[1..-1] of an empty array -> RangeError", RangeError) { GPU::Int32.new(0)[1..-1] }
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

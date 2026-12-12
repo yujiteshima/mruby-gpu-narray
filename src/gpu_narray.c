@@ -724,7 +724,8 @@ static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
  *   img[3, 4]                  -> the element, read on the host
  *
  * Outside the dimension, an Integer raises IndexError and a Range raises
- * RangeError, as in Numo. A Range may be empty. */
+ * RangeError, as in Numo. A Range may be empty, and `0..-1` and `..-1` are
+ * the whole dimension also when it is empty. */
 static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
   const mrb_value *argv; mrb_int argc;
   mrb_get_args(mrb, "*", &argv, &argc);
@@ -772,8 +773,10 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
         /* `end` is exclusive from here. An inclusive end at or past the
          * extent is out of range as it is; adding 1 to the largest Integer
          * would overflow, so it becomes extent + 1, which the test below
-         * refuses all the same. */
-        if (end >= 0 && !RANGE_EXCL(r)) end = end < ext ? end + 1 : ext + 1;
+         * refuses all the same. An inclusive end may be one before the
+         * dimension (-extent - 1 as written): the range is then empty, which
+         * is what `0..-1` means on an empty dimension. */
+        if (end >= -1 && !RANGE_EXCL(r)) end = end < ext ? end + 1 : ext + 1;
       }
       if (beg < 0 || beg > ext || end < 0 || end > ext) {
         mrb_raisef(mrb, E_RANGE_ERROR, "range %v is out of range for dimension %i of shape %v",

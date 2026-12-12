@@ -208,7 +208,10 @@ img[3, 4]                   # one element, read on the host
 Outside the dimension, an Integer raises `IndexError` and a Range raises `RangeError`,
 as in Numo; NumPy and Ruby's Array clip a range instead. A range may be empty (`3...3`,
 or one that starts at the extent) and gives an extent of 0, as in NumPy; Numo raises
-`RangeError` for it. When every index is an Integer the result is the element, and
+`RangeError` for it. So `0..-1` and `..-1` are the whole dimension also when the
+dimension is empty, like `0..`: an inclusive end may be one position before the
+dimension (`0..-6` on five elements), which is an empty range, and anything further
+out raises. When every index is an Integer the result is the element, and
 reading it waits for the batch like `to_a`. Ranges with a step, index arrays and
 assignment to a slice are not supported yet.
 
