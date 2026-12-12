@@ -4,8 +4,23 @@
 // and the copies behind cast, reshape and slicing.
 //
 // Built once per output dtype (shader/Makefile): -DOUT_F32, -DOUT_I32,
-// -DOUT_U16 or -DOUT_U8. The operation and the dtypes of the inputs are push
-// constants, so one pipeline serves every operation that writes its dtype.
+// -DOUT_U16 or -DOUT_U8.
+//
+// What a pipeline does is fixed when it is created, by the specialization
+// constants below: the operation, the dtypes of the inputs, and how an output
+// element finds its inputs. src/gpu_pipelines.c creates one pipeline for each
+// combination a program uses, the first time it is used, by writing the
+// values into a copy of this module. So the `if`s on these constants cost
+// nothing when the shader runs: the driver's compiler removes every path but
+// one.
+//
+// They used to be push constants, tested for every element. On V3D (Raspberry
+// Pi 5) that made this shader 5 times slower than the single-purpose shaders
+// it replaced (mruby-gpu-narray#27). V3D ran the cheap-looking sides of every
+// `if` and kept one result: three buffer reads per operand, one per dtype, and
+// six integer divisions for the index, which V3D has no instruction for.
+// Where the driver did branch, each branch cost about a fifth of a whole
+// `a + 1`.
 //
 // Every buffer is declared as 32-bit words. A float32 or int32 element is one
 // word. UInt8 and UInt16 elements are packed, in host byte order, which is
@@ -44,17 +59,28 @@ const uint OP_MUL  = 2u;
 const uint OP_DIV  = 3u;
 const uint OP_COPY = 4u;   // c = a, converted to the output dtype; b is not read
 
-const uint FLAG_A_DIRECT = 1u;   // a's element for output i is a[i]
-const uint FLAG_B_DIRECT = 2u;   // the same for b
-const uint FLAG_B_SCALAR = 4u;   // b is pc.scalar, not the buffer
+const uint B_NONE   = 0u;  // OP_COPY
+const uint B_SCALAR = 1u;  // b is pc.scalar
+const uint B_ARRAY  = 2u;  // b is the buffer
+
+// Fixed per pipeline. The constant_id numbers are the indices of
+// ElementwiseVariant's fields (src/narray_internal.h). The values here are
+// only what the module holds before src/gpu_pipelines.c writes its own.
+layout(constant_id = 0) const uint OP     = OP_ADD;
+layout(constant_id = 1) const uint ADTYPE = DT_F32;
+layout(constant_id = 2) const uint BDTYPE = DT_F32;
+layout(constant_id = 3) const uint BKIND  = B_ARRAY;
+// 0: output element i reads a[i] and b[i].
+// 1 to 4: it reads where the last RANK entries of oshape, astr and bstr say
+// (broadcasting, slicing). Each dimension after the first costs a division.
+layout(constant_id = 4) const uint RANK   = 4u;
+// 1: every extent that RANK makes the shader divide by (the last RANK - 1) is
+// a power of two, so it shifts instead.
+layout(constant_id = 5) const uint POW2   = 0u;
 
 layout(push_constant) uniform PushConstants {
     uint  n;        // output elements
-    uint  op;
-    uint  adtype;
-    uint  bdtype;
-    uint  flags;
-    uint  scalar;   // the bits of a float (OUT_F32) or of an int (integer outputs)
+    uint  scalar;   // B_SCALAR: the bits of a float (OUT_F32) or of an int (integer outputs)
     uint  aoff;     // a's first element (slicing)
     uint  pad;
     uvec4 oshape;   // the output's shape, padded on the left with 1
@@ -62,26 +88,29 @@ layout(push_constant) uniform PushConstants {
     uvec4 bstr;
 } pc;
 
+// EPW: elements per output word. EBITS: bits per output element.
 #if defined(OUT_F32)
 #define T float
-#define EPW 1u
+#define EPW 1
 #elif defined(OUT_I32)
 #define T int
-#define EPW 1u
+#define EPW 1
 #define SAT_LO -2147483648.0
 #define SAT_HI 2147483648.0
 #define INT_LO (-2147483647 - 1)
 #define INT_HI 2147483647
 #elif defined(OUT_U16)
 #define T int
-#define EPW 2u
+#define EPW 2
+#define EBITS 16u
 #define SAT_LO 0.0
 #define SAT_HI 65535.0
 #define INT_LO 0
 #define INT_HI 65535
 #elif defined(OUT_U8)
 #define T int
-#define EPW 4u
+#define EPW 4
+#define EBITS 8u
 #define SAT_LO 0.0
 #define SAT_HI 255.0
 #define INT_LO 0
@@ -95,12 +124,7 @@ T from_word(uint w)  { return uintBitsToFloat(w); }
 T from_int(int v)    { return float(v); }
 T from_float(uint w) { return uintBitsToFloat(w); }
 uint to_word(T v)    { return floatBitsToUint(v); }
-T apply(uint op, T x, T y) {
-    if (op == OP_ADD) return x + y;
-    if (op == OP_SUB) return x - y;
-    if (op == OP_MUL) return x * y;
-    return x / y;
-}
+T divide(T x, T y)   { return x / y; }
 #else
 T from_word(uint w)  { return int(w); }
 T from_int(int v)    { return v; }
@@ -115,7 +139,7 @@ T from_float(uint w) {
 uint to_word(T v)    { return uint(v); }
 // Division on magnitudes: GLSL leaves a negative operand and a zero divisor
 // to the implementation.
-int floor_div(int x, int y) {
+T divide(T x, T y) {
     if (y == 0) return 0;
     uint ux = x < 0 ? uint(-x) : uint(x);
     uint uy = y < 0 ? uint(-y) : uint(y);
@@ -123,15 +147,10 @@ int floor_div(int x, int y) {
     if ((x < 0) == (y < 0)) return int(uq);
     return -int(uq) - (uq * uy != ux ? 1 : 0);
 }
-T apply(uint op, T x, T y) {
-    if (op == OP_ADD) return x + y;
-    if (op == OP_SUB) return x - y;
-    if (op == OP_MUL) return x * y;
-    return floor_div(x, y);
-}
 #endif
 
-// Element i of a buffer of dtype dt, as the arithmetic type.
+// Element i of a buffer of dtype dt, as the arithmetic type. dt is always a
+// specialization constant, so one line is left.
 #define LOAD(NAME, BUF)                                                              \
 T NAME(uint dt, uint i) {                                                            \
     if (dt == DT_U8)  return from_int(int((BUF[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu));    \
@@ -142,43 +161,68 @@ T NAME(uint dt, uint i) {                                                       
 LOAD(load_a, a)
 LOAD(load_b, b)
 
-// Where output element i reads an input with the steps `str`.
-uint source(uint i, uvec4 str) {
-    uint c3 = i % pc.oshape.w; i /= pc.oshape.w;
-    uint c2 = i % pc.oshape.z; i /= pc.oshape.z;
-    uint c1 = i % pc.oshape.y; i /= pc.oshape.y;
-    return i * str.x + c1 * str.y + c2 * str.z + c3 * str.w;
+// Take the index along dimension D off the flat index r, and step a and b by
+// it. r is left as the flat index over the dimensions before D.
+#define PEEL(D)                                                                 \
+    {                                                                           \
+        uint q, e;                                                              \
+        if (POW2 != 0u) {                                                       \
+            q = r >> uint(findMSB(pc.oshape.D));                                \
+            e = r & (pc.oshape.D - 1u);                                         \
+        } else {                                                                \
+            q = r / pc.oshape.D;                                                \
+            e = r - q * pc.oshape.D;                                            \
+        }                                                                       \
+        ia += e * pc.astr.D;                                                    \
+        ib += e * pc.bstr.D;                                                    \
+        r = q;                                                                  \
+    }
+
+// Output element i.
+T element(uint i) {
+    uint ia = i;
+    uint ib = i;
+    if (RANK != 0u) {
+        // The host leaves no dimension of extent 1 among the last RANK, and
+        // merges those that both inputs step through as one (push_index in
+        // src/gpu_narray.c), so RANK is as small as the operation allows.
+        uint r = i;
+        ia = pc.aoff;
+        ib = 0u;
+        if (RANK >= 2u) PEEL(w)
+        if (RANK >= 3u) PEEL(z)
+        if (RANK >= 4u) PEEL(y)
+        // "& 3u" keeps the index in range in the pipelines where RANK is 0
+        // and this is dead code.
+        ia += r * pc.astr[(4u - RANK) & 3u];
+        ib += r * pc.bstr[(4u - RANK) & 3u];
+    }
+
+    T x = load_a(ADTYPE, ia);
+    if (OP == OP_COPY) return x;
+    T y;
+    if (BKIND == B_SCALAR) y = from_word(pc.scalar);
+    else                   y = load_b(BDTYPE, ib);
+    if (OP == OP_ADD) return x + y;
+    if (OP == OP_SUB) return x - y;
+    if (OP == OP_MUL) return x * y;
+    return divide(x, y);
 }
 
 void main() {
     uint w = gl_GlobalInvocationID.x;
-    uint first = w * EPW;
+#if EPW == 1
+    if (w < pc.n) c[w] = to_word(element(w));
+#else
+    uint first = w * uint(EPW);
     if (first >= pc.n) return;
 
+    // The elements past n in the last word are stored as 0.
     uint word = 0u;
-    for (uint k = 0u; k < EPW; k++) {
+    for (uint k = 0u; k < uint(EPW); k++) {
         uint i = first + k;
-        if (i >= pc.n) break;
-
-        uint ia = (pc.flags & FLAG_A_DIRECT) != 0u ? i : pc.aoff + source(i, pc.astr);
-        T r = load_a(pc.adtype, ia);
-        if (pc.op != OP_COPY) {
-            T y;
-            if ((pc.flags & FLAG_B_SCALAR) != 0u) {
-                y = from_word(pc.scalar);
-            } else {
-                uint ib = (pc.flags & FLAG_B_DIRECT) != 0u ? i : source(i, pc.bstr);
-                y = load_b(pc.bdtype, ib);
-            }
-            r = apply(pc.op, r, y);
-        }
-#if defined(OUT_U8)
-        word |= (to_word(r) & 0xffu) << (k * 8u);
-#elif defined(OUT_U16)
-        word |= (to_word(r) & 0xffffu) << (k * 16u);
-#else
-        word = to_word(r);
-#endif
+        if (i < pc.n) word |= (to_word(element(i)) & ((1u << EBITS) - 1u)) << (k * EBITS);
     }
     c[w] = word;
+#endif
 }

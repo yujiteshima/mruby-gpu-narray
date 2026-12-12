@@ -24,11 +24,16 @@
 
 /* ---- Built-in pipelines ----
  *
- * The four element-wise pipelines are one shader (shader/elementwise.comp)
+ * The four element-wise entries are one shader (shader/elementwise.comp)
  * built once per output dtype. They come first and in the order of
- * gpu_rt_dtype, so the pipeline that writes `dtype` is
- * PIPE_ELEMENTWISE_F32 + dtype. Each binds three buffers (a, b, c) and does
- * c = a (op) b, a (op) scalar, or a copy (cast, reshape, slicing).
+ * gpu_rt_dtype, so the one that writes `dtype` is PIPE_ELEMENTWISE_F32 +
+ * dtype. Each binds three buffers (a, b, c) and does c = a (op) b,
+ * a (op) scalar, or a copy (cast, reshape, slicing).
+ *
+ * These four are not pipelines themselves but the modules that the
+ * element-wise pipelines are made from, one per ElementwiseVariant in use
+ * (dispatch_elementwise). narray_init does not create them, and
+ * dispatch_compute does not take them.
  *
  * Two buffers (a, b): reduction, and the FFT's real->complex and
  *                     complex->real passes.
@@ -64,6 +69,17 @@ typedef struct {
   int              loaded;
 } NArrayPipelines;
 
+/* What one element-wise pipeline does. Each field but `out` is a
+ * specialization constant of elementwise.comp, with its index here as its
+ * constant_id; `out` chooses the module. The shader tests none of this while
+ * it runs: see the comment at its top. */
+enum { ELEMENTWISE_B_NONE = 0, ELEMENTWISE_B_SCALAR, ELEMENTWISE_B_ARRAY };
+enum { ELEMENTWISE_SPEC_COUNT = 6 };
+typedef struct {
+  uint32_t spec[ELEMENTWISE_SPEC_COUNT];   /* op, adtype, bdtype, bkind, rank, pow2 */
+  gpu_rt_dtype out;
+} ElementwiseVariant;
+
 extern NArrayPipelines g_pipes;
 
 /* ---- gpu_pipelines.c ---- */
@@ -86,5 +102,13 @@ void dispatch_compute(mrb_state *mrb, PipeId pipe_id, const char *label,
                       gpu_rt_buffer **bufs, int num_buffers,
                       const void *push_data, uint32_t push_size,
                       uint32_t group_x, uint32_t group_y, uint32_t group_z);
+
+
+/* Record one element-wise dispatch. The pipeline of `variant` is created the
+ * first time it is asked for, and kept until the gem's final. Raises the
+ * runtime's error class if the driver rejects it, at every use. */
+void dispatch_elementwise(mrb_state *mrb, const ElementwiseVariant *variant, const char *label,
+                          gpu_rt_buffer **bufs, const void *push_data, uint32_t push_size,
+                          uint32_t group_x);
 
 #endif
