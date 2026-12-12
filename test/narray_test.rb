@@ -877,6 +877,47 @@ rescue => e
   assert_true("the fft2 error shows the shape", e.message.include?("[4, 6]"), e.message)
 end
 
+# ---- from the review of #26 ----
+# A complex array next to real arrays of other ranks. Before the complex
+# layout, `spectrum + SFloat.new(2, 1)` gave an SComplex whose buffer had two
+# rows while its shape said one. The result must be well formed: its buffer
+# is its shape plus the part dimension, or the operation raises.
+def well_formed(z)
+  z.class == GPU::SComplex && GPU::NArray.instance_method(:shape).bind(z).call == z.shape + [2] &&
+    z.size == z.shape.inject(1) { |a, b| a * b } && z.ndim == z.shape.size
+end
+rspec = GPU::SFloat.new(8).seq.rfft
+rcol = GPU::SFloat.new(2, 1).fill(2)
+rv = rspec.to_a
+assert_raise("spectrum + a [2, 1] real -> TypeError", TypeError) { rspec + rcol }
+assert_raise("spectrum - a [2, 1] real -> TypeError", TypeError) { rspec - rcol }
+assert_raise("a [2, 1] real + spectrum -> TypeError", TypeError) { rcol + rspec }
+assert_raise("a [2, 1] real - spectrum -> TypeError", TypeError) { rcol - rspec }
+assert_raise("a [2, 1] real / spectrum -> TypeError", TypeError) { rcol / rspec }
+assert_raise("an Int32 [16] + spectrum -> TypeError", TypeError) { GPU::Int32.new(16).fill(0) + rspec }
+rmul = rspec * rcol
+assert_true("spectrum * a [2, 1] real is a well-formed [2, 8]", well_formed(rmul) && rmul.shape == [2, 8], rmul.inspect)
+assert_eq("its rows are the spectrum times 2", [rv.map { |c| [c[0] * 2, c[1] * 2] }] * 2, rmul.to_a)
+rdiv = rspec / rcol
+assert_true("spectrum / a [2, 1] real is a well-formed [2, 8]", well_formed(rdiv) && rdiv.shape == [2, 8], rdiv.inspect)
+assert_eq("its rows are the spectrum over 2", [rv.map { |c| [c[0] / 2, c[1] / 2] }] * 2, rdiv.to_a)
+rrev = rcol * rspec
+assert_true("a [2, 1] real * spectrum is a well-formed [2, 8]", well_formed(rrev) && rrev.to_a == rmul.to_a, rrev.inspect)
+r3 = rspec * GPU::SFloat.new(2, 3, 1).fill(1)
+assert_true("spectrum * a [2, 3, 1] real is a well-formed [2, 3, 8]", well_formed(r3) && r3.shape == [2, 3, 8], r3.inspect)
+assert_eq("each of its rows is the spectrum", rv, r3.to_a[1][2])
+r1 = rspec * GPU::SFloat[3]
+assert_true("spectrum * a [1] real is a well-formed [8]", well_formed(r1) && r1.shape == [8], r1.inspect)
+assert_raise("spectrum * a four-dimensional real -> GPU::ShapeError", GPU::ShapeError) { rspec * GPU::SFloat.new(2, 2, 3, 1).fill(1) }
+assert_raise("spectrum * a [2, 3] real -> GPU::ShapeError", GPU::ShapeError) { rspec * GPU::SFloat.new(2, 3) }
+rz = GPU::SComplex.cast([[[[1, 2]], [[3, 4]]]])            # shape [1, 2, 1]
+rz3 = rz * GPU::SFloat.new(1, 3).fill(1)
+assert_true("a [1, 2, 1] complex * a [1, 3] real is a well-formed [1, 2, 3]", well_formed(rz3) && rz3.shape == [1, 2, 3], rz3.inspect)
+rsum = rspec + GPU::SComplex.cast([[[1, 1]], [[2, 2]]])    # [8] + [2, 1]
+assert_true("a [8] complex + a [2, 1] complex is a well-formed [2, 8]", well_formed(rsum) && rsum.shape == [2, 8], rsum.inspect)
+assert_eq("its second row is the spectrum plus 2+2i", rv.map { |c| [c[0] + 2, c[1] + 2] }, rsum.to_a[1])
+assert_raise("magnitude of the [2, 8] result -> GPU::ShapeError", GPU::ShapeError) { rmul.magnitude }
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"
