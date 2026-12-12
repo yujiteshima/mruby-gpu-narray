@@ -1,55 +1,62 @@
-# Ruby-side sugar for GPU::NArray / GPU::SFloat.
+# Ruby-side sugar for GPU::NArray and its dtype classes.
 #
-# The heavy lifting (allocation, transfer, arithmetic, reduction) is in C.
-# Here we add the conveniences that are easier and clearer to express in Ruby:
-# shape/ndim, mean, a Numo-like #inspect, and the zeros/ones/[] constructors.
+# The heavy lifting (allocation, transfer, arithmetic, reduction) is in C. Here we add the conveniences that are easier and
+# clearer to express in Ruby: mean, a Numo-like #inspect, and the
+# zeros/ones/[] constructors.
 #
 # These classes are first defined in C (src/gpu_narray.c); the definitions
 # below reopen them.
 
 module GPU
   class NArray
-    # 1-D for now. shape/ndim exist so code reads like Numo and so that the
-    # 2-D extension later only has to change what these return.
-    def ndim
-      1
+    # Numo::SFloat.zeros(480, 640) / .ones(n) equivalents, for every dtype.
+    def self.zeros(*shape)
+      new(*shape).fill(0)
     end
 
-    def shape
-      [size]
+    def self.ones(*shape)
+      new(*shape).fill(1)
     end
 
+    # GPU::SFloat[1, 2, 3] == GPU::SFloat.cast([1, 2, 3]), and
+    # GPU::UInt8[[1, 2], [3, 4]] is two-dimensional, as in Numo.
+    def self.[](*elements)
+      cast(elements)
+    end
+
+    # A Float for every dtype.
     def mean
-      sum / size
+      sum.to_f / size
     end
 
-    # Numo-like preview, e.g.:
+    # Numo-like preview. One dimension:
     #   GPU::SFloat(shape=[1024]) [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, ..., (1024 total)]
+    # More dimensions, in full up to 16 elements:
+    #   GPU::UInt8(shape=[2, 3]) [[1, 2, 3], [4, 5, 6]]
+    # and otherwise the start of the first row:
+    #   GPU::UInt8(shape=[480, 640]) [[0, 1, 2, 3, 4, 5, ...], ..., (307200 total)]
     def inspect
       n = size
-      shown = n < 6 ? n : 6
-      body = head(shown).join(", ")
-      body += ", ..., (#{n} total)" if n > shown
-      "#{self.class}(shape=#{shape.inspect}) [#{body}]"
+      if ndim == 1
+        shown = n < 6 ? n : 6
+        body = head(shown).join(", ")
+        body += ", ..., (#{n} total)" if n > shown
+        body = "[#{body}]"
+      elsif n <= 16
+        body = to_a.inspect
+      else
+        cols = shape[-1]
+        shown = cols < 6 ? cols : 6
+        body = head(shown).join(", ")
+        body += ", ..." if cols > shown
+        body = "[" * ndim + body + "]" + ", ...]" * (ndim - 2) + ", ..., (#{n} total)]"
+      end
+      "#{self.class}(shape=#{shape.inspect}) #{body}"
     end
     alias to_s inspect
   end
 
   class SFloat
-    # Numo::SFloat.zeros(n) / .ones(n) equivalents.
-    def self.zeros(n)
-      new(n).fill(0.0)
-    end
-
-    def self.ones(n)
-      new(n).fill(1.0)
-    end
-
-    # GPU::SFloat[1, 2, 3] == GPU::SFloat.cast([1, 2, 3])
-    def self.[](*elements)
-      cast(elements)
-    end
-
     # Convenience for the common spectral path: rfft then power. The complex
     # spectrum stays on the GPU and is dropped once this returns.
     def power_spectrum(count = nil)

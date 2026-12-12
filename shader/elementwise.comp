@@ -1,0 +1,184 @@
+#version 450
+
+// Every element-wise operation: c = a (op) b with broadcasting, a (op) scalar,
+// and the copies behind cast, reshape and slicing.
+//
+// Built once per output dtype (shader/Makefile): -DOUT_F32, -DOUT_I32,
+// -DOUT_U16 or -DOUT_U8. The operation and the dtypes of the inputs are push
+// constants, so one pipeline serves every operation that writes its dtype.
+//
+// Every buffer is declared as 32-bit words. A float32 or int32 element is one
+// word. UInt8 and UInt16 elements are packed, in host byte order, which is
+// little-endian on every device this runs on: element i of a UInt8 array is
+// bits 8 * (i % 4) and up of word i / 4. This needs no 8-bit or 16-bit
+// storage feature, so it is the only path, and it runs on every device.
+//
+// One invocation owns one whole output word: 4 UInt8 elements, 2 UInt16
+// elements or 1 element of the 32-bit dtypes. No two invocations write the
+// same word, so packed outputs do not race.
+//
+// Arithmetic:
+//  - OUT_F32 computes in float. Integer inputs are converted first.
+//  - The integer outputs compute in 32-bit signed integers, and the store
+//    keeps the low 8, 16 or 32 bits, so +, - and * wrap around. Division
+//    rounds toward negative infinity (Ruby's Integer#/), x / 0 is 0, and
+//    -2147483648 / -1 wraps to -2147483648.
+//  - A float input of an integer output (only cast does this) is truncated
+//    toward zero and saturated to the output's range; NaN becomes 0.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { uint a[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { uint c[]; };
+
+// The values of gpu_rt_dtype.
+const uint DT_F32 = 0u;
+const uint DT_U8  = 1u;
+const uint DT_U16 = 2u;
+const uint DT_I32 = 3u;
+
+const uint OP_ADD  = 0u;
+const uint OP_SUB  = 1u;
+const uint OP_MUL  = 2u;
+const uint OP_DIV  = 3u;
+const uint OP_COPY = 4u;   // c = a, converted to the output dtype; b is not read
+
+const uint FLAG_A_DIRECT = 1u;   // a's element for output i is a[i]
+const uint FLAG_B_DIRECT = 2u;   // the same for b
+const uint FLAG_B_SCALAR = 4u;   // b is pc.scalar, not the buffer
+
+layout(push_constant) uniform PushConstants {
+    uint  n;        // output elements
+    uint  op;
+    uint  adtype;
+    uint  bdtype;
+    uint  flags;
+    uint  scalar;   // the bits of a float (OUT_F32) or of an int (integer outputs)
+    uint  aoff;     // a's first element (slicing)
+    uint  pad;
+    uvec4 oshape;   // the output's shape, padded on the left with 1
+    uvec4 astr;     // a's step, in elements, per output dimension; 0 where a is broadcast
+    uvec4 bstr;
+} pc;
+
+#if defined(OUT_F32)
+#define T float
+#define EPW 1u
+#elif defined(OUT_I32)
+#define T int
+#define EPW 1u
+#define SAT_LO -2147483648.0
+#define SAT_HI 2147483648.0
+#define INT_LO (-2147483647 - 1)
+#define INT_HI 2147483647
+#elif defined(OUT_U16)
+#define T int
+#define EPW 2u
+#define SAT_LO 0.0
+#define SAT_HI 65535.0
+#define INT_LO 0
+#define INT_HI 65535
+#elif defined(OUT_U8)
+#define T int
+#define EPW 4u
+#define SAT_LO 0.0
+#define SAT_HI 255.0
+#define INT_LO 0
+#define INT_HI 255
+#else
+#error "define OUT_F32, OUT_I32, OUT_U16 or OUT_U8"
+#endif
+
+#ifdef OUT_F32
+T from_word(uint w)  { return uintBitsToFloat(w); }
+T from_int(int v)    { return float(v); }
+T from_float(uint w) { return uintBitsToFloat(w); }
+uint to_word(T v)    { return floatBitsToUint(v); }
+T apply(uint op, T x, T y) {
+    if (op == OP_ADD) return x + y;
+    if (op == OP_SUB) return x - y;
+    if (op == OP_MUL) return x * y;
+    return x / y;
+}
+#else
+T from_word(uint w)  { return int(w); }
+T from_int(int v)    { return v; }
+// The word is tested, not the float: a compiler may assume there is no NaN.
+T from_float(uint w) {
+    if ((w & 0x7fffffffu) > 0x7f800000u) return 0;   // NaN
+    float f = uintBitsToFloat(w);
+    if (f <= SAT_LO) return INT_LO;
+    if (f >= SAT_HI) return INT_HI;
+    return int(f);
+}
+uint to_word(T v)    { return uint(v); }
+// Division on magnitudes: GLSL leaves a negative operand and a zero divisor
+// to the implementation.
+int floor_div(int x, int y) {
+    if (y == 0) return 0;
+    uint ux = x < 0 ? uint(-x) : uint(x);
+    uint uy = y < 0 ? uint(-y) : uint(y);
+    uint uq = ux / uy;
+    if ((x < 0) == (y < 0)) return int(uq);
+    return -int(uq) - (uq * uy != ux ? 1 : 0);
+}
+T apply(uint op, T x, T y) {
+    if (op == OP_ADD) return x + y;
+    if (op == OP_SUB) return x - y;
+    if (op == OP_MUL) return x * y;
+    return floor_div(x, y);
+}
+#endif
+
+// Element i of a buffer of dtype dt, as the arithmetic type.
+#define LOAD(NAME, BUF)                                                              \
+T NAME(uint dt, uint i) {                                                            \
+    if (dt == DT_U8)  return from_int(int((BUF[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu));    \
+    if (dt == DT_U16) return from_int(int((BUF[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu)); \
+    if (dt == DT_I32) return from_int(int(BUF[i]));                                  \
+    return from_float(BUF[i]);                                                       \
+}
+LOAD(load_a, a)
+LOAD(load_b, b)
+
+// Where output element i reads an input with the steps `str`.
+uint source(uint i, uvec4 str) {
+    uint c3 = i % pc.oshape.w; i /= pc.oshape.w;
+    uint c2 = i % pc.oshape.z; i /= pc.oshape.z;
+    uint c1 = i % pc.oshape.y; i /= pc.oshape.y;
+    return i * str.x + c1 * str.y + c2 * str.z + c3 * str.w;
+}
+
+void main() {
+    uint w = gl_GlobalInvocationID.x;
+    uint first = w * EPW;
+    if (first >= pc.n) return;
+
+    uint word = 0u;
+    for (uint k = 0u; k < EPW; k++) {
+        uint i = first + k;
+        if (i >= pc.n) break;
+
+        uint ia = (pc.flags & FLAG_A_DIRECT) != 0u ? i : pc.aoff + source(i, pc.astr);
+        T r = load_a(pc.adtype, ia);
+        if (pc.op != OP_COPY) {
+            T y;
+            if ((pc.flags & FLAG_B_SCALAR) != 0u) {
+                y = from_word(pc.scalar);
+            } else {
+                uint ib = (pc.flags & FLAG_B_DIRECT) != 0u ? i : source(i, pc.bstr);
+                y = load_b(pc.bdtype, ib);
+            }
+            r = apply(pc.op, r, y);
+        }
+#if defined(OUT_U8)
+        word |= (to_word(r) & 0xffu) << (k * 8u);
+#elif defined(OUT_U16)
+        word |= (to_word(r) & 0xffffu) << (k * 16u);
+#else
+        word = to_word(r);
+#endif
+    }
+    c[w] = word;
+}

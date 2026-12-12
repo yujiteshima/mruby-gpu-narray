@@ -1,36 +1,83 @@
 #version 450
 
 // Parallel reduction: each workgroup reduces its 256-element slice of `a`
-// to a single partial sum written to partial[workgroupID]. The host sums the
-// (n + 255) / 256 partials in double precision. See gpu_narray.c (narray_sum).
+// to a single partial sum written to partial[workgroupID]. The host adds the
+// (n + 255) / 256 partials. See gpu_narray.c (narray_sum).
+//
+// Built twice (shader/Makefile):
+//  - sum:     float32 input, one float partial per workgroup. The host adds
+//             them in double precision.
+//  - sum_int: -DSUM_INT. UInt8, UInt16 or Int32 input (pc.dtype), read as
+//             32-bit words (see elementwise.comp for the packing). 256 Int32
+//             elements do not fit in 32 bits, so a partial is a 64-bit
+//             integer in two words, low then high, added with carry. The
+//             integer sum is exact.
 
 layout(local_size_x = 256) in;
 
-layout(set = 0, binding = 0) buffer BufIn  { float a[]; };
-layout(set = 0, binding = 1) buffer BufOut { float partial[]; };
+#ifdef SUM_INT
+layout(set = 0, binding = 0) readonly  buffer BufIn  { uint a[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { uint partial[]; };
+#else
+layout(set = 0, binding = 0) readonly  buffer BufIn  { float a[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { float partial[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint n;
+    uint dtype;   // SUM_INT only: a value of gpu_rt_dtype
 } pc;
 
+#ifdef SUM_INT
+const uint DT_U8  = 1u;
+const uint DT_U16 = 2u;
+
+shared uint slo[256];
+shared uint shi[256];
+
+int load(uint i) {
+    if (pc.dtype == DT_U8)  return int((a[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu);
+    if (pc.dtype == DT_U16) return int((a[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu);
+    return int(a[i]);
+}
+#else
 shared float sdata[256];
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint i   = gl_GlobalInvocationID.x;
 
+#ifdef SUM_INT
+    int v = (i < pc.n) ? load(i) : 0;
+    slo[tid] = uint(v);
+    shi[tid] = v < 0 ? 0xffffffffu : 0u;   // sign extension
+#else
     sdata[tid] = (i < pc.n) ? a[i] : 0.0;
+#endif
     barrier();
 
     // Tree reduction within the workgroup.
     for (uint s = 128u; s > 0u; s >>= 1u) {
         if (tid < s) {
+#ifdef SUM_INT
+            uint lo = slo[tid] + slo[tid + s];
+            uint carry = lo < slo[tid] ? 1u : 0u;
+            shi[tid] = shi[tid] + shi[tid + s] + carry;
+            slo[tid] = lo;
+#else
             sdata[tid] += sdata[tid + s];
+#endif
         }
         barrier();
     }
 
     if (tid == 0u) {
+#ifdef SUM_INT
+        partial[2u * gl_WorkGroupID.x]      = slo[0];
+        partial[2u * gl_WorkGroupID.x + 1u] = shi[0];
+#else
         partial[gl_WorkGroupID.x] = sdata[0];
+#endif
     }
 }
