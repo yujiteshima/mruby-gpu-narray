@@ -1261,12 +1261,20 @@ if Object.const_defined?(:File) && File.exist?("#{NPY_DIR}/f32_2d.npy")
   assert_raise("GPU::SFloat.load_npy of uint8 -> TypeError", TypeError) { GPU::SFloat.load_npy("#{NPY_DIR}/u8_2d.npy") }
   assert_raise("GPU::SFloat.load_npy of complex64 -> TypeError", TypeError) { GPU::SFloat.load_npy("#{NPY_DIR}/c64_1d.npy") }
   assert_raise("GPU::SComplex.load_npy of float32 -> TypeError", TypeError) { GPU::SComplex.load_npy("#{NPY_DIR}/f32_2d.npy") }
-  begin
-    GPU::Int32.load_npy("#{NPY_DIR}/u16_1d.npy")
-    ng("the TypeError names both dtypes", "nothing was raised")
-  rescue TypeError => e
-    assert_true("the TypeError names both dtypes",
-                e.message.include?("GPU::Int32") && e.message.include?("uint16") && e.message.include?("GPU::UInt16"), e.message)
+  # The message names both dtypes, and suggests `cast` only where it works:
+  # between the real dtypes.
+  [[GPU::Int32, "u16_1d", "uint16", "GPU::UInt16", true],
+   [GPU::SFloat, "c64_1d", "complex64", "GPU::SComplex", false],
+   [GPU::SComplex, "f32_2d", "float32", "GPU::SFloat", false]].each do |klass, name, dtype, held, cast|
+    begin
+      klass.load_npy("#{NPY_DIR}/#{name}.npy")
+      ng("#{klass}.load_npy of #{dtype}: the message", "nothing was raised")
+    rescue TypeError => e
+      m = e.message
+      assert_true("#{klass}.load_npy of #{dtype}: the message",
+                  m.include?(klass.to_s) && m.include?(dtype) && m.include?(held) &&
+                  m.include?("GPU::NArray.load_npy") && m.include?(".cast") == cast, m)
+    end
   end
 
   # complex64 keeps its shape: [3] in the file, a float32 buffer of [3, 2] here.
@@ -1289,6 +1297,21 @@ if Object.const_defined?(:File) && File.exist?("#{NPY_DIR}/f32_2d.npy")
               GPU::NArray.load_npy("#{NPY_DIR}/u16_1d_py2.npy").to_a)
   assert_ints("load_npy: '<u1' is uint8", [[0, 1, 127], [128, 254, 255]],
               GPU::UInt8.load_npy("#{NPY_DIR}/u8_2d_lt.npy").to_a)
+
+  # A dtype without a byte order is in the reader's own, as NumPy takes it.
+  f32_1d = npy_arrays["f32_1d"][2]
+  { "f32_1d_eq" => "=f4", "f32_1d_pipe" => "|f4", "f32_1d_bare" => "f4" }.each do |name, descr|
+    a = GPU::NArray.load_npy("#{NPY_DIR}/#{name}.npy")
+    assert_eq("load_npy: descr '#{descr}' is float32", [GPU::SFloat, f32_1d], [a.class, a.to_a])
+  end
+  # Fortran order is C order when at most one extent is above 1, or one is 0.
+  { "f32_fortran_1d" => [5], "f32_fortran_row" => [1, 5], "f32_fortran_col" => [5, 1, 1] }.each do |name, shape|
+    a = GPU::NArray.load_npy("#{NPY_DIR}/#{name}.npy")
+    assert_eq("load_npy: Fortran order of shape #{shape.inspect}", [shape, f32_1d], [a.shape, a.to_a.flatten])
+  end
+  assert_eq("load_npy: Fortran order without elements", [3, 0, 2], GPU::NArray.load_npy("#{NPY_DIR}/empty_fortran.npy").shape)
+  assert_eq("load_npy: a key given twice keeps its last value", f32_1d,
+            GPU::NArray.load_npy("#{NPY_DIR}/f32_1d_two_shapes.npy").to_a)
 
   # Saving reads the array, so it waits for the batch: results of GPU work.
   (GPU::SFloat[[1, 2], [3, 4]] + GPU::SFloat[[10, 20], [30, 40]]).save_npy(NPY_TMP)
@@ -1336,6 +1359,37 @@ if Object.const_defined?(:File) && File.exist?("#{NPY_DIR}/f32_2d.npy")
   assert_npy_error("a header that is not a dictionary", "bad_not_dict", "not a dictionary")
   assert_npy_error("a negative extent", "bad_shape", "not a number")
   assert_npy_error("a file that does not exist", "no_such_file", "cannot open the file for reading")
+  assert_npy_error("a NUL byte in a key", "bad_nul_key", "a key is not a string")
+  assert_npy_error("a NUL byte in the dtype", "bad_nul_descr", "'descr' is not a string")
+  # A read error is not "not a .npy file". Reading a directory fails where
+  # opening it does not.
+  begin
+    GPU::NArray.load_npy("test/fixtures")
+    ng("load_npy of a directory -> GPU::NpyError", "nothing was raised")
+  rescue GPU::NpyError => e
+    assert_true("load_npy of a directory -> GPU::NpyError", e.message.include?("cannot ") && !e.message.include?("not a .npy file"), e.message)
+  end
+
+  # ---- a failed save leaves what was there ----
+  # The array goes to a new file that then replaces the old one, so a file is
+  # whole or untouched.
+  GPU::UInt8[1, 2, 3].save_npy(NPY_TMP)
+  kept = File.read(NPY_TMP)
+  assert_raise("save_npy to a directory -> GPU::NpyError", GPU::NpyError) do
+    GPU::SFloat[1, 2].save_npy("test/fixtures")
+  end
+  assert_true("a directory given to save_npy is still there", File.exist?("#{NPY_DIR}/f32_2d.npy"))
+  GPU::SFloat.new(2, 3).seq.save_npy(NPY_TMP)
+  assert_true("save_npy replaces an existing file", File.read(NPY_TMP) != kept && GPU::NArray.load_npy(NPY_TMP).shape == [2, 3])
+  if File.respond_to?(:symlink) && File.respond_to?(:symlink?)
+    link = "test/tmp_link.npy"
+    File.delete(link) if File.symlink?(link)
+    File.symlink("tmp_written.npy", link)
+    GPU::UInt16[7, 8, 9].save_npy(link)
+    assert_true("save_npy through a symbolic link keeps the link", File.symlink?(link))
+    assert_ints("save_npy through a symbolic link writes the file behind it", [7, 8, 9], GPU::NArray.load_npy(NPY_TMP).to_a)
+    File.delete(link)
+  end
 
   # ---- arguments, and files that cannot be written ----
   assert_raise("save_npy into a directory that does not exist -> GPU::NpyError", GPU::NpyError) do

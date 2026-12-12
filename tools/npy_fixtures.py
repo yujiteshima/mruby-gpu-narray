@@ -21,6 +21,7 @@ tools/npy_write.rb and test/narray_test.rb: change them together.
 import os
 import struct
 import sys
+import warnings
 
 import numpy as np
 from numpy.lib import format as npy_format
@@ -90,6 +91,32 @@ def write_fixtures():
     write_raw("u8_2d_lt", "{'descr': '<u1', 'fortran_order': False, 'shape': (2, 3), }\n",
               arrays()["u8_2d"].tobytes())
 
+    # A dtype without a byte order is in the reader's own, to NumPy.
+    f32_1d = arrays()["f32_1d"]
+    handmade = {"f32_2d_plain": f32_2d, "u16_1d_py2": arrays()["u16_1d"], "u8_2d_lt": arrays()["u8_2d"]}
+    for name, descr in (("f32_1d_eq", "=f4"), ("f32_1d_pipe", "|f4"), ("f32_1d_bare", "f4")):
+        write_raw(name, "{'descr': '%s', 'fortran_order': False, 'shape': (5,), }\n" % descr,
+                  f32_1d.astype("=f4").tobytes())
+        handmade[name] = f32_1d
+    # Fortran order with at most one extent above 1: the same bytes as C order.
+    for name, shape in (("f32_fortran_1d", (5,)), ("f32_fortran_row", (1, 5)), ("f32_fortran_col", (5, 1, 1))):
+        write_raw(name, "{'descr': '<f4', 'fortran_order': True, 'shape': %r, }\n" % (shape,),
+                  f32_1d.tobytes())
+        handmade[name] = f32_1d.reshape(shape)
+    write_raw("empty_fortran", "{'descr': '<f4', 'fortran_order': True, 'shape': (3, 0, 2), }\n", b"")
+    handmade["empty_fortran"] = np.zeros((3, 0, 2), np.float32)
+    # A key given twice keeps its last value.
+    write_raw("f32_1d_two_shapes",
+              "{'shape': (4294967296,), 'descr': '<f4', 'fortran_order': False, 'shape': (5,)}\n",
+              f32_1d.tobytes())
+    handmade["f32_1d_two_shapes"] = f32_1d
+    # The headers written by hand here are ones that numpy.load reads.
+    for name, want in handmade.items():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")   # "created on Python 2", for (5L,)
+            got = np.load(os.path.join(OUT, name + ".npy"))
+        assert got.dtype == want.dtype and got.shape == want.shape and got.tobytes() == want.tobytes(), name
+
     # ---- valid arrays that the gem cannot hold ----
     save("bad_fortran", np.asfortranarray(f32_2d))
     save("bad_big_endian", f32_2d.astype(">f4"))
@@ -131,6 +158,16 @@ def write_fixtures():
     write_raw("bad_extra_key", "{'descr': '<f4', 'fortran_order': False, 'shape': (3, 4), 'x': 1, }\n", data)
     write_raw("bad_not_dict", "('<f4', False, (3, 4))\n", data)
     write_raw("bad_shape", "{'descr': '<f4', 'fortran_order': False, 'shape': (3, -4), }\n", data)
+
+    # A NUL byte inside a key or a dtype: NumPy rejects both.
+    write_raw("bad_nul_key", "{'descr\0zz': '<f4', 'fortran_order': False, 'shape': (3,)}\n", data[:12])
+    write_raw("bad_nul_descr", "{'descr': '<f4\0zz', 'fortran_order': False, 'shape': (3,)}\n", data[:12])
+    for name in ("bad_nul_key", "bad_nul_descr", "bad_no_shape", "bad_extra_key", "bad_not_dict"):
+        try:
+            np.load(os.path.join(OUT, name + ".npy"))
+        except Exception:  # noqa: BLE001
+            continue
+        raise AssertionError("numpy.load reads " + name)
 
     names = sorted(n for n in os.listdir(OUT) if n.endswith(".npy"))
     total = sum(os.path.getsize(os.path.join(OUT, n)) for n in names)

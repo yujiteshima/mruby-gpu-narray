@@ -177,6 +177,13 @@ np.save("mask.npy", mask.astype(np.float32))  # GPU::NArray.load_npy("mask.npy")
   byte the file that `numpy.save` writes for the same array (NumPy 2.0), header
   included. The path is used as given: `.npy` is not added to it, as `numpy.save`
   would.
+- **A file is whole or untouched.** The array is written to a new file next to the
+  path (`<name>.<pid>-0.tmp`), which then replaces the old file, with its
+  permissions. So a failed save (a full disk) leaves what was there, a program that
+  reads the file while it is saved again sees the old one or the new one, and a
+  symbolic link stays a link to the file that was replaced. This needs permission to
+  create a file in the directory. A path that is not a regular file, such as
+  `/dev/stdout` or a named pipe, is written to directly.
 - **Complex arrays.** A `GPU::SComplex` of shape S is a float32 buffer of shape
   S + `[2]`, and a `complex64` element is those same eight bytes: two float32, the real
   part first. So the buffer is written as it is, under the header of a `complex64`
@@ -185,12 +192,20 @@ np.save("mask.npy", mask.astype(np.float32))  # GPU::NArray.load_npy("mask.npy")
   `GPU::SFloat` whose last dimension happens to be 2 stays `float32` both ways, because
   the class says which it is.
 - **What is read** is versions 1.0, 2.0 and 3.0 with those five dtypes, in C order,
-  with 1 to 4 dimensions (1 to 3 for `complex64`) and at most 2³² − 1 numbers. Nothing
-  is converted: `GPU::SFloat.cast(GPU::NArray.load_npy(path))` converts on the GPU.
+  with 1 to 4 dimensions (1 to 3 for `complex64`) and at most 2³² − 1 numbers. Also
+  read, because NumPy reads them and the bytes are the same: a dtype without a byte
+  order (`=f4`, `|f4`, `f4`), which means the reader's own, and Fortran order when at
+  most one extent is above 1, such as `(3,)` or `(1, 3)`. The file is opened once and
+  read in order, so the path can be a pipe (`/dev/stdin`), and an array never mixes
+  one file's header with another's data when the file is replaced meanwhile. Nothing
+  is converted: `GPU::SFloat.cast(GPU::NArray.load_npy(path))` converts a real array
+  on the GPU (a complex one has `#real`; `cast` does not take it).
 - **Anything else raises `GPU::NpyError`** (a `StandardError`), with the path and the
-  reason: Fortran order, big-endian data, another dtype (`float64`, `int64`, `bool`,
+  reason: Fortran order of an array with several extents above 1, big-endian data,
+  another dtype (`float64`, `int64`, `bool`,
   structured, object, …), a zero-dimensional array, more dimensions, a file that is
-  not `.npy`, one that is cut short, and a file that cannot be opened or written. For
+  not `.npy`, one that is cut short, an array too large for this machine's memory,
+  and a file that cannot be opened, read or written. For
   the first three the message says what to save from NumPy instead, for example
   `a.astype('<f4')` for `>f4`. Since `np.save` keeps whatever dtype the array has,
   and NumPy's defaults are `float64` and `int64`, convert before saving:
@@ -200,7 +215,10 @@ np.save("mask.npy", mask.astype(np.float32))  # GPU::NArray.load_npy("mask.npy")
   On the Apple M6, a 1080 × 1920 `SFloat` (8.3 MB) saves in 1.0 ms and loads in
   0.65 ms, where `to_a` alone takes 7 ms; 4096 × 4096 (64 MB) takes about 6 ms each
   way.
-- `.npz` archives and memory-mapped files are not supported.
+- `.npz` archives and memory-mapped files are not supported. A header is read as
+  NumPy writes it, in any key order and spacing, not as a Python expression: one
+  with a comment, a `u'...'` string, an escape or `+3` is rejected though
+  `numpy.load` reads it.
 
 The reading and writing is `src/npy.c`, plain C that includes no mruby header;
 `src/gpu_narray_npy.c` binds it to mruby.

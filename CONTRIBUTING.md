@@ -134,8 +134,10 @@ New C is laid out in two layers, so that it can also be compiled without mruby:
 - a **binding for mruby**, which parses arguments, wraps buffers in classes, defines
   the methods and raises the core's errors: `src/gpu_narray_npy.c`.
 
-A core function must not leave something open that the binding would have to release
-before raising: `npy.c` closes its file before it returns.
+Because `mrb_raise` unwinds, whatever a core hands out that has to be released must
+be given to the GC before anything can raise. `npy_open` returns an open file, and
+the binding keeps it in a data object, made before the file is opened, whose free
+function closes it.
 
 ## Error handling
 

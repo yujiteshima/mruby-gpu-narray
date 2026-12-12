@@ -9,7 +9,10 @@
  * What is read and written is what mruby-gpu-narray can hold:
  *
  *   - format version 1.0 when writing; 1.0, 2.0 and 3.0 when reading
- *   - little-endian data in C (row-major) order
+ *   - little-endian data in C (row-major) order. Read as well: a dtype
+ *     without a byte order ('=f4', '|f4', 'f4'), which is the reader's own,
+ *     and Fortran order where it is the same bytes as C order, which is an
+ *     array with at most one extent above 1
  *   - float32 ('<f4'), uint8 ('|u1'), uint16 ('<u2'), int32 ('<i4') and
  *     complex64 ('<c8')
  *   - 1 to NPY_MAX_DIMS dimensions; one fewer for complex64, because the
@@ -64,6 +67,8 @@ typedef struct {
 
   /* Set when a header is read; not used when one is written. */
   uint8_t   major, minor;          /* format version */
+  uint8_t   host_order;            /* the data is in the reader's byte order
+                                      ('=f4'), not little-endian ('<f4') */
   uint64_t  data_offset;           /* where the data starts in the file */
 } npy_header;
 
@@ -101,23 +106,46 @@ npy_status npy_header_parse(const uint8_t *bytes, size_t size, npy_header *heade
 
 /* ---- Files ----
  *
- * No function here leaves a file open, so a caller that has to raise
- * between two of them has nothing to close. Messages start with the path. */
+ * Messages start with the path. */
 
-/* Read and check the header of the file at `path`. Also checks, where the
- * file's size can be asked, that all of the data is there. */
-npy_status npy_load_header(const char *path, npy_header *header, npy_error *error);
+/* A file that is open for reading. It is the one thing of this core that a
+ * caller has to release: every way out of the caller, an exception that
+ * unwinds it included, must reach npy_close(). */
+typedef struct npy_reader npy_reader;
 
-/* Read the data of a file whose header npy_load_header() gave, into `dst`,
- * which has room for npy_data_size(header) bytes. The values arrive in the
- * host's byte order. */
-npy_status npy_load_data(const char *path, const npy_header *header, void *dst,
-                         npy_error *error);
+/* Open the file at `path`, and read and check its header. Also checks that
+ * the data fits in memory here and, for a regular file, that all of it is
+ * there, so that the caller can make the array before reading into it.
+ * On NPY_OK, *reader is to be closed with npy_close(); otherwise it is NULL
+ * and nothing is open.
+ *
+ * The file is opened once and read in order, without seeking. So the header
+ * and the data are from the same file even if another is moved to `path`
+ * between npy_open() and npy_read(), and `path` can be a pipe. */
+npy_status npy_open(const char *path, npy_reader **reader, npy_header *header,
+                    npy_error *error);
 
-/* Write an array to `path`, replacing the file if it exists. `data` holds
- * npy_data_size(header) bytes in the host's byte order, in C order; it is
- * not read when that is 0. A file that could not be written whole is
- * removed. */
+/* Read the data into `dst`, which has room for npy_data_size() bytes of the
+ * header that npy_open() gave. The values arrive in the host's byte order.
+ * Once per reader. */
+npy_status npy_read(npy_reader *reader, void *dst, npy_error *error);
+
+/* Close the file. NULL is allowed, and does nothing. */
+void npy_close(npy_reader *reader);
+
+/* Write an array to `path`. `data` holds npy_data_size(header) bytes in the
+ * host's byte order, in C order; it is not read when that is 0.
+ *
+ * The file appears whole or not at all. The array is written to a new file
+ * next to the one that `path` names (through any symbolic link, which
+ * stays), and that file then takes its place, with the permissions of the
+ * file it replaces. If anything fails, the new file is removed and what
+ * `path` named is as it was. This needs permission to create a file in the
+ * directory.
+ *
+ * Two exceptions. A `path` that names something other than a regular file
+ * (a pipe, /dev/stdout) is written to directly. On Windows the file is
+ * written in place, and a failure can leave part of it. */
 npy_status npy_save(const char *path, const npy_header *header, const void *data,
                     npy_error *error);
 

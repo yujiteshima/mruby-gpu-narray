@@ -14,8 +14,8 @@
  *                          that the header gives
  */
 #if !defined(_WIN32)
-/* For files past 2 GiB where long is 32 bits, and for fseeko() and ftello()
- * under a strict -std=c99. */
+/* For files past 2 GiB where off_t would be 32 bits, and for fstat(),
+ * fdopen() and realpath() under a strict -std=c99. */
 #  if !defined(_FILE_OFFSET_BITS)
 #    define _FILE_OFFSET_BITS 64
 #  endif
@@ -32,15 +32,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-typedef __int64 npy_off;
-#  define npy_fseek _fseeki64
-#  define npy_ftell _ftelli64
-#else
-#  include <sys/types.h>
-typedef off_t npy_off;
-#  define npy_fseek fseeko
-#  define npy_ftell ftello
+#include <sys/types.h>
+#include <sys/stat.h>
+#if !defined(_WIN32)
+#  include <fcntl.h>
+#  include <unistd.h>
 #endif
 
 #define NPY_MAGIC     "\x93NUMPY"
@@ -295,7 +291,8 @@ static int take_string(cursor *c, char *out, size_t capacity) {
   char quote = *c->p++;
   size_t n = 0;
   while (c->p < c->end && *c->p != quote) {
-    if (*c->p == '\\') return 0;
+    /* A NUL would end the comparison with a key or a dtype early. */
+    if (*c->p == '\\' || *c->p == '\0') return 0;
     if (n + 1 < capacity) out[n++] = *c->p;
     c->p++;
   }
@@ -309,23 +306,32 @@ static npy_status malformed(npy_error *error, const char *what) {
   return fail(error, NPY_ERROR_FORMAT, "the header is damaged: %s", what);
 }
 
-/* The dtype that a descr names. */
-static npy_status descr_dtype(const char *descr, npy_dtype *dtype, npy_error *error) {
-  char order = descr[0];
-  if (order != '\0') {
-    for (int d = 0; d < NPY_DTYPE_COUNT; d++) {
-      if (strcmp(descr + 1, dtypes[d].type) != 0) continue;
-      /* One byte has no order: NumPy writes '|u1', and reads any of these. */
-      if (dtypes[d].unit == 1 ? strchr("|<>=", order) != NULL : order == '<') {
-        *dtype = (npy_dtype)d;
-        return NPY_OK;
-      }
-      if (order == '>') {
-        return fail(error, NPY_ERROR_UNSUPPORTED,
-          "the data is big-endian ('%s'), which is not supported: only little-endian is. "
-          "In NumPy, save a.astype('%s')", descr, dtypes[d].descr);
-      }
+/* The dtype that a descr names, and whether its data is in the reader's
+ * byte order instead of little-endian.
+ *
+ * The first character is the byte order: '<' little-endian, '>' big-endian,
+ * and '=', '|' or none for the order of the machine that reads the file,
+ * which is how NumPy takes them ('|f4' and 'f4' are '=f4' to numpy.dtype).
+ * NumPy writes '<' or '>' itself, and '|' only for one byte, which has no
+ * order. */
+static npy_status descr_dtype(const char *descr, npy_dtype *dtype, uint8_t *host_order,
+                              npy_error *error) {
+  char order = '=';
+  const char *type = descr;
+  if (descr[0] != '\0' && strchr("<>=|", descr[0]) != NULL) {
+    order = descr[0];
+    type = descr + 1;
+  }
+  for (int d = 0; d < NPY_DTYPE_COUNT; d++) {
+    if (strcmp(type, dtypes[d].type) != 0) continue;
+    if (dtypes[d].unit > 1 && order == '>') {
+      return fail(error, NPY_ERROR_UNSUPPORTED,
+        "the data is big-endian ('%s'), which is not supported: only little-endian is. "
+        "In NumPy, save a.astype('%s')", descr, dtypes[d].descr);
     }
+    *dtype = (npy_dtype)d;
+    *host_order = dtypes[d].unit > 1 && order != '<';
+    return NPY_OK;
   }
   return fail(error, NPY_ERROR_UNSUPPORTED,
     "dtype '%s' is not supported: the dtypes are " NPY_SUPPORTED, descr);
@@ -361,7 +367,9 @@ static npy_status parse_dict(cursor *c, npy_header *header, npy_error *error) {
       have_order = 1;
     } else if (strcmp(key, "shape") == 0) {
       if (!take(c, '(')) return malformed(error, "'shape' is not a tuple");
+      /* A key given twice keeps its last value, as in Python. */
       ndim = 0;
+      extent_too_large = 0;
       while (!take(c, ')')) {
         uint64_t extent = 0;
         int digits = 0;
@@ -396,19 +404,32 @@ static npy_status parse_dict(cursor *c, npy_header *header, npy_error *error) {
   if (!have_shape) return malformed(error, "it has no 'shape'");
 
   /* Well formed. Now, whether this gem can hold it. */
-  npy_status st = descr_dtype(descr, &header->dtype, error);
+  npy_status st = descr_dtype(descr, &header->dtype, &header->host_order, error);
   if (st != NPY_OK) return st;
-  if (fortran_order) {
-    return fail(error, NPY_ERROR_UNSUPPORTED,
-      "the array is in Fortran (column-major) order, which is not supported: only C order is. "
-      "In NumPy, save numpy.ascontiguousarray(a)");
-  }
   if (extent_too_large) {
     return fail(error, NPY_ERROR_UNSUPPORTED,
       "the array is too large: an extent is at most 2**32 - 1");
   }
   header->ndim = ndim <= NPY_MAX_DIMS ? ndim : 0;
-  return check_array(header, ndim, error);
+  st = check_array(header, ndim, error);
+  if (st != NPY_OK) return st;
+  if (fortran_order) {
+    /* Column-major and row-major order are the same bytes when the array is
+     * a line of elements, whatever its number of dimensions: (3,), (1, 3),
+     * (3, 1, 1). Column-major writers give such files. They are also the
+     * same, none, when an extent is 0. */
+    uint32_t above_one = 0, zero = 0;
+    for (uint32_t d = 0; d < ndim; d++) {
+      if (header->shape[d] > 1) above_one++;
+      if (header->shape[d] == 0) zero = 1;
+    }
+    if (above_one > 1 && !zero) {
+      return fail(error, NPY_ERROR_UNSUPPORTED,
+        "the array is in Fortran (column-major) order, which is not supported: only C order is. "
+        "In NumPy, save numpy.ascontiguousarray(a)");
+    }
+  }
+  return NPY_OK;
 }
 
 npy_status npy_header_parse(const uint8_t *bytes, size_t size, npy_header *header,
@@ -431,96 +452,165 @@ npy_status npy_header_parse(const uint8_t *bytes, size_t size, npy_header *heade
 }
 
 /* =========================================================================
- * Files
+ * Reading a file
  * ========================================================================= */
 
-npy_status npy_load_header(const char *path, npy_header *header, npy_error *error) {
+struct npy_reader {
+  FILE      *file;     /* positioned at the data once npy_open() returns */
+  char      *path;     /* for messages */
+  npy_header header;
+};
+
+/* Whether `f` is a regular file, and its size if so. A pipe or a device has
+ * no size to ask for. */
+static int regular_file_size(FILE *f, uint64_t *size) {
+#if defined(_WIN32)
+  struct _stat64 st;
+  if (_fstat64(_fileno(f), &st) != 0 || !(st.st_mode & _S_IFREG)) return 0;
+#else
+  struct stat st;
+  if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+#endif
+  *size = (uint64_t)st.st_size;
+  return 1;
+}
+
+/* fread() that tells a failed read from the end of the file. Returns 0 on
+ * a read error, with errno as the read left it. */
+static int read_bytes(FILE *f, void *dst, size_t want, size_t *got) {
+  errno = 0;
+  *got = fread(dst, 1, want, f);
+  return *got == want || !ferror(f);
+}
+
+static npy_status read_failed(npy_error *error, const char *path) {
+  return fail(error, NPY_ERROR_IO, "%s: cannot read the file: %s", path,
+              errno ? strerror(errno) : "read error");
+}
+
+npy_status npy_open(const char *path, npy_reader **reader, npy_header *header,
+                    npy_error *error) {
   npy_error local;
+  npy_header parsed;
   uint8_t first[12];
-  size_t header_size;
+  uint8_t *bytes = NULL;
+  size_t header_size, got, more;
+  npy_status st;
   if (!error) error = &local;
+  *reader = NULL;
 
   FILE *f = fopen(path, "rb");
   if (!f) {
     return fail(error, NPY_ERROR_IO, "%s: cannot open the file for reading: %s",
                 path, strerror(errno));
   }
-  size_t got = fread(first, 1, sizeof(first), f);
-  npy_status st = npy_header_size(first, got, &header_size, error);
-  if (st != NPY_OK) {
-    fclose(f);
-    return with_path(error, path);
+  /* Everything is read in order from this one stream, without seeking: the
+   * header and the data are then from the same file even if another is
+   * moved to `path` meanwhile, and a pipe can be read. */
+  if (!read_bytes(f, first, sizeof(first), &got)) {
+    st = read_failed(error, path);
+    goto failed;
   }
-  /* A version 1.0 header can be shorter than what was just read. */
-  size_t size = header_size > got ? header_size : got;
-  uint8_t *bytes = (uint8_t *)malloc(size);
+  st = npy_header_size(first, got, &header_size, error);
+  if (st != NPY_OK) {
+    with_path(error, path);
+    goto failed;
+  }
+  if (header_size < got) {
+    /* A version 1.0 header of one byte or none: what was read reaches into
+     * the data, which could not be given back to a pipe. No such header
+     * holds a dictionary. */
+    st = fail(error, NPY_ERROR_FORMAT, "%s: the header is damaged: it is not a dictionary", path);
+    goto failed;
+  }
+  bytes = (uint8_t *)malloc(header_size);
   if (!bytes) {
-    fclose(f);
-    return fail(error, NPY_ERROR_IO, "%s: out of memory reading a header of %lu bytes",
-                path, (unsigned long)size);
+    st = fail(error, NPY_ERROR_IO, "%s: out of memory reading a header of %lu bytes",
+              path, (unsigned long)header_size);
+    goto failed;
   }
   memcpy(bytes, first, got);
-  if (header_size > got) got += fread(bytes + got, 1, header_size - got, f);
-  st = npy_header_parse(bytes, got, header, error);
-  free(bytes);
+  if (!read_bytes(f, bytes + got, header_size - got, &more)) {
+    st = read_failed(error, path);
+    goto failed;
+  }
+  st = npy_header_parse(bytes, got + more, &parsed, error);
   if (st != NPY_OK) {
-    fclose(f);
-    return with_path(error, path);
+    with_path(error, path);
+    goto failed;
   }
 
-  /* All of the data must be there. Asked now, so that the caller does not
-   * make an array for a file that cannot fill it. A file that cannot say
-   * its size (a pipe) is found short by npy_load_data(). */
-  uint64_t need = npy_data_size(header);
-  if (npy_fseek(f, 0, SEEK_END) == 0) {
-    npy_off end = npy_ftell(f);
-    if (end >= 0 && (uint64_t)end < header->data_offset + need) {
-      uint64_t have = (uint64_t)end > header->data_offset ? (uint64_t)end - header->data_offset : 0;
-      fclose(f);
-      return fail(error, NPY_ERROR_FORMAT,
-        "%s: the file is truncated: its header describes %llu bytes of data, and it holds %llu",
-        path, (unsigned long long)need, (unsigned long long)have);
-    }
+  /* Before the caller makes an array for it: the data must fit in memory
+   * here, and, where the file can say its size, all of it must be there. A
+   * pipe that ends early is found by npy_read(). */
+  uint64_t need = npy_data_size(&parsed), size;
+  if (need > (uint64_t)SIZE_MAX) {
+    st = fail(error, NPY_ERROR_UNSUPPORTED,
+              "%s: the array is too large: %llu bytes of data do not fit in memory here",
+              path, (unsigned long long)need);
+    goto failed;
   }
-  fclose(f);
+  if (regular_file_size(f, &size) && size < parsed.data_offset + need) {
+    st = fail(error, NPY_ERROR_FORMAT,
+      "%s: the file is truncated: its header describes %llu bytes of data, and it holds %llu",
+      path, (unsigned long long)need,
+      (unsigned long long)(size > parsed.data_offset ? size - parsed.data_offset : 0));
+    goto failed;
+  }
+
+  npy_reader *r = (npy_reader *)malloc(sizeof(*r));
+  char *path_copy = (char *)malloc(strlen(path) + 1);
+  if (!r || !path_copy) {
+    free(r);
+    free(path_copy);
+    st = fail(error, NPY_ERROR_IO, "%s: out of memory", path);
+    goto failed;
+  }
+  strcpy(path_copy, path);
+  r->file = f;
+  r->path = path_copy;
+  r->header = parsed;
+  free(bytes);
+  *reader = r;
+  *header = parsed;
   return NPY_OK;
+
+failed:
+  free(bytes);
+  fclose(f);
+  return st;
 }
 
-npy_status npy_load_data(const char *path, const npy_header *header, void *dst,
-                         npy_error *error) {
+npy_status npy_read(npy_reader *reader, void *dst, npy_error *error) {
   npy_error local;
-  uint64_t need = npy_data_size(header);
+  uint64_t need = npy_data_size(&reader->header);
+  size_t got;
   if (!error) error = &local;
   if (need == 0) return NPY_OK;
-  if (need > (uint64_t)SIZE_MAX) {
-    return fail(error, NPY_ERROR_UNSUPPORTED, "%s: %llu bytes of data do not fit in memory here",
-                path, (unsigned long long)need);
+  if (!read_bytes(reader->file, dst, (size_t)need, &got)) {
+    return read_failed(error, reader->path);
   }
-
-  FILE *f = fopen(path, "rb");
-  if (!f) {
-    return fail(error, NPY_ERROR_IO, "%s: cannot open the file for reading: %s",
-                path, strerror(errno));
-  }
-  if (npy_fseek(f, (npy_off)header->data_offset, SEEK_SET) != 0) {
-    fail(error, NPY_ERROR_IO, "%s: cannot seek to the data: %s", path, strerror(errno));
-    fclose(f);
-    return error->status;
-  }
-  size_t got = fread(dst, 1, (size_t)need, f);
-  int read_error = ferror(f);
-  fclose(f);
   if (got != (size_t)need) {
-    if (read_error) {
-      return fail(error, NPY_ERROR_IO, "%s: cannot read the data", path);
-    }
     return fail(error, NPY_ERROR_FORMAT,
       "%s: the file is truncated: its header describes %llu bytes of data, and it holds %llu",
-      path, (unsigned long long)need, (unsigned long long)got);
+      reader->path, (unsigned long long)need, (unsigned long long)got);
   }
-  if (!host_is_little_endian()) swap_bytes((uint8_t *)dst, got, dtypes[header->dtype].unit);
+  if (!host_is_little_endian() && !reader->header.host_order) {
+    swap_bytes((uint8_t *)dst, got, dtypes[reader->header.dtype].unit);
+  }
   return NPY_OK;
 }
+
+void npy_close(npy_reader *reader) {
+  if (!reader) return;
+  fclose(reader->file);
+  free(reader->path);
+  free(reader);
+}
+
+/* =========================================================================
+ * Writing a file
+ * ========================================================================= */
 
 /* Write `bytes` bytes of host-order numbers as little-endian. */
 static int write_data(FILE *f, const uint8_t *data, size_t bytes, size_t unit) {
@@ -539,6 +629,22 @@ static int write_data(FILE *f, const uint8_t *data, size_t bytes, size_t unit) {
   return 1;
 }
 
+/* Write the header and the data, and close `f`. Returns 0 on failure, with
+ * *error_number as errno was when it failed. */
+static int write_and_close(FILE *f, const uint8_t *head, size_t head_size,
+                           const void *data, size_t bytes, size_t unit, int *error_number) {
+  errno = 0;
+  int ok = fwrite(head, 1, head_size, f) == head_size;
+  if (ok && bytes > 0) ok = write_data(f, (const uint8_t *)data, bytes, unit);
+  *error_number = errno;
+  /* fclose() writes what is still buffered, so it can be the call that fails. */
+  if (fclose(f) != 0 && ok) {
+    ok = 0;
+    *error_number = errno;
+  }
+  return ok;
+}
+
 npy_status npy_save(const char *path, const npy_header *header, const void *data,
                     npy_error *error) {
   npy_error local;
@@ -553,25 +659,97 @@ npy_status npy_save(const char *path, const npy_header *header, const void *data
     return fail(error, NPY_ERROR_UNSUPPORTED, "%s: %llu bytes of data do not fit in memory here",
                 path, (unsigned long long)bytes);
   }
+  size_t unit = dtypes[header->dtype].unit;
+  int error_number = 0;
 
+#if defined(_WIN32)
+  /* Written in place: rename() does not replace a file here. A file that
+   * could not be written whole is left as it is. */
   FILE *f = fopen(path, "wb");
   if (!f) {
     return fail(error, NPY_ERROR_IO, "%s: cannot open the file for writing: %s",
                 path, strerror(errno));
   }
-  int ok = fwrite(head, 1, head_size, f) == head_size;
-  if (ok && bytes > 0) {
-    ok = write_data(f, (const uint8_t *)data, (size_t)bytes, dtypes[header->dtype].unit);
-  }
-  int write_errno = errno;
-  /* fclose() writes what is still buffered, so it can be the call that fails. */
-  if (fclose(f) != 0 && ok) {
-    ok = 0;
-    write_errno = errno;
-  }
-  if (!ok) {
-    remove(path);
-    return fail(error, NPY_ERROR_IO, "%s: cannot write the file: %s", path, strerror(write_errno));
+  if (!write_and_close(f, head, head_size, data, (size_t)bytes, unit, &error_number)) {
+    return fail(error, NPY_ERROR_IO, "%s: cannot write the file: %s", path, strerror(error_number));
   }
   return NPY_OK;
+#else
+  /* The file that `path` names, through any symbolic link, so that the link
+   * stays and the file behind it is the one replaced. A path that does not
+   * exist yet is used as it is. */
+  char *target = realpath(path, NULL);
+  if (!target) {
+    if (errno != ENOENT) {
+      return fail(error, NPY_ERROR_IO, "%s: cannot open the file for writing: %s",
+                  path, strerror(errno));
+    }
+    target = (char *)malloc(strlen(path) + 1);
+    if (!target) return fail(error, NPY_ERROR_IO, "%s: out of memory", path);
+    strcpy(target, path);
+  }
+  struct stat before;
+  int exists = stat(target, &before) == 0;
+  char *temporary = NULL;
+  FILE *f = NULL;
+
+  if (exists && !S_ISREG(before.st_mode)) {
+    /* A pipe or a device (/dev/stdout): written to directly, and never
+     * removed. A directory fails here. */
+    f = fopen(target, "wb");
+    if (!f) error_number = errno;
+  } else if (exists && access(target, W_OK) != 0) {
+    /* Replacing a file needs no permission on the file itself, but a file
+     * that may not be written is not to be replaced either. */
+    error_number = errno;
+  } else {
+    /* A new file next to the target, which takes its place once it is
+     * whole. So a failure leaves what was there, and a reader never sees
+     * half a file. */
+    size_t room = strlen(target) + 48;
+    temporary = (char *)malloc(room);
+    if (!temporary) {
+      free(target);
+      return fail(error, NPY_ERROR_IO, "%s: out of memory", path);
+    }
+    error_number = EEXIST;
+    for (int attempt = 0; attempt < 100 && !f && error_number == EEXIST; attempt++) {
+      snprintf(temporary, room, "%s.%ld-%d.tmp", target, (long)getpid(), attempt);
+      int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0666);
+      if (fd < 0) {
+        error_number = errno;
+        continue;
+      }
+      if (exists) fchmod(fd, before.st_mode & 07777);   /* keep the file's permissions */
+      f = fdopen(fd, "wb");
+      if (!f) {
+        error_number = errno;
+        close(fd);
+        remove(temporary);
+        break;
+      }
+    }
+  }
+  if (!f) {
+    fail(error, NPY_ERROR_IO, "%s: cannot open the file for writing: %s",
+         path, strerror(error_number));
+    free(temporary);
+    free(target);
+    return NPY_ERROR_IO;
+  }
+
+  int ok = write_and_close(f, head, head_size, data, (size_t)bytes, unit, &error_number);
+  if (ok && temporary && rename(temporary, target) != 0) {
+    ok = 0;
+    error_number = errno;
+  }
+  if (!ok) {
+    /* Only the file made here is removed: what `path` named is untouched. */
+    if (temporary) remove(temporary);
+    fail(error, NPY_ERROR_IO, "%s: cannot write the file: %s", path, strerror(error_number));
+  }
+  free(temporary);
+  free(target);
+  return ok ? NPY_OK : NPY_ERROR_IO;
+#endif
 }

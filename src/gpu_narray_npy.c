@@ -50,6 +50,16 @@ static void raise_npy_error(mrb_state *mrb, const npy_error *error) {
   mrb_raise(mrb, gpu_class(mrb, "NpyError"), error->message);
 }
 
+/* The file that load_npy has open, as an object that the GC frees: whatever
+ * raises between npy_open() and npy_close() (no memory for the array, a lost
+ * device, a failed batch), the file is closed when the object is collected. */
+static void npy_reader_free(mrb_state *mrb, void *reader) {
+  (void)mrb;
+  npy_close((npy_reader *)reader);
+}
+
+static const struct mrb_data_type npy_reader_type = { "GPU::NArray .npy reader", npy_reader_free };
+
 /* a.save_npy(path) -> a
  *
  * Write the array to `path` as a version 1.0 .npy file, byte for byte what
@@ -101,11 +111,14 @@ static mrb_value narray_s_load_npy(mrb_state *mrb, mrb_value self) {
   const char *path;
   mrb_get_args(mrb, "z", &path);
 
-  /* The core leaves no file open between its calls, so anything below can
-   * raise. */
+  /* Made first, so that nothing can raise between opening the file and
+   * handing it to the GC. It stays alive in the arena until this returns. */
+  struct RData *guard = mrb_data_object_alloc(mrb, mrb->object_class, NULL, &npy_reader_type);
+  npy_reader *reader;
   npy_header header;
   npy_error error;
-  if (npy_load_header(path, &header, &error) != NPY_OK) raise_npy_error(mrb, &error);
+  if (npy_open(path, &reader, &header, &error) != NPY_OK) raise_npy_error(mrb, &error);
+  guard->data = reader;
 
   struct RClass *file_class = gpu_class(mrb, npy_classes[header.dtype].class_name);
   struct RClass *klass = mrb_class_ptr(self);
@@ -115,6 +128,13 @@ static mrb_value narray_s_load_npy(mrb_state *mrb, mrb_value self) {
     struct RClass *c = klass;
     while (c && c != file_class) c = c->super;
     if (!c) {
+      /* `cast` converts between the real dtypes only. */
+      struct RClass *scomplex = gpu_class(mrb, "SComplex");
+      if (klass == scomplex || file_class == scomplex) {
+        mrb_raisef(mrb, E_TYPE_ERROR,
+          "%C.load_npy: %s holds %s ('%s'), which is a %C. Use GPU::NArray.load_npy",
+          klass, path, npy_dtype_name(header.dtype), npy_dtype_descr(header.dtype), file_class);
+      }
       mrb_raisef(mrb, E_TYPE_ERROR,
         "%C.load_npy: %s holds %s ('%s'), which is a %C. "
         "Use GPU::NArray.load_npy, and %C.cast to convert",
@@ -132,12 +152,15 @@ static mrb_value narray_s_load_npy(mrb_state *mrb, mrb_value self) {
   narray_init(mrb);
   gpu_rt_buffer *buf = gpu_rt_buffer_create(mrb, gpu_rt_context_get(mrb), &desc);
   mrb_value result = gpu_rt_buffer_wrap(mrb, klass, buf);   /* the GC owns it from here */
+  npy_status st = NPY_OK;
   if (npy_data_size(&header) > 0) {
     void *data = gpu_rt_buffer_map(mrb, buf);
-    npy_status st = npy_load_data(path, &header, data, &error);
+    st = npy_read(reader, data, &error);   /* the core raises nothing */
     gpu_rt_buffer_unmap(mrb, buf);
-    if (st != NPY_OK) raise_npy_error(mrb, &error);
   }
+  guard->data = NULL;
+  npy_close(reader);
+  if (st != NPY_OK) raise_npy_error(mrb, &error);
   return result;
 }
 

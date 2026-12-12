@@ -43,10 +43,10 @@ Each issue that adds an API adds its rows here.
 
 | NumPy | CuPy | mruby-gpu-narray | Notes |
 |---|---|---|---|
-| `np.save("a.npy", a)` | `cp.save("a.npy", a)` | `a.save_npy("a.npy")` | Format version 1.0, the same bytes as NumPy writes. Returns `a`. The path is used as given; NumPy adds `.npy` when it is missing. |
-| `np.load("a.npy")` | `cp.load("a.npy")` | `GPU::NArray.load_npy("a.npy")` | The class follows the file: `float32`, `uint8`, `uint16`, `int32` or `complex64`. Little-endian, C order, 1 to 4 dimensions (1 to 3 for `complex64`); anything else raises `GPU::NpyError` (NumPy: `ValueError`, or `FileNotFoundError`). |
+| `np.save("a.npy", a)` | `cp.save("a.npy", a)` | `a.save_npy("a.npy")` | Format version 1.0, the same bytes as NumPy writes. Returns `a`. Written to a new file that then replaces the old one, so a failed save leaves what was there; NumPy writes in place. The path is used as given; NumPy adds `.npy` when it is missing. |
+| `np.load("a.npy")` | `cp.load("a.npy")` | `GPU::NArray.load_npy("a.npy")` | The class follows the file: `float32`, `uint8`, `uint16`, `int32` or `complex64`. Little-endian, C order, 1 to 4 dimensions (1 to 3 for `complex64`); also `=f4` and Fortran order of a single line of elements, which are the same bytes. The path can be a pipe. Anything else raises `GPU::NpyError` (NumPy: `ValueError`, or `FileNotFoundError`). |
 | `np.load("a.npy")`, checking `a.dtype == np.float32` | the same with `cp` | `GPU::SFloat.load_npy("a.npy")` | `TypeError` when the file holds another dtype. Nothing is converted. |
-| `np.load("a.npy").astype(np.float32)` | the same with `cp` | `GPU::SFloat.cast(GPU::NArray.load_npy("a.npy"))` | For a file of one of the dtypes above. |
+| `np.load("a.npy").astype(np.float32)` | the same with `cp` | `GPU::SFloat.cast(GPU::NArray.load_npy("a.npy"))` | For a file of a real dtype. `cast` does not take a `GPU::SComplex`; use `#real`. |
 | `np.save("z.npy", z)` for `complex64` `z` | `cp.save("z.npy", z)` | `z.save_npy("z.npy")` | A `GPU::SComplex` of shape S is `complex64` of shape S in the file, and back. |
 | `np.save("a.npy", a.astype(np.float32))` | the same with `cp` | (what to write in Python for a file to load here) | NumPy's defaults, `float64` and `int64`, are not dtypes of this gem. |
 | `np.savez`, `np.load` of `.npz`, `np.load(mmap_mode=...)`, `np.savetxt` | the same with `cp` | not yet | |
