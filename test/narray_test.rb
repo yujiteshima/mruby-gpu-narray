@@ -763,6 +763,14 @@ assert_ary("fftfreq(5)", [0.0, 0.2, 0.4, -0.4, -0.2], GPU::SFloat.fftfreq(5).to_
 assert_ary("fftfreq(4, 0.25)", [0.0, 1.0, -2.0, -1.0], GPU::SFloat.fftfreq(4, 0.25).to_a, 1e-7)
 assert_eq("fftfreq(256).reshape(256, 1)", [256, 1], GPU::SFloat.fftfreq(256).reshape(256, 1).shape)
 assert_raise("fftfreq(0) -> ArgumentError", ArgumentError) { GPU::SFloat.fftfreq(0) }
+# GPU.fftfreq is the same function, as the grant's example writes it.
+gf = GPU.fftfreq(8)
+assert_true("GPU.fftfreq gives an SFloat", gf.class == GPU::SFloat && gf.shape == [8], gf.inspect)
+assert_eq("GPU.fftfreq(8) is GPU::SFloat.fftfreq(8)", GPU::SFloat.fftfreq(8).to_a, gf.to_a)
+assert_eq("GPU.fftfreq(7, 0.5) is GPU::SFloat.fftfreq(7, 0.5)", GPU::SFloat.fftfreq(7, 0.5).to_a, GPU.fftfreq(7, 0.5).to_a)
+assert_eq("GPU.fftfreq(256).reshape(1, 256)", [1, 256], GPU.fftfreq(256).reshape(1, 256).shape)
+assert_raise("GPU.fftfreq(0) -> ArgumentError", ArgumentError) { GPU.fftfreq(0) }
+assert_raise("GPU.fftfreq without n -> ArgumentError", ArgumentError) { GPU.fftfreq }
 assert_raise("fftfreq is SFloat's", NoMethodError) { GPU::Int32.fftfreq(8) }
 
 # Known spectra. A constant has only the first bin; one point has every bin.
@@ -807,6 +815,43 @@ assert_true("Example 1 is 36 dispatches in one batch", GPU.pending == 36, "pendi
 assert_true("its result is an SFloat [256, 256]", out1.class == GPU::SFloat && out1.shape == [N2, N2], out1.inspect)
 expected1 = (0...N2).map { |y| (0...N2).map { |x| 100.0 + 50.0 * Math.cos(2 * PI * 4 * x / N2) } }
 assert_close("Example 1 keeps the slow wave and drops the fast one", out1.to_a, expected1, 1)
+
+# The grant's example, without the camera and the colormap: the frame is an
+# SFloat [480, 640] made on the host, as GPU::SFloat.cast(cam.read_gray)
+# would give, and the mask is built by broadcasting where the example uses
+# GPU.fuse (mruby-gpu-kernel):
+#
+#   img = GPU::SFloat.cast(cam.read_gray)[112...368, 192...448]
+#   f   = GPU.fftfreq(256)
+#   low = GPU.fuse { |x, y| where(x * x + y * y < 0.01, 1.0, 0.0) }
+#   out = (img.fft2 * low.(f.reshape(1, 256), f.reshape(256, 1))).ifft2.real
+#
+# Inside the crop, column x and row y of the frame are (x - 192) and
+# (y - 112). There the frame is a constant, a slow wave across (6 cycles in
+# 256, frequency 0.023), a slow diagonal wave (3 across, 4 down: 0.020) and
+# a fast wave down (60 cycles: 0.23). x * x + y * y < 0.01 keeps frequencies
+# below 0.1, so only the fast wave goes.
+slow = lambda { |x, y| 120.0 + 40.0 * Math.cos(2 * PI * 6 * (x - 192) / N2) +
+                       25.0 * Math.sin(2 * PI * (3 * (x - 192) + 4 * (y - 112)) / N2) }
+frame_f = GPU::SFloat.cast((0...480).map { |y| (0...640).map { |x|
+  slow.call(x, y) + 30.0 * Math.cos(2 * PI * 60 * (y - 112) / N2) } })
+assert_eq("the frame is an SFloat [480, 640]", [GPU::SFloat, [480, 640]], [frame_f.class, frame_f.shape])
+f_g   = GPU.fftfreq(256)
+fx_g  = f_g.reshape(1, 256)
+fy_g  = f_g.reshape(256, 1)
+r2_g  = fx_g * fx_g + fy_g * fy_g              # x * x + y * y, broadcast to [256, 256]
+low_g = GPU::SFloat.cast(r2_g.to_a.map { |row| row.map { |v| v < 0.01 ? 1.0 : 0.0 } })
+kept  = low_g.sum
+assert_true("the mask keeps a disc of radius 0.1 around frequency 0", kept > 1900 && kept < 2200, "kept #{kept} bins")
+GPU.sync                                       # reading the mask ran the batch; count from zero
+img_g = frame_f[112...368, 192...448]
+out_g = (img_g.fft2 * low_g).ifft2.real
+assert_true("the example is slice, fft2, mul, ifft2 and real: 37 dispatches in one batch",
+            GPU.pending == 37, "pending = #{GPU.pending}")
+assert_true("its result is an SFloat [256, 256]", out_g.class == GPU::SFloat && out_g.shape == [N2, N2], out_g.inspect)
+expected_g = (112...368).map { |y| (192...448).map { |x| slow.call(x, y) } }
+assert_close("the example drops the high frequencies of the crop", out_g.to_a, expected_g, 1)
+assert_near("and leaves the low ones as they were", slow.call(192 + 17, 112 + 201), out_g[201, 17], 1e-2)
 
 if GPU.respond_to?(:profile)
   prof2 = GPU.profile { (GPU::SFloat.new(4, 8).seq.fft2 * 2).ifft2.real.to_a; GPU::SFloat.new(8).seq.rfft.to_a }

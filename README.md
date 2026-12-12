@@ -22,7 +22,8 @@ grid  = f.reshape(1, 256) + f.reshape(256, 1)         # broadcast to [256, 256]
 
 spec = img.fft2                                       # SFloat [256, 256] -> SComplex [256, 256]
 out  = (spec * mask).ifft2.real                       # NumPy: ifft2(fft2(img) * mask).real
-fy   = GPU::SFloat.fftfreq(256).reshape(256, 1)
+f    = GPU.fftfreq(256)                               # NumPy: np.fft.fftfreq(256)
+fy   = f.reshape(256, 1)
 ```
 
 ## Motivation
@@ -60,7 +61,7 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
 | Shape | `#reshape(2, 3)`, `#[]` with a Range, an Integer or `true` per dimension |
 | Reduction | `#sum`, `#mean` |
-| Spectral | `#fft2`, `#ifft2` → `GPU::SComplex`; `SComplex#real`; `GPU::SFloat.fftfreq(n, d)`; `SFloat#rfft`, `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
+| Spectral | `#fft2`, `#ifft2` → `GPU::SComplex`; `SComplex#real`; `GPU.fftfreq(n, d)`; `SFloat#rfft`, `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
 | Complex | `GPU::SComplex` (complex float32): `+ -` with each other, `* /` by real arrays and numbers |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
@@ -239,8 +240,9 @@ in the message.
 ```ruby
 spec = img.fft2                  # SFloat [256, 256] -> SComplex [256, 256]
 out  = (spec * mask).ifft2.real  # mask: SFloat [256, 256]; out: SFloat [256, 256]
-fy   = GPU::SFloat.fftfreq(256).reshape(256, 1)
-fx   = GPU::SFloat.fftfreq(256).reshape(1, 256)
+f    = GPU.fftfreq(256)
+fy   = f.reshape(256, 1)
+fx   = f.reshape(1, 256)
 ```
 
 **The layout.** `GPU::SComplex` is complex float32, of one to three dimensions. A
@@ -277,7 +279,8 @@ input gives the full spectrum, `fft2` is not scaled, and `ifft2` is scaled by
 1 / (rows · cols). Both extents must be powers of two (1 is allowed); any other
 shape raises `GPU::ShapeError`. Integer arrays do not have them: cast first.
 
-**fftfreq.** `GPU::SFloat.fftfreq(n, d = 1.0)` is `numpy.fft.fftfreq`:
+**fftfreq.** `GPU.fftfreq(n, d = 1.0)` is `numpy.fft.fftfreq`, as a `GPU::SFloat`
+(`GPU::SFloat.fftfreq(n, d)` is the same function under the class's name):
 `[0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] / (d * n)`, for even and odd `n`. It is
 computed on the host in double precision and stored as float32 (NumPy returns
 float64).

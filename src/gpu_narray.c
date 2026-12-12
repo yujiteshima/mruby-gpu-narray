@@ -1001,10 +1001,13 @@ static mrb_value complex_real(mrb_state *mrb, mrb_value self) {
   return copy_dispatch(mrb, a, gpu_class(mrb, "SFloat"), GPU_RT_DTYPE_FLOAT32, ndim, shape, &push, "real");
 }
 
-/* GPU::SFloat.fftfreq(n, d = 1.0) -> the sample frequencies of an n-point
- * DFT, like numpy.fft.fftfreq: [0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1]
- * / (d * n). Computed on the host in double precision. */
-static mrb_value sfloat_s_fftfreq(mrb_state *mrb, mrb_value self) {
+/* GPU.fftfreq(n, d = 1.0), GPU::SFloat.fftfreq(n, d = 1.0) -> the sample
+ * frequencies of an n-point DFT as a GPU::SFloat, like numpy.fft.fftfreq:
+ * [0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] / (d * n). Computed on the
+ * host in double precision. Both names are one function: called on the GPU
+ * module it makes a GPU::SFloat, and called on a class it makes that class. */
+static mrb_value gpu_s_fftfreq(mrb_state *mrb, mrb_value self) {
+  struct RClass *klass = mrb_class_p(self) ? mrb_class_ptr(self) : gpu_class(mrb, "SFloat");
   mrb_int n; mrb_float d = 1.0;
   mrb_get_args(mrb, "i|f", &n, &d);
   if (n < 1) mrb_raisef(mrb, E_ARGUMENT_ERROR, "fftfreq needs n >= 1, got %i", n);
@@ -1012,7 +1015,7 @@ static mrb_value sfloat_s_fftfreq(mrb_state *mrb, mrb_value self) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "array size %i exceeds the maximum of %i", n, (mrb_int)UINT32_MAX);
   }
   uint32_t count = (uint32_t)n, positive = (count - 1) / 2 + 1;
-  mrb_value result = narray_create(mrb, mrb_class_ptr(self), GPU_RT_DTYPE_FLOAT32, 1, &count);
+  mrb_value result = narray_create(mrb, klass, GPU_RT_DTYPE_FLOAT32, 1, &count);
   gpu_rt_buffer *buf = gpu_rt_buffer_get(mrb, result);
   float *m = (float *)gpu_rt_buffer_map(mrb, buf);
   double unit = 1.0 / ((double)count * (double)d);
@@ -1131,7 +1134,8 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, sfloat, "rfft",  narray_rfft,  MRB_ARGS_NONE());
   mrb_define_method(mrb, sfloat, "fft2",  narray_fft2,  MRB_ARGS_NONE());
   mrb_define_method(mrb, sfloat, "ifft2", narray_ifft2, MRB_ARGS_NONE());
-  mrb_define_class_method(mrb, sfloat, "fftfreq", sfloat_s_fftfreq, MRB_ARGS_ARG(1, 1));
+  mrb_define_class_method(mrb, sfloat, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
+  mrb_define_module_function(mrb, gpu, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
 
   /* Complex float32: a float32 buffer whose last dimension is the two parts
    * (re, im). The Ruby side (mrblib) adjusts the inherited shape, size and
