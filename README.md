@@ -474,6 +474,8 @@ GPU time of each dispatch, from `GPU.profile` with timestamp queries: the fastes
 | `[256, 256, 2] * [256, 256, 1]`, float32 | – | 1.972 ms | 0.326 ms |
 | `u + 3`, 1,048,576 UInt8 (packed words) | – | 7.27 ms | 0.96 ms |
 | `u * v`, 1,048,576 UInt8 | – | 8.47 ms | 1.19 ms |
+| the `mul` of `(img.fft2 * mask).ifft2.real`, 256 × 256: SComplex times SFloat | – | 1.99 ms | 0.33 ms |
+| the `real` of it | – | 0.856 ms | 0.156 ms |
 
 | Apple M6 (MoltenVK) | 0.2.0 | one general shader (#26) | now |
 |---|---|---|---|
@@ -485,6 +487,8 @@ GPU time of each dispatch, from `GPU.profile` with timestamp queries: the fastes
 | `[256, 256, 2] * [256, 256, 1]`, float32 | – | 13 µs | 12 µs |
 | `u + 3`, 1,048,576 UInt8 (packed words) | – | 54 µs | 20 µs |
 | `u * v`, 1,048,576 UInt8 | – | 66 µs | 35 µs |
+| the `mul` of `(img.fft2 * mask).ifft2.real`, 256 × 256: SComplex times SFloat | – | 27 µs | 10 µs |
+| the `real` of it | – | 14 µs | 5 µs |
 
 The price is that a pipeline is made at the first use of each combination, not all at
 the start. On the Raspberry Pi 5 that takes 2 to 8 ms the first time the machine sees
