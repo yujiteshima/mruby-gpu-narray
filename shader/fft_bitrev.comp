@@ -25,7 +25,8 @@
 // replace division. There is no branch but the bounds test: V3D runs both
 // sides of a branch, reads included, and keeps one. So a real input is read
 // with the complex input's two reads, both at its one float, and the second
-// is then replaced by 0.
+// is then replaced by 0 with a select (mix), which is no branch in the
+// SPIR-V either.
 
 layout(local_size_x = 256) in;
 
@@ -60,5 +61,5 @@ void main() {
     float re = a[at];
     float im = a[at + c];
     x[2u * i]      = re * pc.scale;
-    x[2u * i + 1u] = c != 0u ? im * pc.scale : 0.0;
+    x[2u * i + 1u] = mix(0.0, im * pc.scale, c != 0u);   // a select, not a branch
 }

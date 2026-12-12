@@ -437,7 +437,13 @@ result's buffer, with two passes in each dispatch:
    An inverse transform gets its 1 / (rows · cols) here.
 2. `fft_stage4` does two butterfly passes in one dispatch, with half-sizes `h` and
    `2h`, over every line at once: each invocation reads four elements, does both
-   passes on them with the arithmetic of two separate passes, and writes them.
+   passes on them with the arithmetic of two separate passes, and writes them. The
+   result is that of two separate passes up to rounding, not to the last bit: the
+   shaders do not mark their arithmetic `precise`, so a driver may fuse a
+   multiplication and an addition, and it chooses differently when the values of the
+   first pass stay in registers. On the Apple M6 most outputs differ in their last
+   bits (at most 1e-6 of the RMS value, the mean error is the same); on V3D they are
+   identical.
    `fft_stage` does one pass, the last of an odd number. A line is a row (its points
    are 1 element apart) or a column (its points are `cols` elements apart), so the
    row passes and then the column passes work on the same buffer, with no transpose
@@ -449,13 +455,18 @@ result's buffer, with two passes in each dispatch:
    how exact the device's `sin` and `cos` are. The table holds the factors of each
    pass next to each other (`exp(-2πij / 2h)` at entry `h - 1 + j`), so a longer
    table begins with every shorter one: the largest made so far is kept and serves
-   shorter transforms too, and a loop over frames of one size writes it once.
+   shorter transforms too, and a loop over frames of one size writes it once. It is
+   `2(n - 1)` floats for a longest line of `n` points and stays allocated until
+   the process ends: 2 KB after 256 × 256, and 128 MB after one `rfft` of 2²⁴
+   points.
 4. `cmag` reduces a one-dimensional spectrum to a real `GPU::SFloat` of magnitudes or
    powers.
 
 The shaders use shifts and masks where they would divide or multiply an index (every
-size is a power of two), and have no branch but the bounds test. The dispatches of a
-transform are labelled `rfft`, `fft2` or `ifft2`.
+size is a power of two), and have no branch but the bounds test, in the SPIR-V too.
+A transform needs only the pipelines it dispatches: `fft_stage4` from two passes
+along a direction on, `fft_stage` for an odd count. The dispatches of a transform are
+labelled `rfft`, `fft2` or `ifft2`.
 
 **The order of memory.** Every invocation of these shaders works on the elements next
 to its neighbour's: invocation `t` of a pass owns the `t`-th group of elements in the

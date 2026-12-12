@@ -861,8 +861,9 @@ end
 
 # The passes go two at a time, with one alone at the end of an odd count
 # (mruby-gpu-narray#29). Every count of passes from 0 to 6, along the rows
-# and along the columns, against a transform done on the host in double
-# precision; and one dispatch for the copy plus one for each two passes.
+# (log2 of the columns) and along the columns (log2 of the rows), against a
+# transform done on the host in double precision; and one dispatch for the
+# copy plus one for each two passes.
 def host_dft2(rows)
   nr = rows.size; nc = rows[0].size
   (0...nr).map do |u|
@@ -884,7 +885,11 @@ def rel_err(got, want)
   g.each_index { |i| num += (g[i] - w[i])**2; den += w[i]**2 }
   Math.sqrt(num / den)
 end
-[[1, 1], [1, 2], [2, 1], [2, 2], [1, 8], [8, 1], [4, 2], [2, 32], [32, 2], [8, 16], [64, 1], [1, 64], [16, 8]].each do |nr, nc|
+PASS_SHAPES = [[1, 1], [1, 2], [2, 1], [2, 2], [2, 4], [4, 4], [1, 8], [8, 1], [4, 2], [2, 32], [32, 2], [8, 16],
+               [64, 1], [1, 64], [16, 8]]
+assert_eq("the shapes cover 0 to 6 passes along the rows", (0..6).to_a, PASS_SHAPES.map { |_, nc| Math.log2(nc).round }.uniq.sort)
+assert_eq("and 0 to 6 passes along the columns", (0..6).to_a, PASS_SHAPES.map { |nr, _| Math.log2(nr).round }.uniq.sort)
+PASS_SHAPES.each do |nr, nc|
   rows = (0...nr).map { |y| (0...nc).map { |x| ((y * 7 + x * 13 + 3) % 17) / 4.0 - 1.5 } }
   g = GPU::SFloat.cast(rows)
   GPU.sync

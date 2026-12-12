@@ -11,8 +11,16 @@
 // them, does the first pass on (e, e + s) and (e + 2 s, e + 3 s) and the
 // second on (e, e + 2 s) and (e + s, e + 3 s), and writes them. The
 // arithmetic is that of the two passes, operation for operation, so the
-// result is the same; what is saved is one dispatch and one trip of every
-// element through memory.
+// result is the same up to rounding; what is saved is one dispatch and one
+// trip of every element through memory.
+//
+// Up to rounding, and not to the last bit, because nothing here is marked
+// `precise`: a driver may contract a multiplication and an addition into
+// one fused operation, and it chooses differently when the values of the
+// first pass stay in registers and are not stored and read again. On the
+// Apple M6 most outputs differ from those of two separate passes in their
+// last bits (at most 1e-6 of the RMS value, with the same mean error); on
+// V3D they are identical.
 //
 // Twiddle factors, from the table of fft_stage.comp: entry (h - 1) + j for
 // the first pass, and entries (2 h - 1) + j and (2 h - 1) + j + h for the

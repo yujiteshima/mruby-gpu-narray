@@ -1034,10 +1034,14 @@ static mrb_value fft_dispatch(mrb_state *mrb, mrb_value self, uint32_t dims, mrb
                 : "%s needs power-of-two extents, got shape %v",
       label, shape_str(mrb, ndim, shape));
   }
-  ensure_pipeline(mrb, PIPE_FFT_BITREV);
-  ensure_pipeline(mrb, PIPE_FFT_STAGE);
-  ensure_pipeline(mrb, PIPE_FFT_STAGE4);
   uint32_t log2rows = log2_exact(rows), log2cols = log2_exact(cols);
+  /* Only the pipelines that this transform dispatches: a direction of two
+   * passes or more uses fft_stage4, and one of an odd count ends with
+   * fft_stage. So a driver that rejects one of them only stops the
+   * transforms that need it. */
+  ensure_pipeline(mrb, PIPE_FFT_BITREV);
+  if (log2rows % 2 == 1 || log2cols % 2 == 1) ensure_pipeline(mrb, PIPE_FFT_STAGE);
+  if (log2rows >= 2 || log2cols >= 2) ensure_pipeline(mrb, PIPE_FFT_STAGE4);
 
   /* Wrapped up front: each dispatch below can raise, and the GC can only
    * free a buffer it owns. */
