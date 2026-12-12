@@ -87,7 +87,27 @@ Each issue that adds an API adds its rows here.
 
 | NumPy | CuPy | mruby-gpu-narray | Notes |
 |---|---|---|---|
-| `np.fft.fft(x)` for real `x` | `cp.fft.fft(x)` | `x.rfft` | One-dimensional `SFloat` of a power-of-two length. Returns all `n` bins as a `GPU::SComplex`, where `np.fft.rfft` returns `n/2 + 1`. |
+| `np.fft.fft(x)` for real `x` | `cp.fft.fft(x)` | `x.rfft` | One-dimensional `SFloat` of a power-of-two length, at least 2. Returns all `n` bins as a `GPU::SComplex`, where `np.fft.rfft` returns `n/2 + 1`. |
 | `np.abs(np.fft.fft(x))[:k]` | the same with `cp` | `x.rfft.magnitude(k)` | `k` defaults to `n / 2`. |
 | `np.abs(np.fft.fft(x))[:k] ** 2` | the same with `cp` | `x.power_spectrum(k)` | |
-| `np.fft.fft2`, `np.fft.ifft2` | `cp.fft.fft2`, `cp.fft.ifft2` | not yet | `rfft` raises `GPU::ShapeError` on a two-dimensional array. |
+| `np.fft.fft2(img)` | `cp.fft.fft2(img)` | `img.fft2` | A real (`SFloat`) or complex `[rows, cols]` array with power-of-two extents; any other shape raises `GPU::ShapeError`. The full spectrum, not scaled, as a `GPU::SComplex`. Within 1e-5 of NumPy relative to the RMS of the spectrum (README, "Tolerance"). No `s`, `axes` or `norm`. |
+| `np.fft.ifft2(spec)` | `cp.fft.ifft2(spec)` | `spec.ifft2` | Scaled by 1 / (rows · cols), as in NumPy. Returns a `GPU::SComplex`, also for a real input. |
+| `np.fft.ifft2(np.fft.fft2(img) * mask).real` | the same with `cp` | `(img.fft2 * mask).ifft2.real` | Example 1. 36 dispatches in one batch for 256 × 256. |
+| `np.fft.fftfreq(n, d)` | `cp.fft.fftfreq(n, d)` | `GPU::SFloat.fftfreq(n, d)` | float32, where NumPy gives float64. `d` defaults to 1.0. |
+| `np.fft.fftfreq(256).reshape(256, 1)` | the same with `cp` | `GPU::SFloat.fftfreq(256).reshape(256, 1)` | |
+| `np.fft.fft`, `np.fft.ifft` on complex input, `np.fft.rfft2`, `np.fft.fftshift` | the same with `cp` | not yet | |
+
+## Complex arrays
+
+| NumPy | CuPy | mruby-gpu-narray | Notes |
+|---|---|---|---|
+| `np.complex64` | `cp.complex64` | `GPU::SComplex` | 1 to 3 dimensions. The buffer is float32 of shape S + `[2]`. |
+| `np.array([[1+2j, 3-4j]], np.complex64)` | `cp.array(...)` | `GPU::SComplex.cast([[[1, 2], [3, -4]]])` | Each element as `[re, im]`. |
+| `z.tolist()` | `z.tolist()` | `z.to_a` | `[re, im]` pairs, nested like the shape. |
+| `z.shape`, `z.ndim`, `z.size` | the same | `z.shape`, `z.ndim`, `z.size` | Count complex elements. |
+| `z.real` | `z.real` | `z.real` | An `SFloat`; a copy on the GPU, where NumPy returns a view. |
+| `z * mask`, `mask * z` (real `mask`) | the same | `z * mask`, `mask * z` | Broadcast as against a real array of `z`'s shape. |
+| `z * 2.0`, `z / 2.0`, `z / mask`, `-z` | the same | the same | |
+| `z + w`, `z - w` (both complex) | the same | `z + w`, `z - w` | |
+| `z * w`, `z / w`, `z + 1`, `z + x` (real `x`) | the same | not yet | `TypeError` until mruby-gpu-narray#15. |
+| `z.imag`, `np.abs(z)`, `np.conj(z)`, `np.angle(z)` | the same | not yet | mruby-gpu-narray#15. For a one-dimensional spectrum, `magnitude` and `power_spectrum` exist. |
