@@ -918,6 +918,21 @@ assert_true("a [8] complex + a [2, 1] complex is a well-formed [2, 8]", well_for
 assert_eq("its second row is the spectrum plus 2+2i", rv.map { |c| [c[0] + 2, c[1] + 2] }, rsum.to_a[1])
 assert_raise("magnitude of the [2, 8] result -> GPU::ShapeError", GPU::ShapeError) { rmul.magnitude }
 
+# A Range whose end is the largest Integer: the inclusive end used to be
+# incremented before it was compared with the extent, a signed overflow.
+MAXI = 2**62 + (2**62 - 1)
+rng5 = GPU::Int32.new(5).seq
+if MAXI.is_a?(Integer) && MAXI + 1 > MAXI    # the largest 64-bit Integer here
+  assert_raise("a[0..(2**63 - 1)] -> RangeError", RangeError) { rng5[0..MAXI] }
+  assert_raise("a[2..(2**63 - 1)] -> RangeError", RangeError) { rng5[2..MAXI] }
+  assert_raise("a[0...(2**63 - 1)] -> RangeError", RangeError) { rng5[0...MAXI] }
+  assert_raise("a[(-2**63)..2] -> RangeError", RangeError) { rng5[(-MAXI - 1)..2] }
+  assert_raise("a[2**63 - 1] -> IndexError", IndexError) { rng5[MAXI] }
+  assert_raise("a[-2**63] -> IndexError", IndexError) { rng5[-MAXI - 1] }
+end
+assert_ints("a[0..4] is still the whole array", [0, 1, 2, 3, 4], rng5[0..4].to_a)
+assert_raise("a[0..5] is still out of range", RangeError) { rng5[0..5] }
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

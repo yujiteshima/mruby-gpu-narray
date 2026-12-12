@@ -769,7 +769,11 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
       } else {
         end = mrb_integer(re);
         if (end < 0) end += ext;
-        if (end >= 0 && !RANGE_EXCL(r)) end++;    /* `end` is exclusive from here */
+        /* `end` is exclusive from here. An inclusive end at or past the
+         * extent is out of range as it is; adding 1 to the largest Integer
+         * would overflow, so it becomes extent + 1, which the test below
+         * refuses all the same. */
+        if (end >= 0 && !RANGE_EXCL(r)) end = end < ext ? end + 1 : ext + 1;
       }
       if (beg < 0 || beg > ext || end < 0 || end > ext) {
         mrb_raisef(mrb, E_RANGE_ERROR, "range %v is out of range for dimension %i of shape %v",
