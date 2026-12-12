@@ -1007,43 +1007,45 @@ static uint32_t log2_exact(uint32_t n) {
   return l;
 }
 
-/* The twiddle factors of a transform whose longest line has n points:
- * exp(-2 pi i k / n) for k < n / 2, interleaved, computed in double precision
- * on the host. The largest table made so far is kept on the GPU module and
- * serves every shorter transform too (it is read with a larger step), so a
- * program that transforms one size over and over writes it once. */
-static gpu_rt_buffer *fft_twiddles(mrb_state *mrb, uint32_t n, uint32_t *log2_table) {
+/* The twiddle factors of a transform whose longest line has n points,
+ * computed in double precision on the host. The factors of each pass lie
+ * next to each other, so that a pass reads them in order: entry (h - 1) + j
+ * is exp(-2 pi i j / (2 h)), for h = 1, 2, 4, ... n / 2 and j < h, n - 1
+ * entries of two floats. A longer table begins with every shorter one, so
+ * the largest made so far is kept on the GPU module and serves every shorter
+ * transform too: a program that transforms one size over and over writes it
+ * once. */
+static gpu_rt_buffer *fft_twiddles(mrb_state *mrb, uint32_t n) {
   mrb_value gpu = mrb_obj_value(mrb_module_get(mrb, "GPU"));
   mrb_sym key = mrb_intern_lit(mrb, "__narray_fft_twiddles");
   mrb_value table = mrb_iv_get(mrb, gpu, key);
+  uint32_t floats = n < 2 ? 2 : 2 * (n - 1);     /* a buffer cannot be empty */
   if (!mrb_nil_p(table)) {
     gpu_rt_buffer *t = gpu_rt_buffer_get(mrb, table);
-    uint32_t have = narray_len(mrb, t);          /* 2 floats per entry, n / 2 entries */
-    if (have >= n) {
-      *log2_table = log2_exact(have);
-      return t;
-    }
+    if (narray_len(mrb, t) >= floats) return t;
   }
-  uint32_t floats = n < 2 ? 2 : n;
   table = narray_create(mrb, gpu_class(mrb, "SFloat"), GPU_RT_DTYPE_FLOAT32, 1, &floats);
   gpu_rt_buffer *t = gpu_rt_buffer_get(mrb, table);
   float *m = (float *)gpu_rt_buffer_map(mrb, t);
-  for (uint32_t k = 0; k < floats / 2; k++) {
-    double ang = -6.283185307179586476925286766559 * (double)k / (double)floats;
-    m[2 * k]     = (float)cos(ang);
-    m[2 * k + 1] = (float)sin(ang);
+  m[0] = 1.0f; m[1] = 0.0f;                      /* h = 1; all there is when n < 2 */
+  for (uint32_t h = 2; h < n; h *= 2) {
+    for (uint32_t j = 0; j < h; j++) {
+      double ang = -3.1415926535897932384626433832795 * (double)j / (double)h;
+      m[2 * (h - 1 + j)]     = (float)cos(ang);
+      m[2 * (h - 1 + j) + 1] = (float)sin(ang);
+    }
   }
   gpu_rt_buffer_unmap(mrb, t);
   mrb_iv_set(mrb, gpu, key, table);
-  *log2_table = log2_exact(floats);
   return t;
 }
 
 /* The push-constant blocks of fft_bitrev.comp and fft_stage.comp. */
 typedef struct { uint32_t log2cols, log2rows, complex_in; float scale; } FftBitrevPush;
 typedef struct {
-  uint32_t count, log2n, log2h, point_step, line_step, tw_shift;
+  uint32_t count, log2s, log2step, hmask;
   float sign;
+  uint32_t unused[2];                            /* the pipeline's block is 28 bytes */
 } FftStagePush;
 
 /* The transform of `self`, a real (GPU::SFloat) or complex array, over its
@@ -1052,10 +1054,12 @@ typedef struct {
  * One dispatch copies the input into the result in bit-reversed order (both
  * indices at once in two dimensions), scaled by 1 / points for an inverse
  * transform. Then every row is transformed in place, log2(cols) passes that
- * each cover all the rows, and then every column, log2(rows) passes. So a
- * transform is 1 + log2(rows) + log2(cols) dispatches, all recorded into the
- * same batch: one submit, and nothing is copied to the host. Every dispatch
- * is labelled with the operation. */
+ * each cover all the rows, and then every column, log2(rows) passes. A
+ * dispatch does two passes (fft_stage4.comp), and the last of an odd number
+ * goes alone (fft_stage.comp). So a transform is
+ * 1 + ceil(log2(rows) / 2) + ceil(log2(cols) / 2) dispatches, all recorded
+ * into the same batch: one submit, and nothing is copied to the host. Every
+ * dispatch is labelled with the operation. */
 static mrb_value fft_dispatch(mrb_state *mrb, mrb_value self, uint32_t dims, mrb_bool inverse,
                               const char *label) {
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
@@ -1076,9 +1080,14 @@ static mrb_value fft_dispatch(mrb_state *mrb, mrb_value self, uint32_t dims, mrb
                 : "%s needs power-of-two extents, got shape %v",
       label, shape_str(mrb, ndim, shape));
   }
-  ensure_pipeline(mrb, PIPE_FFT_BITREV);
-  ensure_pipeline(mrb, PIPE_FFT_STAGE);
   uint32_t log2rows = log2_exact(rows), log2cols = log2_exact(cols);
+  /* Only the pipelines that this transform dispatches: a direction of two
+   * passes or more uses fft_stage4, and one of an odd count ends with
+   * fft_stage. So a driver that rejects one of them only stops the
+   * transforms that need it. */
+  ensure_pipeline(mrb, PIPE_FFT_BITREV);
+  if (log2rows % 2 == 1 || log2cols % 2 == 1) ensure_pipeline(mrb, PIPE_FFT_STAGE);
+  if (log2rows >= 2 || log2cols >= 2) ensure_pipeline(mrb, PIPE_FFT_STAGE4);
 
   /* Wrapped up front: each dispatch below can raise, and the GC can only
    * free a buffer it owns. */
@@ -1087,8 +1096,7 @@ static mrb_value fft_dispatch(mrb_state *mrb, mrb_value self, uint32_t dims, mrb
   gpu_rt_buffer *x = gpu_rt_buffer_get(mrb, result);
   uint32_t points = rows * cols;
 
-  uint32_t log2table;
-  gpu_rt_buffer *tw = fft_twiddles(mrb, rows > cols ? rows : cols, &log2table);
+  gpu_rt_buffer *tw = fft_twiddles(mrb, rows > cols ? rows : cols);
 
   gpu_rt_buffer *bitrev_bufs[2] = {a, x};
   FftBitrevPush bitrev = {
@@ -1099,25 +1107,28 @@ static mrb_value fft_dispatch(mrb_state *mrb, mrb_value self, uint32_t dims, mrb
                    (points + 255) / 256, 1, 1);
 
   gpu_rt_buffer *stage_bufs[2] = {x, tw};
-  uint32_t groups = (points / 2 + 255) / 256;
-  FftStagePush stage = { .count = points / 2, .sign = inverse ? -1.0f : 1.0f };
-  /* Rows first: a point is one element on, a line is one row down. */
-  stage.log2n = log2cols; stage.point_step = 1; stage.line_step = cols;
-  for (stage.log2h = 0; stage.log2h < log2cols; stage.log2h++) {
-    stage.tw_shift = log2table - 1 - stage.log2h;
-    dispatch_compute(mrb, PIPE_FFT_STAGE, label, stage_bufs, 2, &stage, sizeof(stage), groups, 1, 1);
-  }
-  /* Then columns: a point is one row down, a line is one element on. */
-  stage.log2n = log2rows; stage.point_step = cols; stage.line_step = 1;
-  for (stage.log2h = 0; stage.log2h < log2rows; stage.log2h++) {
-    stage.tw_shift = log2table - 1 - stage.log2h;
-    dispatch_compute(mrb, PIPE_FFT_STAGE, label, stage_bufs, 2, &stage, sizeof(stage), groups, 1, 1);
+  FftStagePush stage = { .sign = inverse ? -1.0f : 1.0f };
+  /* Rows first: a point is one element on. Then columns: a point is one
+   * row down. Either way a pass goes through the buffer in the order of
+   * memory (see fft_stage.comp). */
+  for (uint32_t dim = 0; dim < 2; dim++) {
+    uint32_t log2n = dim == 0 ? log2cols : log2rows;
+    stage.log2step = dim == 0 ? 0 : log2cols;
+    for (uint32_t log2h = 0; log2h < log2n;) {
+      uint32_t passes = log2n - log2h >= 2 ? 2 : 1;      /* two at a time while two are left */
+      stage.count = points >> passes;
+      stage.log2s = log2h + stage.log2step;
+      stage.hmask = (1u << log2h) - 1u;
+      dispatch_compute(mrb, passes == 2 ? PIPE_FFT_STAGE4 : PIPE_FFT_STAGE, label, stage_bufs, 2,
+                       &stage, sizeof(stage), (stage.count + 255) / 256, 1, 1);
+      log2h += passes;
+    }
   }
   return result;
 }
 
 /* SFloat#rfft -> GPU::SComplex, the n-point DFT of this real array: all n
- * bins. 1 + log2(n) dispatches. */
+ * bins. 1 + ceil(log2(n) / 2) dispatches. */
 static mrb_value narray_rfft(mrb_state *mrb, mrb_value self) {
   return fft_dispatch(mrb, self, 1, FALSE, "rfft");
 }

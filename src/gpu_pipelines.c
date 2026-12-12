@@ -27,6 +27,7 @@
 #include "shader/fft_bitrev_spv.h"
 #include "shader/cmag_spv.h"
 #include "shader/fft_stage_spv.h"
+#include "shader/fft_stage4_spv.h"
 
 NArrayPipelines g_pipes = {0};
 
@@ -43,6 +44,7 @@ static const gpu_rt_layout pipe_layouts[PIPE_COUNT] = {
   [PIPE_FFT_BITREV]      = { .storage_buffers = 2, .push_constant_size = 16 },  /* FftBitrevPush (gpu_narray.c) */
   [PIPE_CMAG]            = { .storage_buffers = 2, .push_constant_size = 8 },   /* { uint out_n, square; } */
   [PIPE_FFT_STAGE]       = { .storage_buffers = 2, .push_constant_size = 28 },  /* FftStagePush (gpu_narray.c)  */
+  [PIPE_FFT_STAGE4]      = { .storage_buffers = 2, .push_constant_size = 28 },
 };
 
 /* The name and the SPIR-V of each pipeline. The name is the header's
@@ -62,6 +64,7 @@ static const struct {
   [PIPE_FFT_BITREV]      = { "fft_bitrev",      narray_fft_bitrev_spv,      sizeof(narray_fft_bitrev_spv) },
   [PIPE_CMAG]            = { "cmag",            narray_cmag_spv,            sizeof(narray_cmag_spv) },
   [PIPE_FFT_STAGE]       = { "fft_stage",       narray_fft_stage_spv,       sizeof(narray_fft_stage_spv) },
+  [PIPE_FFT_STAGE4]      = { "fft_stage4",      narray_fft_stage4_spv,      sizeof(narray_fft_stage4_spv) },
 };
 
 const char *gpu_pipe_name(PipeId pipe_id) {

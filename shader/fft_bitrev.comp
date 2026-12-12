@@ -3,20 +3,30 @@
 // Pass 0 of the radix-2 Cooley-Tukey FFT, in one or two dimensions. See
 // gpu_narray.c (fft_dispatch).
 //
-// Copies the input into the complex work buffer x[] (interleaved re, im) at
-// bit-reversed positions, so that the butterfly passes that follow run in
+// Copies the input into the complex work buffer x[] (interleaved re, im) in
+// bit-reversed order, so that the butterfly passes that follow run in
 // natural order and in place. In two dimensions the row index and the column
 // index are reversed separately, in this one dispatch: the permutation of a
 // two-dimensional transform is the two one-dimensional ones together.
+//
+// Invocation i writes element i and reads the element at the reversed
+// index (reversing twice gives the index back, so that is the same
+// permutation as writing to the reversed index). The writes are then in the
+// order of memory and only the reads jump, which on V3D takes a fifth of the
+// time of the other way round for 65,536 points in one line
+// (mruby-gpu-narray#29).
 //
 // The input is real (one float per point; the imaginary part becomes 0) or
 // complex (pc.complex_in). Every value is multiplied by pc.scale on the way:
 // 1 for a forward transform, and 1 / (rows * cols) for an inverse one, which
 // is where the inverse gets its scale.
 //
-// rows and cols are powers of two (1 is allowed), so the masks and shifts
-// below replace division. A shift by 32 is undefined, hence the test on the
-// logarithm.
+// rows and cols are powers of two (1 is allowed), so masks and shifts
+// replace division. There is no branch but the bounds test: V3D runs both
+// sides of a branch, reads included, and keeps one. So a real input is read
+// with the complex input's two reads, both at its one float, and the second
+// is then replaced by 0 with a select (mix), which is no branch in the
+// SPIR-V either.
 
 layout(local_size_x = 256) in;
 
@@ -30,8 +40,10 @@ layout(push_constant) uniform PushConstants {
     float scale;
 } pc;
 
+// The lowest `bits` bits of i, reversed; i has no higher bits. In two
+// shifts, because a shift by 32 (bits == 0) is undefined.
 uint reversed(uint i, uint bits) {
-    return bits == 0u ? 0u : bitfieldReverse(i) >> (32u - bits);
+    return (bitfieldReverse(i) >> 1u) >> (31u - bits);
 }
 
 void main() {
@@ -44,11 +56,10 @@ void main() {
     uint row = i >> pc.log2cols;
     uint r = (reversed(row, pc.log2rows) << pc.log2cols) + reversed(col, pc.log2cols);
 
-    if (pc.complex_in != 0u) {
-        x[2u * r]      = a[2u * i] * pc.scale;
-        x[2u * r + 1u] = a[2u * i + 1u] * pc.scale;
-    } else {
-        x[2u * r]      = a[i] * pc.scale;
-        x[2u * r + 1u] = 0.0;
-    }
+    uint  c  = pc.complex_in;               // 0 or 1
+    uint  at = r << c;
+    float re = a[at];
+    float im = a[at + c];
+    x[2u * i]      = re * pc.scale;
+    x[2u * i + 1u] = mix(0.0, im * pc.scale, c != 0u);   // a select, not a branch
 }

@@ -36,8 +36,9 @@
  * dispatch_compute does not take them.
  *
  * Two buffers (a, b): reduction, the FFT's copy into bit-reversed order, its
- *                     in-place butterfly pass (the work buffer and the
- *                     twiddle table), and complex -> magnitude.
+ *                     in-place butterfly passes, one or two in a dispatch
+ *                     (the work buffer and the twiddle table), and
+ *                     complex -> magnitude.
  */
 typedef enum {
   PIPE_ELEMENTWISE_F32 = 0,                    /* 3: writes float32 */
@@ -49,6 +50,7 @@ typedef enum {
   PIPE_FFT_BITREV,                             /* 2: real or complex -> bit-reversed complex */
   PIPE_CMAG,                                   /* 2: complex -> magnitude / power */
   PIPE_FFT_STAGE,                              /* 2: in-place butterfly pass, and its twiddle table */
+  PIPE_FFT_STAGE4,                             /* 2: two butterfly passes in one */
   PIPE_COUNT
 } PipeId;
 

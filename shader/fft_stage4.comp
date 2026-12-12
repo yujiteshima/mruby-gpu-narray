@@ -1,0 +1,76 @@
+#version 450
+
+// Two radix-2 butterfly passes of fft_stage.comp in one dispatch: the pass
+// of half-size h and then the pass of half-size 2 h, on the complex buffer
+// x[] (interleaved re, im), in place. See fft_stage.comp for the layout and
+// gpu_narray.c (fft_dispatch) for the caller.
+//
+// The two passes together only mix the four elements e, e + s, e + 2 s and
+// e + 3 s (s = h * step), for every e whose bits log2(s) and log2(s) + 1 are
+// 0. Invocation t owns the t-th such four in the order of memory, reads
+// them, does the first pass on (e, e + s) and (e + 2 s, e + 3 s) and the
+// second on (e, e + 2 s) and (e + s, e + 3 s), and writes them. The
+// arithmetic is that of the two passes, operation for operation, so the
+// result is the same up to rounding; what is saved is one dispatch and one
+// trip of every element through memory.
+//
+// Up to rounding, and not to the last bit, because nothing here is marked
+// `precise`: a driver may contract a multiplication and an addition into
+// one fused operation, and it chooses differently when the values of the
+// first pass stay in registers and are not stored and read again. On the
+// Apple M6 most outputs differ from those of two separate passes in their
+// last bits (at most 1e-6 of the RMS value, with the same mean error); on
+// V3D they are identical.
+//
+// Twiddle factors, from the table of fft_stage.comp: entry (h - 1) + j for
+// the first pass, and entries (2 h - 1) + j and (2 h - 1) + j + h for the
+// second.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer BufX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer BufTw { float tw[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  count;        // fours in this pass: a quarter of the points of the array
+    uint  log2s;        // s = h * step
+    uint  log2step;
+    uint  hmask;        // h - 1
+    float sign;         // 1: forward, -1: inverse
+} pc;
+
+vec2 point(uint i)   { return vec2(x[2u * i], x[2u * i + 1u]); }
+vec2 twiddle(uint i) { return vec2(tw[2u * i], pc.sign * tw[2u * i + 1u]); }
+vec2 cmul(vec2 b, vec2 w) { return vec2(b.x * w.x - b.y * w.y, b.x * w.y + b.y * w.x); }
+void store(uint i, vec2 v) { x[2u * i] = v.x; x[2u * i + 1u] = v.y; }
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.count) {
+        return;
+    }
+
+    uint s   = 1u << pc.log2s;
+    uint low = t & (s - 1u);
+    uint i0  = (((t >> pc.log2s) << 2u) << pc.log2s) + low;
+    uint i1  = i0 + s;
+    uint i2  = i1 + s;
+    uint i3  = i2 + s;
+
+    uint j  = (i0 >> pc.log2step) & pc.hmask;
+    uint h  = pc.hmask + 1u;
+    vec2 w  = twiddle(pc.hmask + j);
+    vec2 wa = twiddle(pc.hmask + h + j);
+    vec2 wb = twiddle(pc.hmask + h + j + h);
+
+    vec2 p0 = point(i0), p1 = point(i1), p2 = point(i2), p3 = point(i3);
+
+    vec2 v1 = cmul(p1, w), v3 = cmul(p3, w);
+    vec2 a0 = p0 + v1, a1 = p0 - v1, a2 = p2 + v3, a3 = p2 - v3;
+
+    vec2 va = cmul(a2, wa), vb = cmul(a3, wb);
+    store(i0, a0 + va);
+    store(i1, a1 + vb);
+    store(i2, a0 - va);
+    store(i3, a1 - vb);
+}
