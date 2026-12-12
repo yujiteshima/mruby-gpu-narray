@@ -1,30 +1,54 @@
 #version 450
 
-// Pass 0 of the radix-2 Cooley-Tukey FFT. See gpu_narray.c (narray_rfft).
+// Pass 0 of the radix-2 Cooley-Tukey FFT, in one or two dimensions. See
+// gpu_narray.c (fft_dispatch).
 //
-// Reads the real signal a[n] and writes it into the complex work buffer x[]
-// (interleaved re, im) at bit-reversed positions. Doing the permutation here
-// lets the following log2(n) butterfly passes run in natural order, in place.
+// Copies the input into the complex work buffer x[] (interleaved re, im) at
+// bit-reversed positions, so that the butterfly passes that follow run in
+// natural order and in place. In two dimensions the row index and the column
+// index are reversed separately, in this one dispatch: the permutation of a
+// two-dimensional transform is the two one-dimensional ones together.
 //
-// n is a power of two >= 2, so log2n >= 1 and the shift below is well defined.
+// The input is real (one float per point; the imaginary part becomes 0) or
+// complex (pc.complex_in). Every value is multiplied by pc.scale on the way:
+// 1 for a forward transform, and 1 / (rows * cols) for an inverse one, which
+// is where the inverse gets its scale.
+//
+// rows and cols are powers of two (1 is allowed), so the masks and shifts
+// below replace division. A shift by 32 is undefined, hence the test on the
+// logarithm.
 
 layout(local_size_x = 256) in;
 
-layout(set = 0, binding = 0) buffer BufIn  { float a[]; };
-layout(set = 0, binding = 1) buffer BufOut { float x[]; };
+layout(set = 0, binding = 0) readonly  buffer BufIn  { float a[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { float x[]; };
 
 layout(push_constant) uniform PushConstants {
-    uint n;
-    uint log2n;
+    uint  log2cols;
+    uint  log2rows;
+    uint  complex_in;   // 1: a[] is interleaved (re, im)
+    float scale;
 } pc;
+
+uint reversed(uint i, uint bits) {
+    return bits == 0u ? 0u : bitfieldReverse(i) >> (32u - bits);
+}
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.n) {
+    if (i >= (1u << (pc.log2cols + pc.log2rows))) {
         return;
     }
 
-    uint r = bitfieldReverse(i) >> (32u - pc.log2n);
-    x[2u * r]      = a[i];
-    x[2u * r + 1u] = 0.0;
+    uint col = i & ((1u << pc.log2cols) - 1u);
+    uint row = i >> pc.log2cols;
+    uint r = (reversed(row, pc.log2rows) << pc.log2cols) + reversed(col, pc.log2cols);
+
+    if (pc.complex_in != 0u) {
+        x[2u * r]      = a[2u * i] * pc.scale;
+        x[2u * r + 1u] = a[2u * i + 1u] * pc.scale;
+    } else {
+        x[2u * r]      = a[i] * pc.scale;
+        x[2u * r + 1u] = 0.0;
+    }
 }

@@ -30,9 +30,9 @@
  * PIPE_ELEMENTWISE_F32 + dtype. Each binds three buffers (a, b, c) and does
  * c = a (op) b, a (op) scalar, or a copy (cast, reshape, slicing).
  *
- * Two buffers (a, b): reduction, and the FFT's real->complex and
- *                     complex->real passes.
- * One buffer (a):     the in-place FFT butterfly pass.
+ * Two buffers (a, b): reduction, the FFT's copy into bit-reversed order, its
+ *                     in-place butterfly pass (the work buffer and the
+ *                     twiddle table), and complex -> magnitude.
  */
 typedef enum {
   PIPE_ELEMENTWISE_F32 = 0,                    /* 3: writes float32 */
@@ -41,9 +41,9 @@ typedef enum {
   PIPE_ELEMENTWISE_I32,                        /* 3: writes int32 */
   PIPE_SUM,                                    /* 2: float partial sums   */
   PIPE_SUM_INT,                                /* 2: 64-bit integer partial sums */
-  PIPE_FFT_BITREV,                             /* 2: real -> bit-reversed complex */
+  PIPE_FFT_BITREV,                             /* 2: real or complex -> bit-reversed complex */
   PIPE_CMAG,                                   /* 2: complex -> magnitude / power */
-  PIPE_FFT_STAGE,                              /* 1: in-place butterfly pass */
+  PIPE_FFT_STAGE,                              /* 2: in-place butterfly pass, and its twiddle table */
   PIPE_COUNT
 } PipeId;
 

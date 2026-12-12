@@ -13,3 +13,6 @@ tags
 # OS
 .DS_Store
 Thumbs.db
+
+# The NumPy environment of tools/fft_reference.py
+tools/.venv/

@@ -36,9 +36,9 @@ static const gpu_rt_layout pipe_layouts[PIPE_COUNT] = {
   [PIPE_ELEMENTWISE_I32] = { .storage_buffers = 3, .push_constant_size = 80 },
   [PIPE_SUM]             = { .storage_buffers = 2, .push_constant_size = 8 },   /* { uint n, dtype; } */
   [PIPE_SUM_INT]         = { .storage_buffers = 2, .push_constant_size = 8 },
-  [PIPE_FFT_BITREV]      = { .storage_buffers = 2, .push_constant_size = 8 },   /* { uint n, log2n; }      */
+  [PIPE_FFT_BITREV]      = { .storage_buffers = 2, .push_constant_size = 16 },  /* FftBitrevPush (gpu_narray.c) */
   [PIPE_CMAG]            = { .storage_buffers = 2, .push_constant_size = 8 },   /* { uint out_n, square; } */
-  [PIPE_FFT_STAGE]       = { .storage_buffers = 1, .push_constant_size = 8 },   /* { uint n, h; }          */
+  [PIPE_FFT_STAGE]       = { .storage_buffers = 2, .push_constant_size = 28 },  /* FftStagePush (gpu_narray.c)  */
 };
 
 /* The name and the SPIR-V of each pipeline. The name is the header's
