@@ -86,6 +86,10 @@ bins.to_a                          # only now does anything reach the host
 The same source runs on both; the only difference is the Homebrew include/lib paths in
 `build_config.rb` on macOS.
 
+[docs/devices](docs/devices/README.md) records which optional Vulkan features each
+device offers (timestamp queries, 8-bit storage, subgroups, `VK_EXT_memory_budget`),
+what the runtime reports for them, and what the gems do where one is missing.
+
 The FFT (`#rfft` and the spectral helpers) is newer. The full 44-test suite passes on
 **Mesa lavapipe** (software Vulkan), and the transform is checked against a reference DFT,
 but it has **not yet been run on Pi 5 / V3D or on a discrete GPU**. Reports from real
