@@ -1,0 +1,7 @@
+date: 2026-12-12 17:44 UTC
+system: Ubuntu 24.04.4 LTS, Linux 6.8.0-1068-raspi, aarch64
+Vulkan loader: 1.3.275
+glslangValidator: Glslang Version: 11:15.1.0
+mruby: mruby 4.0.0 (2026-04-20)
+mruby-gpu-runtime: b8ec9c7 2026-12-13
+mruby-gpu-narray: 5bce0c8 2026-12-13

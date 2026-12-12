@@ -7,6 +7,11 @@ mruby-gpu-runtime makes of them, and what the gems do where one is missing
 ([#9](https://github.com/yujiteshima/mruby-gpu-narray/issues/9)). It will move to
 mruby-gpu-runtime, with the tools that make it.
 
+In short: every device recorded so far has all four features, and the runtime turns
+each of them on. They differ in the details. V3D's subgroups have no `arithmetic` or
+`clustered` operations, so no `subgroupAdd`. Only the Apple M6 reports a memory budget
+smaller than its heap. MoltenVK reports Vulkan 1.1 to the runtime.
+
 Each device has a folder with the raw output its rows come from:
 
 - `vulkaninfo.txt`: the text output of `vulkaninfo` on the device, as it is;
@@ -22,7 +27,7 @@ added the same way.
 
 | Device | Driver | Vulkan | System | Recorded (UTC) |
 |---|---|---|---|---|
-| Raspberry Pi 5 | pending | | | |
+| [Raspberry Pi 5](raspberry-pi-5/): V3D 7.1.10.2 | V3DV Mesa (Mesa 25.2.8-0ubuntu0.24.04.2) | 1.3.318 | Ubuntu 24.04.4 LTS, Linux 6.8.0-1068-raspi, aarch64 | 2026-12-12 |
 | [Apple M6](apple-m6/) | MoltenVK (1.4.2) | 1.4.357 | macOS 27.2.1, Darwin 27.2.0, arm64 | 2026-12-12 |
 | [lavapipe on x86_64](lavapipe-x86_64/): llvmpipe (LLVM 20.1.2, 256 bits) | llvmpipe (Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)) | 1.4.318 | Ubuntu 24.04.5 LTS, Linux 7.0.0-1020-azure, x86_64: CI's `ubuntu-24.04` runner | 2026-12-12 |
 | [lavapipe on aarch64](lavapipe-aarch64/): llvmpipe (LLVM 20.1.2, 128 bits) | llvmpipe (Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)) | 1.4.318 | Ubuntu 24.04.5 LTS, Linux 7.0.0-1020-azure, aarch64: CI's `ubuntu-24.04-arm` runner | 2026-12-12 |
@@ -41,6 +46,7 @@ From vulkaninfo, for the device the runtime uses and the queue family it uses:
 
 | Device | `timestampComputeAndGraphics` | `timestampPeriod` (ns) | `timestampValidBits` | `storageBuffer8BitAccess` | Subgroup size | Subgroup operations | `VK_EXT_memory_budget` |
 |---|---|---|---|---|---|---|---|
+| [Raspberry Pi 5](raspberry-pi-5/) | true | 1 | 64 | true | 16 | basic, vote, ballot, shuffle, shuffle_relative, quad | yes |
 | [Apple M6](apple-m6/) | true | 1 | 64 | true | 32 (4 to 32) | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad, rotate, rotate_clustered | yes |
 | [lavapipe on x86_64](lavapipe-x86_64/) | true | 1 | 64 | true | 8 | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad | yes |
 | [lavapipe on aarch64](lavapipe-aarch64/) | true | 1 | 64 | true | 4 | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad | yes |
@@ -63,6 +69,7 @@ From `tools/vulkan_features.rb`, run on the device:
 
 | Device | `GPU.info[:api_version]` | `storage_8bit` | `timestamp_query` | `subgroups` | `memory_budget` | `GPU.memory[:heap_bytes]` | `GPU.profile` clock |
 |---|---|---|---|---|---|---|---|
+| [Raspberry Pi 5](raspberry-pi-5/) | 1.3.318 | true | true | true | true | 987 MiB (size) | gpu |
 | [Apple M6](apple-m6/) | 1.1.357 | true | true | true | true | 24.96 GiB (budget) | gpu |
 | [lavapipe on x86_64](lavapipe-x86_64/) | 1.4.318 | true | true | true | true | 15.61 GiB (size) | gpu |
 | [lavapipe on aarch64](lavapipe-aarch64/) | 1.4.318 | true | true | true | true | 15.57 GiB (size) | gpu |
@@ -73,8 +80,8 @@ From `tools/vulkan_features.rb`, run on the device:
 - `heap_bytes` is the heap the runtime counts for its early GC, whose threshold is an
   eighth of it and at most 256 MiB: the heap's budget where the device has
   `VK_EXT_memory_budget` and reports a budget smaller than the heap, and the heap's
-  size otherwise. lavapipe has the extension, but its budget is the heap's whole size,
-  the runner's memory.
+  size otherwise. V3DV and lavapipe have the extension, but give the heap's whole size
+  as its budget: 987 MiB on the Pi, and the runner's memory on lavapipe.
 - The clock is that of `GPU::Profile` for two dispatches: `gpu` when their times come
   from timestamp queries.
 - `api_version` is not always the device's. MoltenVK reports to an instance no higher
@@ -87,10 +94,10 @@ From `tools/vulkan_features.rb`, run on the device:
 
 | Feature | What relies on it | Devices here without it | What the gems do today |
 |---|---|---|---|
-| Timestamp queries | `GPU.profile`: the GPU time of each dispatch | pending | The profiler times each batch on the host, from the end of its recording to its fence, and gives each of its dispatches an equal share. `GPU::Profile#clock` is then `:cpu`, and the table and the trace say so. It is the path of `GPU.profile(timestamps: false)`, which `probe.txt` runs on each device. A batch whose timestamps cannot be right (the GPU busy for more than twice as long as the host waited, plus 1 ms) gets CPU-side times too. |
-| 8-bit storage | `uint8` data in shaders: camera frames, images, `GPU::UInt8` | pending | Nothing relies on it. mruby-gpu-narray, mruby-gpu-kernel and mruby-gpu-image keep `UInt8` and `UInt16` elements packed in 32-bit words, and one invocation writes a whole word; mruby-gpu-camera copies a frame's luma into a mapped buffer on the CPU. So 8-bit arrays work the same on every device, and no gem asks for `storage_8bit` yet. |
-| Subgroups | Faster reductions (`sum`, `mean`) | pending | Nothing uses them. `sum` reduces each workgroup of 256 elements in shared memory, in 8 steps with a barrier each, and the host adds the partial sums. |
-| `VK_EXT_memory_budget` | `GPU.memory[:heap_bytes]` and the GC threshold | pending | The runtime counts the heap's whole size. Where other programs hold part of the memory, as where the GPU shares the system's memory, the threshold is then larger than what this process can expect to get, and the early GC comes later. The GC that the runtime starts when an allocation fails still catches it. Either way the budget is read once, when the device starts. |
+| Timestamp queries | `GPU.profile`: the GPU time of each dispatch | None | The profiler times each batch on the host, from the end of its recording to its fence, and gives each of its dispatches an equal share. `GPU::Profile#clock` is then `:cpu`, and the table and the trace say so. It is the path of `GPU.profile(timestamps: false)`, which `probe.txt` runs on each device. A batch whose timestamps cannot be right (the GPU busy for more than twice as long as the host waited, plus 1 ms) gets CPU-side times too. |
+| 8-bit storage | `uint8` data in shaders: camera frames, images, `GPU::UInt8` | None | Nothing relies on it. mruby-gpu-narray and mruby-gpu-kernel keep `UInt8` and `UInt16` elements packed in 32-bit words, and one invocation writes a whole word; mruby-gpu-image writes its 8-bit output as whole 32-bit words too (four RGB pixels are three words); mruby-gpu-camera copies a frame's luma into a mapped buffer on the CPU. So 8-bit arrays work the same on every device, and no gem asks for `storage_8bit` yet. |
+| Subgroups | Faster reductions (`sum`, `mean`) | None, but V3D (Raspberry Pi 5) has no `arithmetic` or `clustered` operations | Nothing uses them. `sum` reduces each workgroup of 256 elements in shared memory, in 8 steps with a barrier each, and the host adds the partial sums. On V3D a subgroup reduction could not use `subgroupAdd`: it would have to be built from `shuffle`, or stay in shared memory. |
+| `VK_EXT_memory_budget` | `GPU.memory[:heap_bytes]` and the GC threshold | None, but V3DV and lavapipe give the heap's whole size as the budget | The runtime counts the heap's whole size, as it does where the budget is that size. Where other programs hold part of the memory, as where the GPU shares the system's memory, the threshold is then larger than what this process can expect to get, and the early GC comes later. The GC that the runtime starts when an allocation fails still catches it. Either way the budget is read once, when the device starts. |
 
 ## glslangValidator
 
@@ -101,7 +108,7 @@ to change a shader, and then version 16.6.0
 
 | Device | glslangValidator |
 |---|---|
-| Raspberry Pi 5 | pending |
+| Raspberry Pi 5 | 15.1.0, Ubuntu's `glslang-tools` (15.1.0-2~ubuntu0.24.04.2), installed |
 | Apple M6 | 16.6.0, Homebrew's `glslang` |
 | lavapipe (CI) | 15.1.0, Ubuntu's `glslang-tools` (15.1.0-2~ubuntu0.24.04.2), which CI installs |
 | Jetson AGX Orin | not checked yet |
@@ -142,6 +149,9 @@ artifacts `lavapipe-x86_64` and `lavapipe-aarch64` into the folders of the same 
 
 The rows here were recorded so:
 
+- Raspberry Pi 5: mruby 4.0.0 built on the Pi, with mruby-gpu-runtime b8ec9c7 and this
+  gem at 5bce0c8, both cloned with `--depth 1` and listed by path (`rake -j4` took 2
+  minutes). The build was deleted after the run.
 - Apple M6: mruby 4.0.0 built on the Mac with mruby-gpu-runtime b8ec9c7 and this gem,
   both by path, with Homebrew's Vulkan loader 1.4.363 and MoltenVK 1.4.2.
 - lavapipe: the workflow's run on this gem's pull request #34
