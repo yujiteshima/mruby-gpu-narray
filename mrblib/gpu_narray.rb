@@ -70,36 +70,56 @@ module GPU
     end
   end
 
-  # A complex spectrum, as produced by GPU::SFloat#rfft.
+  # A complex float32 array: what GPU::SFloat#rfft and #fft2 return.
   #
-  # The buffer is interleaved (re, im), so a length-k spectrum occupies 2k
-  # floats. NArray's inherited methods count floats, so the ones that should
-  # count *points* are adjusted here.
+  # A complex array of shape S is a float32 buffer of shape S + [2], the two
+  # parts (re, im) of each element side by side. NArray's inherited methods
+  # see that buffer, so the ones that describe the array are adjusted here to
+  # count complex elements.
   class SComplex
+    def shape
+      super[0...-1]
+    end
+
+    def ndim
+      super - 1
+    end
+
     def size
       super / 2
     end
     alias length size
 
-    def shape
-      [size]
-    end
+    # The inherited to_a is already right: nested like the shape, with each
+    # element as [re, im].
 
-    # [[re, im], ...] -- the inherited to_a returns the interleaved floats.
-    def to_a
-      interleaved_to_pairs(super)
-    end
-
+    # The first k elements in row-major order, as [[re, im], ...].
     def head(k)
-      interleaved_to_pairs(super(2 * k))
+      flat = super(2 * k)
+      out = []
+      i = 0
+      while i < flat.size
+        out << [flat[i], flat[i + 1]]
+        i += 2
+      end
+      out
     end
 
+    # GPU::SComplex(shape=[8]) [(28.0+0.0i), (-4.0+9.65i), (-4.0+4.0i), ..., (8 total)]
+    # GPU::SComplex(shape=[256, 256]) [[(1.0+0.0i), (0.5-2.0i), (0.0+0.0i), ...], ..., (65536 total)]
     def inspect
       n = size
-      shown = n < 3 ? n : 3
+      last = shape[-1]
+      shown = last < 3 ? last : 3
       body = head(shown).map { |c| "(#{c[0]}#{c[1] < 0 ? '-' : '+'}#{c[1].abs}i)" }.join(", ")
-      body += ", ..., (#{n} total)" if n > shown
-      "#{self.class}(shape=#{shape.inspect}) [#{body}]"
+      if ndim == 1
+        body += ", ..., (#{n} total)" if n > shown
+        body = "[#{body}]"
+      else
+        body += ", ..." if last > shown
+        body = "[" * ndim + body + "]" + ", ...]" * (ndim - 2) + ", ..., (#{n} total)]"
+      end
+      "#{self.class}(shape=#{shape.inspect}) #{body}"
     end
     alias to_s inspect
 
@@ -109,40 +129,35 @@ module GPU
     # `rescue => e` catches it -- NotImplementedError is a ScriptError.
     def sum
       raise NoMethodError,
-            "#{self.class}#sum is not defined; use #magnitude or #power_spectrum"
+            "#{self.class}#sum is not defined yet; use #real, #magnitude or #power_spectrum"
     end
 
     def mean
       raise NoMethodError,
-            "#{self.class}#mean is not defined; use #magnitude or #power_spectrum"
+            "#{self.class}#mean is not defined yet; use #real, #magnitude or #power_spectrum"
     end
 
-    # A spectrum is one-dimensional, and its buffer holds interleaved floats,
-    # so the inherited reshape and slicing would cut it at the wrong places.
-    # Two-dimensional complex arrays come with fft2.
+    # Not written for complex arrays yet: the inherited ones would treat the
+    # two parts of an element as a dimension.
     def reshape(*)
       raise NoMethodError, "#{self.class}#reshape is not defined yet"
     end
 
     def [](*)
-      raise NoMethodError, "#{self.class}#[] is not defined yet; use #to_a"
+      raise NoMethodError, "#{self.class}#[] is not defined yet; use #real or #to_a"
     end
 
     def cast_to(*)
       raise NoMethodError,
-            "#{self.class}#cast_to is not defined; use #magnitude or #power_spectrum"
+            "#{self.class}#cast_to is not defined; use #real, #magnitude or #power_spectrum"
     end
 
-    private
+    def seq(*)
+      raise NoMethodError, "#{self.class}#seq is not defined"
+    end
 
-    def interleaved_to_pairs(flat)
-      out = []
-      i = 0
-      while i < flat.size
-        out << [flat[i], flat[i + 1]]
-        i += 2
-      end
-      out
+    def fill(*)
+      raise NoMethodError, "#{self.class}#fill is not defined"
     end
   end
 end
