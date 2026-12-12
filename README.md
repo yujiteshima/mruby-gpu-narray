@@ -6,7 +6,7 @@
 > The code you prototype with is the code you deploy to the edge — no Python→C++ rewrite.
 
 🚧 **Work in progress** — an early but working GPU array library for mruby
-(FP32, 1-D today; N-dimensional planned). Built on the Vulkan compute core of
+(float32 and three integer dtypes, one to four dimensions). Built on the Vulkan compute core of
 [mruby-gpu](https://github.com/yujiteshima/mruby-gpu).
 
 ```ruby
@@ -14,6 +14,11 @@ a = GPU::SFloat.new(1024).seq   # like Numo::SFloat.new(1024).seq
 b = a * 2 + 1                    # runs on the GPU (no host copy)
 b.to_a                           # only now is data copied back to the host
 b.sum                            # GPU reduction -> Float
+
+frame = GPU::UInt8.new(480, 640)                      # a camera frame, [height, width]
+img   = GPU::SFloat.cast(frame[112...368, 192...448]) # crop + cast: two dispatches, shape [256, 256]
+f     = GPU::SFloat.new(256).seq
+grid  = f.reshape(1, 256) + f.reshape(256, 1)         # broadcast to [256, 256]
 ```
 
 ## Motivation
@@ -36,23 +41,29 @@ longer means a Python→C++ rewrite.
 
 ## Status — what works today
 
-This is the **L1 (array foundation)** layer, FP32 and 1-D, plus the first DSP piece
-built on it:
+This is the **L1 (array foundation)** layer, plus the first DSP piece built on it.
+Arrays have one to four dimensions and one of four dtypes; see
+[Dtypes and shapes](#dtypes-and-shapes) for the rules, and
+[docs/numpy-mapping.md](docs/numpy-mapping.md) for the NumPy and CuPy equivalents.
 
 | Area | API |
 |---|---|
-| Construct | `GPU::SFloat.new(n)`, `.cast(array)`, `GPU::SFloat[…]`, `.zeros(n)`, `.ones(n)` |
+| Dtypes | `GPU::SFloat` (float32), `GPU::UInt8`, `GPU::UInt16`, `GPU::Int32` |
+| Construct | `.new(480, 640)`, `.zeros(…)`, `.ones(…)`, `.cast(nested_array)`, `GPU::UInt8[[1, 2], [3, 4]]` |
+| Convert | `GPU::SFloat.cast(narray)`, `#cast_to(GPU::SFloat)` |
 | Initialize | `#seq(start=0, step=1)`, `#fill(v)` |
-| Element-wise (array ⊗ array) | `+  -  *  /` |
+| Element-wise (array ⊗ array) | `+  -  *  /`, broadcast by NumPy's rules |
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
+| Shape | `#reshape(2, 3)`, `#[]` with a Range, an Integer or `true` per dimension |
 | Reduction | `#sum`, `#mean` |
-| Spectral | `#rfft` → `GPU::SComplex`; `#magnitude(k)`, `#power_spectrum(k)` |
-| Host transfer | `#to_a`, `#head(k)` |
+| Spectral | `SFloat#rfft` → `GPU::SComplex`; `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
+| Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
 | Device | `GPU.info` (device, API version, backend, `:max_workgroups`) and `GPU.device_name`, from [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime); `GPU.init` (optional) |
 
-Data lives in a `VkBuffer` the whole time; the only host copies happen in `#to_a` /
-`#head`. Arithmetic, reduction and the FFT are Vulkan compute dispatches.
+Data lives in a `VkBuffer` the whole time; the only host copies happen in `#to_a`,
+`#head`, `#inspect` and an element read `a[i, j]`. Arithmetic, cast, reshape, slicing,
+reduction and the FFT are Vulkan compute dispatches.
 
 ```ruby
 sig  = GPU::SFloat.cast(samples)   # samples.size must be a power of two
@@ -77,6 +88,162 @@ hardware are welcome (see
 
 Scalar arithmetic is supported with the **array on the left** (`a * 2`). The reverse
 (`2 * a`) raises `TypeError` — full numeric coercion is future work (see Roadmap).
+
+## Dtypes and shapes
+
+An array is a buffer of mruby-gpu-runtime, wrapped in the class of its dtype. Its
+dtype and its shape are the buffer's, so a buffer that another gem creates with a
+dtype and a shape, and wraps in the class of that dtype, is a full array.
+
+| Class | Element | Numo | NumPy |
+|---|---|---|---|
+| `GPU::SFloat` | 32-bit float | `Numo::SFloat` | `float32` |
+| `GPU::UInt8` | 8-bit unsigned | `Numo::UInt8` | `uint8` |
+| `GPU::UInt16` | 16-bit unsigned | `Numo::UInt16` | `uint16` |
+| `GPU::Int32` | 32-bit signed | `Numo::Int32` | `int32` |
+
+A shape has 1 to 4 dimensions, outermost first, in row-major order. An image is
+`[height, width]`, or `[height, width, 3]` for RGB. A shape never changes: `reshape`
+and slicing return new arrays, copied on the GPU. They are not views, so writing to
+one never changes the other. An extent may be 0.
+
+The API follows Numo where Numo has an answer. The places where it follows NumPy
+instead, or neither, are marked.
+
+### Constructors
+
+```ruby
+GPU::SFloat.new(480, 640)             # uninitialized; also .new([480, 640])
+GPU::Int32.zeros(3, 4)                # and .ones
+GPU::UInt8.cast([[1, 2], [3, 4]])     # from nested Arrays: shape [2, 2]
+GPU::UInt8[[1, 2], [3, 4]]            # the same
+GPU::SFloat.cast(frame)               # from another array, on the GPU
+```
+
+A nested Array must be rectangular (`GPU::ShapeError` otherwise; Numo fills the gaps
+with 0) and hold Integers and Floats. `GPU::NArray` and `GPU::SComplex` cannot be constructed.
+
+### Host transfer
+
+`to_a` gives nested Arrays, one level per dimension, as in Numo. `head(k)` gives the
+first `k` elements in row-major order as a flat Array. `seq` and `fill` write in
+row-major order. Integer arrays give Integers, and `sum` of an integer array is an
+exact Integer; `mean` is always a Float.
+
+A value written from Ruby into an integer array (`cast`, `[]`, `fill`, `seq`) follows
+the same rules as arithmetic and cast below: an Integer wraps around, and a Float is
+truncated toward zero and saturated. Numo wraps an Integer too; NumPy 2 raises
+`OverflowError` for one that does not fit.
+
+### Integer arithmetic
+
+- `+`, `-` and `*` wrap around on overflow, as in NumPy and Numo:
+  `GPU::UInt8[250] + GPU::UInt8[10]` is `[4]`.
+- `/` is integer division and rounds toward negative infinity, like Ruby's `Integer#/`
+  and NumPy's `//`: `GPU::Int32[-7] / 2` is `[-4]`. Numo rounds toward zero (`[-3]`),
+  as C does; here an array gives what Ruby gives for each element.
+- Division by zero gives 0, as in NumPy. Numo raises `ZeroDivisionError`, which a
+  shader cannot do. `-2147483648 / -1` wraps to `-2147483648`.
+- `-a` on an unsigned array wraps around, as in NumPy: `-GPU::UInt8[1]` is `[255]`.
+- The shader computes in 32-bit signed integers and the store keeps the low bits.
+  So an Integer scalar is not reduced to the array's dtype first: `GPU::UInt8[200] / 300`
+  is `[0]`. An Integer scalar outside 32 bits raises `RangeError`.
+
+Float arithmetic is IEEE float32, as before.
+
+### Type promotion
+
+| Operands | Result |
+|---|---|
+| any array with `SFloat` | `SFloat` |
+| `UInt8` with `UInt16` | `UInt16` |
+| `UInt8` or `UInt16` with `Int32` | `Int32` |
+| integer array with an Integer | the array's dtype |
+| integer array with a Float | `SFloat` (Numo and NumPy give float64, which this gem does not have) |
+| `SFloat` with any number | `SFloat` |
+
+The scalar goes on the right: `a * 2`, not `2 * a` (`TypeError`).
+
+These are Numo's results, except for the Float scalar. `Int32` with `SFloat` gives
+`SFloat`, as in Numo, where NumPy gives float64: integers above 2<sup>24</sup> lose
+their low bits.
+
+### Cast
+
+`GPU::SFloat.cast(a)` and `a.cast_to(GPU::SFloat)` convert on the GPU, in one dispatch,
+and always return a new array, also when `a` already has that dtype (Numo returns
+`a` itself then; NumPy's `astype` copies).
+
+- Integer to `SFloat`: the value, rounded to float32.
+- Integer to a narrower integer: the low bits, as in NumPy and C. `300` becomes `44`
+  in a `UInt8`.
+- `SFloat` to an integer: truncated toward zero, then saturated to the dtype's range,
+  and NaN becomes 0. `300.7` becomes `255` in a `UInt8`, `-5.5` becomes `0`. GLSL
+  leaves a conversion that does not fit undefined, and NumPy and Numo leave it to the
+  C compiler (`300.7` usually becomes `44`), so this is a rule of this gem.
+
+### Slicing
+
+`a[...]` takes exactly one index per dimension (`IndexError` otherwise):
+
+| Index | Meaning |
+|---|---|
+| `1...3`, `1..2`, `2..`, `..2` | a range of the dimension; negative ends count from the end |
+| `true` | the whole dimension, as in Numo |
+| `2`, `-1` | one position; the dimension is dropped, as in Numo |
+
+```ruby
+img[112...368, 192...448]   # [256, 256], one dispatch
+img[3, true]                # row 3, one-dimensional
+img[3, 4]                   # one element, read on the host
+```
+
+Outside the dimension, an Integer raises `IndexError` and a Range raises `RangeError`,
+as in Numo; NumPy and Ruby's Array clip a range instead. A range may be empty (`3...3`,
+or one that starts at the extent) and gives an extent of 0, as in NumPy; Numo raises
+`RangeError` for it. When every index is an Integer the result is the element, and
+reading it waits for the batch like `to_a`. Ranges with a step, index arrays and
+assignment to a slice are not supported yet.
+
+One index per dimension is stricter than both libraries: Numo reads `a[i]` on a
+two-dimensional array as an index into the flattened array, and NumPy as row `i`.
+
+### reshape
+
+`a.reshape(2, 3)` or `a.reshape([2, 3])`. One extent may be `nil` (Numo's way) or
+`-1` (NumPy's way, which Numo rejects) and is then inferred. A size that does not match raises `GPU::ShapeError`,
+with both shapes in the message.
+
+### Broadcasting
+
+Element-wise operations between arrays broadcast by NumPy's rules, up to the four
+dimensions of a shape: the shapes are aligned at their last dimension, and two extents
+fit when they are equal or one of them is 1.
+
+```ruby
+f.reshape(1, 256) + f.reshape(256, 1)   # [256, 256]
+rgb * GPU::SFloat[0.299, 0.587, 0.114]  # [h, w, 3] with [3]
+```
+
+Shapes that do not fit raise `GPU::ShapeError` (an `ArgumentError`) with both shapes
+in the message.
+
+### What stays one-dimensional
+
+`rfft` works on a one-dimensional `SFloat` and raises `GPU::ShapeError` on anything
+else, saying that `fft2` comes later. `GPU::SComplex`, its result, is unchanged: one
+dimension, and without `reshape`, `[]` and `cast_to`. `sum` and `mean` reduce over
+every element; reductions along an axis are not there yet.
+
+### 8-bit and 16-bit storage
+
+`UInt8` and `UInt16` elements are contiguous in the buffer, in host byte order:
+element `i` of a `UInt8` array is byte `i`. The shaders read and write them as packed
+32-bit words (four `UInt8` or two `UInt16` elements per word), which needs no optional
+Vulkan feature. This is the only path, so the code that CI tests on lavapipe is the
+code that runs on every device, whatever it answers for `storage_8bit`. One shader
+invocation owns one whole output word, so no two invocations write the same word. The
+packing assumes a little-endian host, which every target is.
 
 ## Requirements
 
@@ -137,23 +304,35 @@ Try it:
 ## How it works
 
 ```
-GPU::SFloat (mruby)                         mrblib/gpu_narray.rb  (shape, mean, inspect, zeros/ones/[])
+GPU::SFloat, UInt8, ... (mruby)             mrblib/gpu_narray.rb  (mean, inspect, zeros/ones/[])
    │  a * 2 + 1
    ▼
-src/gpu_narray.c    dtype methods; picks a pipeline; keeps results on the GPU
+src/gpu_narray.c    dtypes and shapes; picks a pipeline; keeps results on the GPU
    ▼
 mruby-gpu-runtime   dispatch_pipeline(): descriptor set → recorded into one command buffer, + barrier
                     gpu_flush():         submit → fence, once per batch, when a result is read
    ▼
-shader/*.comp       add / sub / mul / div / scale / adds / sum
+shader/*.comp       elementwise (one build per output dtype) / sum / sum_int
                     fft_bitrev / fft_stage / cmag            (GLSL → SPIR-V,
                     built into the binary from src/shader/*_spv.h)
    ▼
 Vulkan driver → GPU (VideoCore VII on the Pi, or Metal via MoltenVK on macOS)
 ```
 
+One shader, `shader/elementwise.comp`, does every element-wise operation: `+ - * /`
+between arrays and with a scalar, and the copies behind `cast`, `reshape` and slicing.
+It is built four times, once per output dtype (`-DOUT_F32`, `-DOUT_I32`, `-DOUT_U16`,
+`-DOUT_U8` in `shader/Makefile`), and each build gives one committed header. The
+operation, the dtypes of the two inputs, and where each output element reads its
+inputs (the steps of broadcasting, and the offset and steps of a slice) are push
+constants, 80 bytes of the 128 that Vulkan guarantees. So four pipelines serve every
+combination of operation and dtypes, and a mixed operation such as `UInt8 + SFloat` is
+still one dispatch. Each dispatch is labelled with its operation (`add`, `sub`, `mul`,
+`div`, `neg`, `cast`, `reshape`, `slice`, `sum`), which is what `GPU.profile` shows.
+
 `sum` is a two-level reduction: each workgroup reduces 256 elements in shared memory
-to one partial, and the host adds the partials in double precision.
+to one partial, and the host adds the partials: floats in double precision, and
+integers as 64-bit partials, so an integer sum is exact.
 
 `rfft` is a radix-2 Cooley–Tukey transform, `1 + log2(n)` dispatches over one complex
 buffer of `2n` floats (interleaved re/im, wrapped as `GPU::SComplex`):
@@ -216,7 +395,8 @@ Add-on gems can put their own pipelines into the same batch through
 
 One operation is one dispatch, covering 256 elements per workgroup up to the
 device's `maxComputeWorkGroupCount` — `GPU.info[:max_workgroups] * 256`
-elements, about 16.7M where that limit is 65535. Larger arrays raise rather
+elements, about 16.7M where that limit is 65535. (A dispatch that writes `UInt8`
+or `UInt16` covers 256 words per workgroup, four or two times as many elements.) Larger arrays raise rather
 than leaving the answer up to the driver.
 
 Failed Vulkan calls raise `GPU::Error` or one of its subclasses
@@ -239,8 +419,9 @@ driver limitation: the shaders are built into mruby, so there is nothing to buil
   Vulkan loader" rule. It stays an option if the hand-written transform runs out of road.
 - **L2 — kernel DSL**: turn a Ruby block into a compute shader by tracing operator
   overloads → GLSL → SPIR-V, so `na.map { |x| x * 2 + sin(x) }` runs on the GPU.
-- **L1 growth**: 2-D + minimal broadcast, more element-wise ops (`sqrt`/`exp`/`sin`),
-  `min`/`max`, scalar-on-left coercion.
+- **L1 growth**: `fft2` and two-dimensional complex arrays, assignment to slices,
+  reductions along an axis, more element-wise ops (`sqrt`/`exp`/`sin`), `min`/`max`,
+  scalar-on-left coercion.
 - **Backends**: a CUDA backend for Jetson behind the same mruby API.
 
 Out of scope for now: dense linear algebra (GEMM/SVD/eigen) — Vulkan has no cuBLAS-class
