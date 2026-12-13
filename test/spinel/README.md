@@ -94,12 +94,15 @@ CI does this in this gem's own suite (`TWIN_TESTS`), with mruby 3.4.0 and
 compiler and `make`. Run the `spin` of Spinel's build tree, `bin/spin` in the
 clone: the tree that `make install` writes has no C sources of Spinel's
 runtime, and `spin pack` stops there with "no runtime sources". It packs
-`bin/*.rb`, not tests, so copy the program first:
+`bin/*.rb`, not tests, so copy the program first. Give it a directory
+outside this repository with `--out`: a pack gets a copy of every header
+under the package root, which is the repository, so a pack written into
+`build/pack/` would go into each pack made after it.
 
 ```sh
 mkdir -p bin && cp test/spectra_test.rb bin/
-<the clone of spinel>/bin/spin pack spectra_test
-cd build/pack/spectra_test && make && ./spectra_test
+<the clone of spinel>/bin/spin pack spectra_test --out ~/packs/spectra_test
+cd ~/packs/spectra_test && make && ./spectra_test
 ```
 
 Git ignores `bin/`, `build/` and `.cache/` here. Never commit a pack.
