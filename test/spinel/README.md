@@ -126,9 +126,10 @@ Git ignores `bin/`, `build/` and `.cache/` here. Never commit a pack.
 - `GPU::Native` and `GPU::NANative` are spelled out. Spinel does not follow a
   constant that names a module (`N = GPU::Native`) to its functions or its
   constants.
-- A program prints the same with `GPU_CORE_GC_STRESS=1`, or skips itself then
-  with exit status 77 and a reason that names `GPU_CORE_GC_STRESS`. None does
-  today.
+- A program prints the same with `GPU_CORE_GC_STRESS=1`. A program that only
+  Spinel runs may skip itself then, with exit status 77 and a reason that
+  names `GPU_CORE_GC_STRESS`; a program that mruby runs too cannot ("Both
+  forms"). None skips today.
 - Make no Range that the two forms treat apart. Spinel refuses to build a
   Range with a bound past 64 bits. A Range with ends of two classes, such as
   `0.."1"`, raises when it is made, before the binding sees it, and not
@@ -148,3 +149,7 @@ Git ignores `bin/`, `build/` and `.cache/` here. Never commit a pack.
   A call with nil or a Float as well keeps the parameter boxed, as
   `errors_test.rb` does for `power_spectrum`. This is Spinel's (at
   `SPINEL_COMMIT`), not the binding's.
+- Make no `-(2**63)` from `2**63`. mruby-bigint keeps it a big Integer, which
+  the mruby form treats as past 64 bits, and the Spinel form as an int64_t: as
+  an extent, for one, the two raise different messages. Write
+  `-9223372036854775807 - 1`, a plain Integer in both.

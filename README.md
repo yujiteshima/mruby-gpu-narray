@@ -524,11 +524,20 @@ In mruby, `new` is a method of `GPU::NArray` written in C: it makes the array an
 calls `initialize`. In Spinel, `new` is Ruby's own, which calls it. So a subclass that
 defines `initialize` runs it in the Spinel form only, and mruby reads the arguments of
 its `new` as a shape. A subclass that should behave the same in both forms defines no
-`initialize`. Two edges differ too: mruby-bigint keeps `-(2**63)`, made from `2**63`, a
-big Integer, which `#head`, `#magnitude`, `#power_spectrum` and `fftfreq` refuse with
-RangeError, where Spinel takes it; and a Range with ends of two classes, such as `0.."1"`,
-raises a different error in each, from Ruby itself. An array from `dup`, `clone` or
-`allocate` has no buffer in either form, and raises TypeError at its first use.
+`initialize`. Two edges differ too:
+
+- mruby-bigint keeps `-(2**63)`, made from `2**63`, a big Integer. The mruby form treats
+  it as an Integer past 64 bits, and the Spinel form as the int64_t that it fits. So
+  `#head`, `#magnitude`, `#power_spectrum` and `fftfreq` refuse it with RangeError in
+  mruby only. As an extent, mruby calls it outside `0 .. 4294967295`, and Spinel
+  negative. When Spinel builds the program, though, it types the value as past 64 bits,
+  so the table's row on such Integers holds for it too. Written as
+  `-9223372036854775807 - 1`, the same value is a plain Integer, and the forms agree.
+- A Range with ends of two classes, such as `0.."1"`, raises a different error in each,
+  from Ruby itself.
+
+An array from `dup`, `clone` or `allocate` has no buffer in either form, and raises
+TypeError at its first use.
 
 The two bindings give the same answers because the core decides everything but the Ruby
 objects: the operations, their checks and their messages are the core's. What each
