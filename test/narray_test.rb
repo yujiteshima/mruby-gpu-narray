@@ -345,6 +345,16 @@ assert_ints("UInt8 fill with an Integer wraps", [44, 44], GPU::UInt8.new(2).fill
 assert_ints("UInt8 fill with a Float saturates", [255, 255], GPU::UInt8.new(2).fill(300.7).to_a)
 assert_ints("UInt8 seq wraps", [254, 255, 0, 1], GPU::UInt8.new(4).seq(254).to_a)
 assert_ints("UInt8 seq with a Float step truncates", [0, 0, 1, 1, 2], GPU::UInt8.new(5).seq(0, 0.5).to_a)
+# A Float element of seq is start + step * i in double, a multiply and then an
+# add. A multiply-add fused into one instruction rounds once and gives other
+# values: [0, 0, 0, 1] here, and 2**-55 for the last element below. The core
+# turns contraction off (mruby-gpu-runtime's docs/spinel.md, rule 8), so these
+# hold for every compiler, with gcc on arm64 too. The arguments are computed,
+# not literals: mruby 4.0.0 reads the literal 0.3 one bit off.
+assert_ints("Int32 seq with Floats: a separate multiply and add", [0, 0, 0, 0],
+            GPU::Int32.new(4).seq(1.0 / 10, 3.0 / 10).to_a)
+assert_eq("SFloat seq with Floats: a separate multiply and add", 0.0,
+          GPU::SFloat.new(12).seq(11.0 / 10, -1.0 / 10).to_a.last)
 
 # ---- sums ----
 # 300 elements leave a partial workgroup, and a count that is not a multiple
