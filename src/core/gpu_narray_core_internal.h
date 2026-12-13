@@ -97,7 +97,7 @@ const char *na_shape_text(char out[NA_SHAPE_TEXT], uint32_t ndim, const uint32_t
 /* The buffer's shape into `shape`; returns its number of dimensions. */
 uint32_t na_shape(const gpu_core_buffer *buf, uint32_t shape[GPU_CORE_MAX_DIMS]);
 
-/* The element count into *n, or -1 for more than 2**32 - 1. */
+/* The element count into *n, or -1 for more than 2**32 - 1 (and *n is 0). */
 long na_len(const gpu_core_buffer *buf, uint32_t *n);
 
 /* A new array with undefined contents. Makes the built-in pipelines first,

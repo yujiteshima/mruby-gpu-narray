@@ -265,8 +265,9 @@ static mrb_value cast_from_array(mrb_state *mrb, struct RClass *klass, mrb_value
    * with each element as a pair. It is the float32 buffer as it is. */
   mrb_bool complex_out = klass == gpu_class(mrb, "SComplex");
   long dtype = complex_out ? GPU_CORE_DTYPE_FLOAT32 : class_dtype(mrb, klass);
-  /* The shape is read along the first element of each level. */
-  uint32_t shape[GPU_CORE_MAX_DIMS], ndim = 0;
+  /* The shape is read along the first element of each level. Zeroed: the
+   * caller has checked that `ary` is an Array, which the compiler cannot see. */
+  uint32_t shape[GPU_CORE_MAX_DIMS] = { 0 }, ndim = 0;
   mrb_value level = ary;
   while (mrb_array_p(level) && ndim < GPU_CORE_MAX_DIMS) {
     shape[ndim++] = (uint32_t)RARRAY_LEN(level);

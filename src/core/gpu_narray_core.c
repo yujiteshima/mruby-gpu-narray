@@ -90,6 +90,7 @@ uint32_t na_shape(const gpu_core_buffer *buf, uint32_t shape[GPU_CORE_MAX_DIMS])
 
 long na_len(const gpu_core_buffer *buf, uint32_t *n) {
   const size_t count = gpu_core_buffer_count(buf);
+  *n = 0;   /* set on every path: the compiler cannot know gpu_core_fail() is never 0 */
   if ((uint64_t)count > (uint64_t)UINT32_MAX) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "the array has more than 2**32 - 1 elements");
   }
@@ -418,7 +419,10 @@ static long promote(long a, long b) {
 
 static long check_op(long op) {
   if (op < GPU_NA_ADD || op > GPU_NA_DIV) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "mruby-gpu-narray: unknown operation %ld", op);
+    /* -1 written out, so that the compiler knows `op` indexes op_label[]
+     * only when this returns 0. */
+    gpu_core_fail(GPU_CORE_ARGUMENT, "mruby-gpu-narray: unknown operation %ld", op);
+    return -1;
   }
   return 0;
 }
@@ -704,6 +708,7 @@ static uint32_t strides(const gpu_core_buffer *a, uint32_t shape[GPU_CORE_MAX_DI
 static long resolve_integer(int64_t index, uint32_t d, uint32_t ndim, const uint32_t *shape,
                             int64_t *at) {
   const int64_t ext = (int64_t)shape[d];
+  *at = 0;   /* set on every path, as na_len() does */
   int64_t i = index;
   if (i < 0) i += ext;
   if (i < 0 || i >= ext) {
@@ -729,6 +734,7 @@ static const char *range_text(char *out, size_t size, int64_t kind, int64_t begi
 static long resolve_range(int64_t kind, int64_t begin, int64_t end, uint32_t d, uint32_t ndim,
                           const uint32_t *shape, int64_t *beg_out, int64_t *end_out) {
   const int64_t ext = (int64_t)shape[d];
+  *beg_out = *end_out = 0;   /* set on every path, as na_len() does */
   int64_t beg = (kind & GPU_NA_RANGE_NO_BEGIN) ? 0 : begin;
   if (beg < 0) beg += ext;
   int64_t e;
@@ -797,7 +803,7 @@ gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
   uint32_t out_shape[GPU_CORE_MAX_DIMS], out_stride[GPU_CORE_MAX_DIMS], out_ndim = 0;
   uint64_t offset = 0;
   for (uint32_t d = 0; d < ndim; d++) {
-    int64_t beg = 0, e = 0;
+    int64_t beg, e;
     switch (kind[d] & 0xf) {
       case GPU_NA_INDEX_INT:
         if (resolve_integer(begin[d], d, ndim, shape, &beg) != 0) return NULL;
