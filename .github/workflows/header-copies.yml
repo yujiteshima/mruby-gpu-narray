@@ -8,9 +8,10 @@
 # request of this gem. gpu_na_check_core() compares the versions when mruby
 # opens; this compares the text.
 #
-# It runs in every pull request, at each push to main, and by hand
-# (Actions > Header copies > Run workflow), for example after the runtime's
-# core has changed. ci.yml is left as it is, since it is a copy of
+# It runs in every pull request, at each push to main, every Monday, so that
+# a change of the runtime's header shows up without a push here, and by hand
+# (Actions > Header copies > Run workflow), for example right after the
+# runtime's core has changed. ci.yml is left as it is, since it is a copy of
 # mruby-gpu-runtime's template.
 name: Header copies
 
@@ -18,6 +19,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '23 4 * * 1'    # Mondays, 04:23 UTC
   workflow_dispatch:
 
 permissions:
