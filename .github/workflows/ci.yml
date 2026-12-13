@@ -118,7 +118,9 @@ env:
   # each of them under mruby as well, with the mruby it built (this gem and
   # TEST_GEMS), and compares the output with the same .expected that `spin
   # test` compares Spinel's with: the two bindings must print the same bytes,
-  # and mruby must exit with status 0. Here, every program of
+  # and mruby must exit with status 0. With GC_STRESS 'true' they run once
+  # more, with GPU_CORE_GC_STRESS=1 (a step that this gem adds to the
+  # runtime's template). Here, every program of
   # test/spinel/test but binding_test.rb, which uses what only the binding for
   # Spinel has.
   #
@@ -139,7 +141,8 @@ env:
   # the host record of every freed buffer is kept, overwritten, so a handle
   # used after its buffer was freed does not read the next buffer (README.md,
   # "Memory and the GC"). With 'true', this gem's own suite runs a second time
-  # with it, and so does `spin test` when SPIN_TEST_DIR is set. A test that
+  # with it, and so do `spin test` when SPIN_TEST_DIR is set and the programs
+  # of TWIN_TESTS under mruby. A test that
   # counts the core's collections or the pool's hits cannot expect the same
   # numbers then: it checks less, or a Spinel program skips itself (exit
   # status 77) with a reason that names GPU_CORE_GC_STRESS.
@@ -642,3 +645,39 @@ jobs:
             echo "::error::$SUITE_TEST skipped tests: $(grep -m1 '^SKIP' "$RUNNER_TEMP/test-stress.log")"
             exit 1
           fi
+
+      - name: Run the programs that both forms run, with GPU_CORE_GC_STRESS=1
+        # TWIN_TESTS and GC_STRESS: the programs once more under mruby, with a
+        # collection before every creation of a buffer. mruby must print the
+        # .expected then too, and exit with status 0: a program cannot skip
+        # itself there, since the default gembox has no exit. The step before
+        # has checked that every pattern matches and every program has a
+        # .expected.
+        if: matrix.suite.repos == '' && env.TWIN_TESTS != '' && env.GC_STRESS == 'true'
+        shell: bash
+        env:
+          GPU_CORE_GC_STRESS: '1'
+        run: |
+          set -f; patterns=($TWIN_TESTS); set +f
+          count=0
+          failed=0
+          for pattern in "${patterns[@]}"; do
+            while IFS= read -r file; do
+              count=$((count + 1))
+              status=0
+              "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$file" > "$RUNNER_TEMP/twin-stress.out" 2>&1 || status=$?
+              same=true
+              diff -u "$file.expected" "$RUNNER_TEMP/twin-stress.out" || same=false
+              if [ "$status" -ne 0 ]; then
+                echo "::error file=$file::$file exits with status $status under mruby with GPU_CORE_GC_STRESS=1"
+                failed=$((failed + 1))
+              elif [ "$same" = false ]; then
+                echo "::error file=$file::$file prints under mruby with GPU_CORE_GC_STRESS=1 what its .expected does not have"
+                failed=$((failed + 1))
+              else
+                echo "same bytes as Spinel with GPU_CORE_GC_STRESS=1: $file"
+              fi
+            done <<< "$(compgen -G "$pattern")"
+          done
+          echo "Both forms with GPU_CORE_GC_STRESS=1, mruby $MRUBY_VERSION, $RUNNER_ARCH: $count programs, $failed differ" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]

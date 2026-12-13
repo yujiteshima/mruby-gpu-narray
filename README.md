@@ -514,11 +514,21 @@ What each form has:
 
 | | mruby | Spinel |
 |---|---|---|
-| The dtype classes, `GPU::SComplex`, and the methods of [Status](#status--what-works-today) | Yes | Yes: the same results, errors and messages |
+| The dtype classes, `GPU::SComplex`, and the methods of [Status](#status--what-works-today) | Yes | Yes: the same results, errors and messages, but for a subclass's own `initialize` (below) |
 | `GPU.init`, `GPU.fftfreq` | Yes | Yes |
-| Integers past 64 bits, such as `2**64` | Yes, with mruby-bigint (the default gembox) | Yes, but no Range can end at one: Spinel refuses to build it |
+| Integers past 64 bits, such as `2**64` | Yes, with mruby-bigint (the default gembox) | Yes, but no Range can end at one: Spinel refuses to build it. A method given one may not be found at some other calls ([test/spinel](test/spinel/README.md#rules-for-the-programs)) |
 | `#save_npy`, `GPU::NArray.load_npy`, `GPU::NpyError` | Yes | Not yet |
 | Arrays of the buffers that another gem's core makes | The runtime's C API, `gpu_rt_buffer_wrap` | `GPU::NArray.wrap(klass, handle)`, `#handle`, and the core's functions in `GPU::NANative` |
+
+In mruby, `new` is a method of `GPU::NArray` written in C: it makes the array and never
+calls `initialize`. In Spinel, `new` is Ruby's own, which calls it. So a subclass that
+defines `initialize` runs it in the Spinel form only, and mruby reads the arguments of
+its `new` as a shape. A subclass that should behave the same in both forms defines no
+`initialize`. Two edges differ too: mruby-bigint keeps `-(2**63)`, made from `2**63`, a
+big Integer, which `#head`, `#magnitude`, `#power_spectrum` and `fftfreq` refuse with
+RangeError, where Spinel takes it; and a Range with ends of two classes, such as `0.."1"`,
+raises a different error in each, from Ruby itself. An array from `dup`, `clone` or
+`allocate` has no buffer in either form, and raises TypeError at its first use.
 
 The two bindings give the same answers because the core decides everything but the Ruby
 objects: the operations, their checks and their messages are the core's. What each
@@ -536,7 +546,7 @@ and the GC must not free a buffer that the call is using.
 with the output it must print. CI runs them on lavapipe, x86-64 and arm64, with Spinel
 built at a pinned commit (`SPINEL_COMMIT`), and once more with the runtime's stress
 switch, `GPU_CORE_GC_STRESS=1`. Seven of the eight use only what both forms have, and run
-under mruby too, where they must print the same bytes.
+under mruby too, with and without the switch, where they must print the same bytes.
 
 ## How it works
 

@@ -9,11 +9,11 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 | `arrays_test.rb` | `new`, `zeros`, `ones`, `seq`, `fill`, `cast` from Arrays and from arrays, `[]`, `head`, `to_a`, `inspect`, empty arrays, and a subclass that keeps its class | Yes |
 | `arithmetic_test.rb` | `+ - * /` between arrays and with numbers, broadcasting, wrapping around, `-@`, the dtype and the class of each result, `sum` and `mean` | Yes |
 | `slicing_test.rb` | `[]` with Integers, Ranges and `true`, in up to four dimensions, and `reshape` | Yes |
-| `errors_test.rb` | Every error that the bindings raise, and those of the core that they pass on: class and message | Yes |
+| `errors_test.rb` | Every error that the bindings raise, and those of the core that they pass on: class and message. Arrays without a buffer (`dup`, `clone`, `allocate`), and arguments read as mruby reads an Integer or a Float | Yes |
 | `spectra_test.rb` | `GPU::SComplex`, `rfft`, `fft2`, `ifft2`, `real`, `magnitude`, `power_spectrum`, `fftfreq` | Yes |
 | `memory_test.rb` | 2,000 rounds of temporaries with a collection every 64 arrays, chains of temporaries through the transforms, every result checked | Yes |
 | `big_integers_test.rb` | Integers past 64 bits: they wrap around, are a float32 in an `SFloat`, and are out of range as a scalar, an extent and an index | Yes |
-| `binding_test.rb` | What only the binding for Spinel has: `GPU::NANative`, `GPU::NArray.wrap`, `#handle`, and the finalizer that `#adopt` sets | No |
+| `binding_test.rb` | What only the binding for Spinel has: `GPU::NANative`, `GPU::NArray.wrap`, `#handle`, the finalizer that `#adopt` sets, and `#adopt` refusing an array that has a buffer | No |
 
 This directory is a spin application, because `spin test` runs the programs
 in `test/` of the directory it runs in. Its `spin.toml` names the repository
@@ -86,7 +86,10 @@ done
 ```
 
 CI does this in this gem's own suite (`TWIN_TESTS`), with mruby 3.4.0 and
-4.0.0, and fails if mruby ends a program with a status other than 0.
+4.0.0, and once more with `GPU_CORE_GC_STRESS=1`. It fails if mruby ends a
+program with a status other than 0. A program cannot skip itself under mruby,
+whose default gembox has no `exit`: with the switch it prints its
+`.expected` there too.
 
 ## Without spin, on a machine without Spinel
 
@@ -128,5 +131,20 @@ Git ignores `bin/`, `build/` and `.cache/` here. Never commit a pack.
   today.
 - Make no Range that the two forms treat apart. Spinel refuses to build a
   Range with a bound past 64 bits. A Range with ends of two classes, such as
-  `0.."1"`, raises an ArgumentError in mruby when it is made, and a TypeError
-  in Spinel when the binding reads it.
+  `0.."1"`, raises when it is made, before the binding sees it, and not
+  alike: mruby raises `ArgumentError: bad value for range`, Spinel its own
+  `TypeError: no implicit conversion of String into Integer`. The binding's
+  TypeError for a Range index whose ends are not Integers comes with ends of
+  one class, such as `0.5..1.5`, and is the same in both.
+- A subclass of the array classes defines no `initialize`. In mruby, `new` is
+  a method of `GPU::NArray` written in C, which never calls `initialize`; in
+  Spinel, `new` is Ruby's, which calls it. A subclass's own `initialize` would
+  run in Spinel only. `arrays_test.rb`'s `Pixels` defines none.
+- Give no method only Integers and Integers past 64 bits across a program, if
+  the program also calls it on the result of an operation, such as
+  `fft2.power_spectrum(4)`. Spinel then types the parameter as a big Integer.
+  A result of an operation may be one of several classes for Spinel, and at
+  such a call Spinel finds no method for an Integer argument: NoMethodError.
+  A call with nil or a Float as well keeps the parameter boxed, as
+  `errors_test.rb` does for `power_spectrum`. This is Spinel's (at
+  `SPINEL_COMMIT`), not the binding's.
