@@ -20,5 +20,7 @@ true
 GPU::ShapeError: a shape has 1 to 4 dimensions, got 5
 GPU::ShapeError: cannot reshape an array of shape [2, 3] (6 elements) into [7]
 ArgumentError: negative array size
+TypeError: a GPU::SComplex cannot be reshaped yet
+TypeError: a GPU::SComplex cannot be sliced yet; use #real or #to_a
 == the finalizer of adopt releases the buffer
 arrays alive after 100 were dropped, beyond those before: 0

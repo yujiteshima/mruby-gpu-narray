@@ -54,6 +54,8 @@ puts "== a failure of the core, raised by wrap"
 puts error_of { GPU::NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_create(0, 5, [1, 1, 1, 1, 1])) }
 puts error_of { GPU::NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_reshape(a.handle, 1, [7])) }
 puts error_of { GPU::NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_create_complex(1, [-1])) }
+puts error_of { GPU::NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_reshape(c.handle, 1, [16])) }
+puts error_of { GPU::NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_slice(c.handle, 2, [1, 0], [0, 0], [0, 0])) }
 
 puts "== the finalizer of adopt releases the buffer"
 GC.start

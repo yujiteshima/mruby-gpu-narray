@@ -36,6 +36,10 @@ show GPU::Int32.new(3).seq(2147483646).to_a
 show GPU::Int32.new(4).seq(1.5, 2).to_a
 show GPU::Int32.new(4).seq(0, 0.5).to_a
 show GPU::SFloat.new(4).seq(3).cast_to(GPU::Int32).to_a
+# start + step * i in double, a multiply and then an add in both forms: a
+# fused multiply-add would give [0, 0, 0, 1], and 2**-55 for the last element.
+show GPU::Int32.new(4).seq(1.0 / 10, 3.0 / 10).to_a
+show GPU::SFloat.new(12).seq(11.0 / 10, -1.0 / 10).to_a.last == 0.0
 show GPU::UInt8.new(3).fill(7).to_a
 show GPU::UInt8.new(3).fill(300).to_a
 show GPU::UInt8.new(3).fill(-1).to_a
