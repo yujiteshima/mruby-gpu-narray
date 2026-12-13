@@ -14,8 +14,8 @@ tags
 .DS_Store
 Thumbs.db
 
-# The NumPy environment of tools/fft_reference.py, tools/complex_reference.py
-# and tools/npy_fixtures.py
+# The NumPy environment of tools/fft_reference.py, tools/complex_reference.py,
+# tools/reduce_reference.py and tools/npy_fixtures.py
 tools/.venv/
 
 # Written by the .npy tests, and deleted when they finish

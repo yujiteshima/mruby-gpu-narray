@@ -1,8 +1,10 @@
 # mruby-gpu-narray -- known-value tests (no CPU-backend parity; Vulkan only).
 # The first part is the one-dimensional float32 suite; the dtypes, shapes,
 # reshape, slicing, broadcasting and cast are tested from "dtype classes" on,
-# complex arrays, fft2, ifft2 and fftfreq from "complex arrays" on, and
-# save_npy and load_npy from ".npy files" on. Run it from the gem's root: the
+# complex arrays, fft2, ifft2 and fftfreq from "complex arrays" on, the
+# reductions along an axis, argmax, argmin and unravel_index from
+# "reductions along an axis" on, and save_npy and load_npy from ".npy files"
+# on. Run it from the gem's root: the
 # NumPy references are read from test/fixtures/, and the .npy tests write
 # test/tmp_written.npy and delete it.
 # Run: mruby test/narray_test.rb
@@ -1031,6 +1033,8 @@ if Object.const_defined?(:File) && File.exist?(cfix)
       worst = (0...flat.size).map { |i| (flat[i] - wflat[i]).abs }.max
       assert_true("#{name}: ifft2(F * conj(G) / abs(F * conj(G))).real matches NumPy", worst <= 1e-4, "largest difference #{worst}")
       assert_eq("#{name}: its peak is where NumPy's argmax is", c["peak"][2], flat.index(flat.max))
+      assert_eq("#{name}: argmax finds it, and unravel_index its row and column",
+                [c["peak"][2], [c["peak"][2] / 16, c["peak"][2] % 16]], [r.argmax, GPU.unravel_index(r.argmax, r.shape)])
       next
     end
     got = case c["op"]
@@ -1394,6 +1398,280 @@ end
 assert_raise("Int32 + 2**40 -> RangeError", RangeError) { GPU::Int32[1] + 2**40 }
 assert_ints("Int32.cast([2**40 + 3]) wraps", [3], GPU::Int32.cast([2**40 + 3]).to_a)
 assert_eq("SFloat + 2**40", [2.0**40], (GPU::SFloat[0.0] + 2**40).to_a)
+
+# ---- reductions along an axis, argmax, argmin and unravel_index ----
+#
+# test/fixtures/reduce_numpy.txt holds cases from tools/reduce_reference.py:
+# NumPy's sum, mean, max, min, argmax and argmin of the same arrays, along an
+# axis and over every element, as the gem gives them (an integer sum along an
+# axis as its low 32 bits, an Int32: see the tool). Where a case gives a
+# scale, a result may differ from NumPy's by REDUCE_TOL times it: the sum of
+# the magnitudes of the elements reduced (for a mean, over their count). The
+# gem adds float32 in another order than NumPy: an invocation adds up to 1024
+# elements one after another, and a pass adds the partials of the last. Where
+# a case gives none, the result must be NumPy's to the bit, NaN, infinities
+# and the signs of zeros included.
+REDUCE_TOL = 1e-5
+REDUCE_CLASSES = { "f32" => GPU::SFloat, "u8" => GPU::UInt8, "u16" => GPU::UInt16, "i32" => GPU::Int32 }
+
+# [arrays, cases]: arrays name => [kind, shape, flat values or [:fill, v]],
+# cases [{ "array", "op", "axis", and "out", "scale" or "error" }].
+def read_reduce_fixture(path)
+  arrays = {}
+  cases = []
+  File.read(path).each_line do |l|
+    w = l.split(" ")
+    next if w.empty? || w[0] == "#"
+    case w[0]
+    when "array"
+      ints = w[2] != "f32"
+      conv = lambda { |v| ints ? v.to_i : fixture_number(v) }
+      flat = w[4] == "fill" ? [:fill, conv.call(w[5])] : w[4..-1].map { |v| conv.call(v) }
+      arrays[w[1]] = [w[2], w[3].split("x").map { |d| d.to_i }, flat]
+    when "case"
+      cases << { "array" => w[1], "op" => w[2], "axis" => (w[3] == "all" ? nil : w[3].to_i) }
+    when "out"
+      cases[-1]["out"] = [w[1], w[2] == "scalar" ? nil : w[2].split("x").map { |d| d.to_i }, w[3..-1]]
+    when "scale"
+      cases[-1]["scale"] = w[1..-1].map { |v| fixture_number(v) }
+    when "error"
+      cases[-1]["error"] = w[1]
+    end
+  end
+  [arrays, cases]
+end
+
+def reduce_input(entry)
+  kind, shape, flat = entry
+  klass = REDUCE_CLASSES[kind]
+  return klass.new(*shape).fill(flat[1]) if flat[0] == :fill
+  return klass.new(*shape) if flat.empty?
+  klass.cast(flat).reshape(*shape)
+end
+
+# The result of `op` along `axis` (nil: over every element), or the error.
+def reduced(a, op, axis)
+  axis.nil? ? a.send(op) : a.send(op, axis: axis)
+rescue StandardError => e
+  e
+end
+
+rfix = "test/fixtures/reduce_numpy.txt"
+if Object.const_defined?(:File) && File.exist?(rfix)
+  rarrays, rcases = read_reduce_fixture(rfix)
+  rinputs = {}
+  rcases.each do |c|
+    a = (rinputs[c["array"]] ||= reduce_input(rarrays[c["array"]]))
+    op = c["op"]
+    label = "#{c["array"]}.#{op}#{c["axis"].nil? ? "" : "(axis: #{c["axis"]})"}"
+    got = reduced(a, op, c["axis"])
+    if c["error"]
+      want = c["error"] == "IndexError" ? IndexError : GPU::ShapeError
+      assert_true("#{label} raises #{want}, as NumPy raises", got.is_a?(want), got.inspect)
+      next
+    end
+    cls, shape, text = c["out"]
+    if shape.nil?
+      want_class = cls == "Float" ? Float : Integer
+      assert_true("#{label} is a #{cls}, as NumPy gives a scalar", got.is_a?(want_class), got.inspect)
+      next unless got.is_a?(want_class)
+      g = [got]
+    else
+      want_class = GPU.const_get(cls)
+      assert_true("#{label}: a #{want_class} of shape #{shape.inspect}",
+                  got.class == want_class && got.shape == shape, got.inspect)
+      next unless got.class == want_class && got.shape == shape
+      g = got.to_a.flatten
+    end
+    if cls == "Integer" || (cls != "SFloat" && cls != "Float")
+      assert_ints("#{label} matches NumPy", text.map { |v| v.to_i }, g)
+    elsif c["scale"]
+      want = text.map { |v| fixture_number(v) }
+      worst = 0.0
+      bad = nil
+      g.each_index do |i|
+        if !want[i].finite? || !c["scale"][i].finite? || c["scale"][i] == 0
+          # NaN, an infinity, or a sum of zeros: the sign of a zero too.
+          bad = i unless exact_key(g[i]) == exact_key(want[i])
+          next
+        end
+        e = (g[i] - want[i]).abs
+        tol = REDUCE_TOL * c["scale"][i]
+        bad = i if e > tol || g[i].nan?
+        worst = e / c["scale"][i] if c["scale"][i] > 0 && e / c["scale"][i] > worst
+      end
+      assert_true("#{label} matches NumPy", g.size == want.size && bad.nil?,
+                  bad ? "element #{bad}: #{g[bad]}, NumPy #{want[bad]}" : "error #{worst} of the scale")
+    else
+      # The text read as float32, as in the complex tests above.
+      want32 = GPU::SFloat.cast(text.map { |v| fixture_number(v) }).to_a
+      assert_eq("#{label} matches NumPy to the bit", want32.map { |v| exact_key(v) }, g.map { |v| exact_key(v) })
+    end
+  end
+else
+  puts "SKIP the NumPy comparison of reductions: #{rfix} cannot be read (run from the gem's root, with mruby-io)"
+end
+
+# A frame of Example 3's size, reduced in several passes: along axis 1, nine
+# chunks of 72 elements for each row and then their partials; over every
+# element, three passes. The values are known: r * 640 + c.
+frame = GPU::SFloat.new(480, 640).seq
+assert_eq("argmax of a 480 x 640 frame", 307199, frame.argmax)
+assert_eq("argmin of it", 0, frame.argmin)
+assert_eq("max and min of it", [307199.0, 0.0], [frame.max, frame.min])
+assert_ints("argmax(axis: 0) of it", [479] * 640, frame.argmax(axis: 0).to_a)
+assert_ints("argmin(axis: 1) of it", [0] * 480, frame.argmin(axis: 1).to_a)
+assert_eq("max(axis: 0) of it", (0...640).map { |c| 479.0 * 640 + c }, frame.max(axis: 0).to_a)
+assert_eq("min(axis: 1) of it", (0...480).map { |r| r * 640.0 }, frame.min(axis: 1).to_a)
+row_sums = frame.sum(axis: 1)
+assert_eq("sum(axis: 1) of it: an SFloat of shape [480]", [GPU::SFloat, [480]], [row_sums.class, row_sums.shape])
+want_rows = (0...480).map { |r| 640.0 * 640 * r + 204480 }
+worst = (0...480).map { |r| (row_sums.to_a[r] - want_rows[r]).abs / want_rows[r] }.max
+assert_true("sum(axis: 1) of it, within float32's rounding", worst <= REDUCE_TOL, "relative error #{worst}")
+col_means = frame.mean(axis: 0).to_a
+worst = (0...640).map { |c| (col_means[c] - (153280.0 + c)).abs / (153280.0 + c) }.max
+assert_true("mean(axis: 0) of it", worst <= REDUCE_TOL, "relative error #{worst}")
+assert_near("mean of it, over every element", 153599.5, frame.mean, 1e-6)
+
+# One peak, found in every pass: -(i - k)**2 over the frame.
+peak_at = 200_001
+d = frame - peak_at
+bump = -(d * d)
+assert_eq("argmax finds a peak at 200001", peak_at, bump.argmax)
+assert_eq("unravel_index of it is its row and column", [312, 321], GPU.unravel_index(bump.argmax, bump.shape))
+# Each row's peak is the column nearest 200001 - 640 r; each column's, the
+# row nearest (200001 - c) / 640, the first of two as near (column 1).
+want_cols = (0...480).map { |r| [[peak_at - 640 * r, 0].max, 639].min }
+want_rows = (0...640).map do |c|
+  best = 0
+  (1...480).each { |r| best = r if (640 * r + c - peak_at).abs < (640 * best + c - peak_at).abs }
+  best
+end
+assert_ints("argmax(axis: 1) of it", want_cols, bump.argmax(axis: 1).to_a)
+assert_ints("argmax(axis: 0) of it, the first of two as near", want_rows, bump.argmax(axis: 0).to_a)
+
+# One NaN, at 250000: argmax, argmin, max and min find it in every pass.
+nan_rows = Array.new(480) { Array.new(640, 1.0) }   # nested: an mruby Array holds at most 131072
+nan_rows[390][400] = NAN                              # 390 * 640 + 400 = 250000
+nan_frame = GPU::SFloat.cast(nan_rows)
+assert_eq("argmax and argmin find a NaN at 250000", [250_000, 250_000], [nan_frame.argmax, nan_frame.argmin])
+assert_true("max and min of it are NaN", nan_frame.max.nan? && nan_frame.min.nan?)
+nan_rows = nan_frame.argmax(axis: 1).to_a
+assert_ints("argmax(axis: 1) of it: the NaN in row 390, else the first of equals",
+            (0...480).map { |r| r == 390 ? 400 : 0 }, nan_rows)
+
+# Integers, exact in every pass.
+iframe = GPU::Int32.new(480, 640).seq
+assert_ints("Int32 sum(axis: 0) of a frame", (0...640).map { |c| 73574400 + 480 * c }, iframe.sum(axis: 0).to_a)
+assert_ints("Int32 sum of it", 307199 * 307200 / 2, iframe.sum)
+assert_ints("Int32 max(axis: 1) of it", (0...480).map { |r| 640 * r + 639 }, iframe.max(axis: 1).to_a)
+u8frame = GPU::UInt8.new(480, 640).seq
+want_means = (0...480).map { |r| (0...640).map { |c| (640 * r + c) % 256 }.sum / 640.0 }
+got_means = u8frame.mean(axis: 1).to_a
+worst = (0...480).map { |r| (got_means[r] - want_means[r]).abs / want_means[r] }.max
+assert_true("UInt8 mean(axis: 1) of a frame", worst <= 3e-7, "relative error #{worst}")
+assert_eq("UInt8 max(axis: 0) of it keeps UInt8", [GPU::UInt8, 255], [u8frame.max(axis: 0).class, u8frame.max(axis: 0).to_a.max])
+
+# Where the outputs alone fill the GPU, a long axis still takes two passes,
+# so that no invocation adds more than 1024 float32 one after another.
+tall = GPU::UInt8.new(1100, 4096).fill(3)
+tall_sum = tall.sum(axis: 0).to_a
+assert_true("sum(axis: 0) of 1100 x 4096", tall_sum.size == 4096 && tall_sum.uniq == [3300], tall_sum.uniq.inspect)
+# The mean is the sum times 1 / 1100 as a float32, within an ulp of 3.0.
+tall_mean = tall.mean(axis: 0).to_a
+assert_true("mean(axis: 0) of it", tall_mean.all? { |v| (v - 3.0).abs <= 3.0 * 2.4e-7 }, tall_mean.uniq.inspect)
+
+# Result classes, and an axis of a one-dimensional array.
+u8 = GPU::UInt8[[1, 9], [7, 3]]
+assert_eq("UInt8 max(axis: 0) is a UInt8", [GPU::UInt8, [7, 9]], [u8.max(axis: 0).class, u8.max(axis: 0).to_a])
+assert_eq("UInt8 sum(axis: 1) is an Int32", [GPU::Int32, [10, 10]], [u8.sum(axis: 1).class, u8.sum(axis: 1).to_a])
+assert_eq("UInt8 mean(axis: 0) is an SFloat", [GPU::SFloat, [4.0, 6.0]], [u8.mean(axis: 0).class, u8.mean(axis: 0).to_a])
+assert_eq("UInt8 argmin(axis: 1) is an Int32", [GPU::Int32, [0, 1]], [u8.argmin(axis: 1).class, u8.argmin(axis: 1).to_a])
+assert_eq("argmax(axis: 0) of a one-dimensional array is an Integer", 1, GPU::SFloat[1, 5, 2].argmax(axis: 0))
+assert_eq("max(axis: -1) of it is a Float", 5.0, GPU::SFloat[1, 5, 2].max(axis: -1))
+assert_eq("sum(axis: nil) is the sum of every element", 8.0, GPU::SFloat[1, 5, 2].sum(axis: nil))
+assert_eq("a reduction keeps no dimension of length 1", [3], GPU::SFloat.new(1, 3).seq.sum(axis: 0).shape)
+sub = GPU::SFloat.new(4, 6).seq[1..2, 2..4]   # [[8, 9, 10], [14, 15, 16]]
+assert_eq("the reductions of a slice", [5, [22.0, 24.0, 26.0], [2, 2], [1, 1, 1]],
+          [sub.argmax, sub.sum(axis: 0).to_a, sub.argmax(axis: 1).to_a, sub.argmax(axis: 0).to_a])
+
+# Errors, and their messages.
+def message_of
+  yield
+  "nothing raised"
+rescue StandardError => e
+  "#{e.class}: #{e.message}"
+end
+m2 = GPU::SFloat.new(2, 3)
+assert_eq("an axis out of bounds -> IndexError",
+          "IndexError: axis 2 is out of bounds for an array of 2 dimensions", message_of { m2.sum(axis: 2) })
+assert_eq("a negative axis out of bounds -> IndexError",
+          "IndexError: axis -3 is out of bounds for an array of 2 dimensions", message_of { m2.argmax(axis: -3) })
+assert_eq("an axis of a one-dimensional array out of bounds",
+          "IndexError: axis 1 is out of bounds for an array of 1 dimension", message_of { GPU::SFloat[1].max(axis: 1) })
+assert_eq("a Float axis -> TypeError", "TypeError: axis must be an Integer or nil, got Float",
+          message_of { m2.mean(axis: 1.0) })
+assert_raise("an axis given without its keyword -> ArgumentError", ArgumentError) { m2.min(1) }
+assert_raise("an unknown keyword -> ArgumentError", ArgumentError) { m2.max(axes: 0) }
+assert_eq("max along an empty axis -> GPU::ShapeError",
+          "GPU::ShapeError: max needs an element along axis 1, and shape [3, 0] has none",
+          message_of { GPU::SFloat.new(3, 0).max(axis: 1) })
+assert_eq("argmax of an empty array -> GPU::ShapeError",
+          "GPU::ShapeError: argmax needs an element, and shape [0] has none",
+          message_of { GPU::UInt8.new(0).argmax })
+assert_eq("sum and mean along an empty axis: 0 and NaN", [[0.0, 0.0, 0.0], 3],
+          [GPU::SFloat.new(3, 0).sum(axis: 1).to_a, GPU::SFloat.new(3, 0).mean(axis: 1).to_a.count { |v| v.nan? }])
+assert_eq("argmax of a complex array -> NoMethodError, pointing at real, imag and abs",
+          "NoMethodError: GPU::SComplex#argmax is not defined yet; use #real, #imag or #abs",
+          message_of { GPU::SComplex.cast([[1, 2], [3, 4]]).argmax })
+if big.is_a?(Integer) && big > 2**62
+  assert_raise("a big Integer axis -> IndexError", IndexError) { m2.sum(axis: big) }
+end
+
+# unravel_index, as NumPy's: a flat index into the index along each
+# dimension, for one index or an Array of them, nested or not.
+assert_eq("unravel_index(22, [7, 6])", [3, 4], GPU.unravel_index(22, [7, 6]))
+assert_eq("unravel_index of an Array of indices", [[3, 6, 6], [4, 5, 1]], GPU.unravel_index([22, 41, 37], [7, 6]))
+assert_eq("unravel_index of nested Arrays", [[[3, 6], [6, 0]], [[4, 5], [1, 0]]],
+          GPU.unravel_index([[22, 41], [37, 0]], [7, 6]))
+assert_eq("unravel_index of an empty Array", [[], []], GPU.unravel_index([], [7, 6]))
+assert_eq("unravel_index with an Integer for the shape", [5], GPU.unravel_index(5, 6))
+assert_eq("unravel_index into the shape []", [], GPU.unravel_index(0, []))
+assert_eq("unravel_index into three dimensions", [1, 2, 3], GPU.unravel_index(1 * 20 + 2 * 5 + 3, [2, 4, 5]))
+assert_eq("unravel_index of the last element", [1, 3, 4], GPU.unravel_index(39, [2, 4, 5]))
+assert_eq("an index past the end -> IndexError",
+          "IndexError: index 6 is out of bounds for an array of size 6", message_of { GPU.unravel_index(6, [2, 3]) })
+assert_eq("a negative index -> IndexError",
+          "IndexError: index -1 is out of bounds for an array of size 6", message_of { GPU.unravel_index(-1, [2, 3]) })
+assert_raise("an index into an empty shape -> IndexError", IndexError) { GPU.unravel_index(0, [2, 0]) }
+assert_raise("a Float index -> TypeError", TypeError) { GPU.unravel_index(1.0, [2, 3]) }
+assert_raise("a negative extent -> ArgumentError", ArgumentError) { GPU.unravel_index(1, [2, -3]) }
+assert_raise("a Float extent -> TypeError", TypeError) { GPU.unravel_index(1, [2, 3.0]) }
+assert_raise("a shape of more than 2**63 - 1 elements -> ArgumentError", ArgumentError) do
+  GPU.unravel_index(1, [2**31, 2**31, 2**31])
+end
+assert_raise("unravel_index with one argument -> ArgumentError", ArgumentError) { GPU.unravel_index(1) }
+
+# The dispatches: one pass along a short axis, three over every element of a
+# frame; each labelled with its reduction.
+if GPU.respond_to?(:profile)
+  labels = lambda { |&blk| GPU.profile(&blk).dispatches.map { |d| d[:label] } }
+  assert_eq("argmax(axis: 0) of a frame: two passes", ["argmax"] * 2, labels.call { frame.argmax(axis: 0) })
+  short = GPU::SFloat.new(4, 8).seq
+  assert_eq("sum(axis: 1) of [4, 8]: one pass", ["sum"], labels.call { short.sum(axis: 1) })
+  assert_eq("argmax of a frame: three passes", ["argmax"] * 3, labels.call { frame.argmax })
+  one_d = GPU::SFloat[1, 5, 2]
+  assert_eq("max(axis: 0) of a one-dimensional array: one pass, as max", ["max"], labels.call { one_d.max(axis: 0) })
+  assert_eq("UInt8 max(axis: 0): two passes, and the Int32 words into UInt8", ["max"] * 3,
+            labels.call { u8frame.max(axis: 0) })
+end
+
+# A reduction along an axis is recorded, not submitted: it is an array, read
+# when it is read.
+GPU.sync
+lazy = frame.mean(axis: 1)
+assert_true("mean(axis: 1) is recorded, not submitted", GPU.pending > 0, "pending = #{GPU.pending}")
+assert_near("and reads back", 319.5, lazy.to_a[0], 1e-3)
 
 # ---- .npy files ----
 #

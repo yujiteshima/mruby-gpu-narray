@@ -2,8 +2,8 @@
 #
 # The heavy lifting (allocation, transfer, arithmetic, reduction, cast,
 # reshape, slicing) is in C. Here we add the conveniences that are easier and
-# clearer to express in Ruby: mean, a Numo-like #inspect, and the
-# zeros/ones/[] constructors.
+# clearer to express in Ruby: a Numo-like #inspect, and the zeros/ones/[]
+# constructors.
 #
 # These classes are first defined in C (src/gpu_narray.c); the definitions
 # below reopen them.
@@ -28,11 +28,6 @@ module GPU
     # a.cast_to(GPU::SFloat) == GPU::SFloat.cast(a), as in Numo.
     def cast_to(klass)
       klass.cast(self)
-    end
-
-    # A Float for every dtype.
-    def mean
-      sum.to_f / size
     end
 
     # Numo-like preview. One dimension:
@@ -130,14 +125,36 @@ module GPU
     # inherited reductions are withdrawn rather than left to mislead.
     # NoMethodError (not NotImplementedError) so that an ordinary
     # `rescue => e` catches it -- NotImplementedError is a ScriptError.
-    def sum
+    def sum(axis: nil)
       raise NoMethodError,
             "#{self.class}#sum is not defined yet; use #real, #imag or #abs"
     end
 
-    def mean
+    def mean(axis: nil)
       raise NoMethodError,
             "#{self.class}#mean is not defined yet; use #real, #imag or #abs"
+    end
+
+    # NumPy orders complex numbers by their real parts, then their imaginary
+    # parts. Not written yet.
+    def max(axis: nil)
+      raise NoMethodError,
+            "#{self.class}#max is not defined yet; use #real, #imag or #abs"
+    end
+
+    def min(axis: nil)
+      raise NoMethodError,
+            "#{self.class}#min is not defined yet; use #real, #imag or #abs"
+    end
+
+    def argmax(axis: nil)
+      raise NoMethodError,
+            "#{self.class}#argmax is not defined yet; use #real, #imag or #abs"
+    end
+
+    def argmin(axis: nil)
+      raise NoMethodError,
+            "#{self.class}#argmin is not defined yet; use #real, #imag or #abs"
     end
 
     # Not written for complex arrays yet: the inherited ones would treat the

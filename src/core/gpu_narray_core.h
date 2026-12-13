@@ -54,9 +54,11 @@ extern "C" {
  *
  *   0.1  the first
  *   0.2  complex arithmetic: every operation between complex arrays, real
- *        arrays and numbers; gpu_na_conj, gpu_na_imag, gpu_na_abs */
+ *        arrays and numbers; gpu_na_conj, gpu_na_imag, gpu_na_abs
+ *   0.3  reductions along an axis and argmax, argmin: gpu_na_reduce,
+ *        gpu_na_reduce_all; gpu_na_unravel_index */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 2
+#define GPU_NA_API_VERSION_MINOR 3
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -261,6 +263,54 @@ long gpu_na_sum_float(gpu_core_buffer *a, double *out);
 /* The exact sum of every element of an integer array, 0 for an empty one.
  * 0 or -1 (GPU_CORE_ARGUMENT for float32). */
 long gpu_na_sum_int(gpu_core_buffer *a, int64_t *out);
+
+/* The reductions of gpu_na_reduce and gpu_na_reduce_all, with NumPy's
+ * results (shader/reduce.comp has the details):
+ *
+ *   sum     float32 sums in float32; integer sums wrap around in Int32
+ *           (NumPy: int64 or uint64, so the result is its low 32 bits)
+ *   mean    the sum times the reciprocal of the count, rounded to float32;
+ *           a float32 for every dtype (NumPy: float64 for integers), from
+ *           an exact sum for integers. NaN for no element.
+ *   max     the largest element in the array's dtype; NaN if there is a NaN.
+ *   min     max of -0.0 and +0.0 is +0.0, min is -0.0, in either order.
+ *   argmax  the index of the first largest (smallest) element, or of the
+ *   argmin  first NaN if there is one; -0.0 and +0.0 are equal there. Int32
+ *           indices (NumPy: int64).
+ *
+ * max, min, argmax and argmin of no element are GPU_CORE_SHAPE (NumPy's
+ * ValueError); sum is 0 and mean NaN. A complex array is GPU_CORE_TYPE. */
+enum {
+  GPU_NA_REDUCE_SUM = 0, GPU_NA_REDUCE_MEAN, GPU_NA_REDUCE_MAX, GPU_NA_REDUCE_MIN,
+  GPU_NA_REDUCE_ARGMAX, GPU_NA_REDUCE_ARGMIN
+};
+
+/* Along `axis`, which counts from the end when negative: a new array of a's
+ * shape without that axis (GPU_CORE_INDEX for an axis out of bounds). A
+ * one-dimensional `a` gives shape [1], where NumPy gives a scalar: a binding
+ * calls gpu_na_reduce_all for that. One to a few dispatches, labelled with
+ * the reduction's name; max and min of UInt8 and UInt16 add a copy into the
+ * dtype. Nothing waits. */
+gpu_core_buffer *gpu_na_reduce(gpu_core_buffer *a, long op, long axis);
+
+/* Over every element. An integer result (argmax and argmin; sum, max and min
+ * of an integer array) goes to *iout and the call returns 1; a float (sum,
+ * max and min of float32; every mean) goes to *fout and it returns 0. -1 on
+ * failure. sum and mean of every element are gpu_na_sum_float's or
+ * gpu_na_sum_int's sum (added in double precision, or exactly), and that
+ * sum divided by the count in double precision. Waits for the batch. */
+long gpu_na_reduce_all(gpu_core_buffer *a, long op, double *fout, int64_t *iout);
+
+/* The most extents gpu_na_unravel_index takes, as NumPy 2. */
+#define GPU_NA_UNRAVEL_MAX_DIMS 64
+
+/* The position of element `index` of an array of shape `shape` (`n`
+ * extents, row-major), as numpy.unravel_index(index, shape): out[0] to
+ * out[n - 1]. 0 or -1: GPU_CORE_INDEX for an index outside 0 .. size - 1, a
+ * negative one included (NumPy: ValueError), and GPU_CORE_ARGUMENT for more
+ * than GPU_NA_UNRAVEL_MAX_DIMS extents, a negative extent, or a size past
+ * 2**63 - 1. No extent (n 0) has one position, index 0. Needs no device. */
+long gpu_na_unravel_index(int64_t index, long n, const int64_t *shape, int64_t *out);
 
 /* ---- Spectra ----
  *

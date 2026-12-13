@@ -5,6 +5,8 @@
  *                            arithmetic, copies, sums
  *   gpu_narray_complex.c     complex arithmetic, conj and abs
  *   gpu_narray_fft.c         the transforms, real, imag, magnitude, fftfreq
+ *   gpu_narray_reduce.c      reductions along an axis, argmax, argmin,
+ *                            unravel_index
  *   gpu_narray_pipelines.c   the built-in pipelines and the element-wise ones
  */
 #ifndef GPU_NARRAY_CORE_INTERNAL_H
@@ -26,8 +28,10 @@
  * them (shader/complex.comp): the complex arithmetic that the float32
  * buffers of complex arrays do not give as they are, and conj and abs, with
  * the same three buffers, specialization constants and push constants.
+ * PIPE_REDUCE (shader/reduce.comp) is made the same way, with two buffers
+ * (the input and the output) and push constants of its own (ReducePush).
  *
- * These five are not pipelines themselves but the modules that the
+ * These six are not pipelines themselves but the modules that the
  * element-wise pipelines are made from, one per ElementwiseVariant in use
  * (na_dispatch_elementwise). na_pipelines_init does not create them, and
  * na_dispatch does not take them.
@@ -42,6 +46,7 @@ typedef enum {
   PIPE_ELEMENTWISE_U16,                        /* 3: writes packed uint16 */
   PIPE_ELEMENTWISE_I32,                        /* 3: writes int32 */
   PIPE_COMPLEX,                                /* 3: complex arithmetic, conj, abs */
+  PIPE_REDUCE,                                 /* 2: sum, mean, max, min, argmax, argmin along an axis */
   PIPE_SUM,                                    /* 2: float partial sums   */
   PIPE_SUM_INT,                                /* 2: 64-bit integer partial sums */
   PIPE_FFT_BITREV,                             /* 2: real or complex -> bit-reversed complex */
@@ -51,15 +56,16 @@ typedef enum {
   PIPE_COUNT
 } PipeId;
 
-/* The modules come first: PIPE_ELEMENTWISE_F32 to PIPE_COMPLEX. */
-enum { PIPE_MODULE_COUNT = PIPE_COMPLEX + 1 };
+/* The modules come first: PIPE_ELEMENTWISE_F32 to PIPE_REDUCE. */
+enum { PIPE_MODULE_COUNT = PIPE_REDUCE + 1 };
 
 /* What one element-wise pipeline does. Each field but `out` is a
  * specialization constant of elementwise.comp and complex.comp, with its
  * index here as its constant_id; `out` chooses the module: the element-wise
- * build that writes that dtype, or ELEMENTWISE_OUT_COMPLEX for complex.comp.
- * The shaders test none of this while they run: see the comment at the top
- * of elementwise.comp. */
+ * build that writes that dtype, ELEMENTWISE_OUT_COMPLEX for complex.comp, or
+ * ELEMENTWISE_OUT_REDUCE for reduce.comp, whose six constants are its own
+ * (op, in, stage, split, axis, pow2: see ReducePush). The shaders test none
+ * of this while they run: see the comment at the top of elementwise.comp. */
 enum { ELEMENTWISE_OP_COPY = 4 };   /* after GPU_NA_ADD .. GPU_NA_DIV */
 enum { ELEMENTWISE_OP_CONJ = 5, ELEMENTWISE_OP_ABS = 6 };   /* complex.comp only */
 enum { ELEMENTWISE_B_NONE = 0, ELEMENTWISE_B_SCALAR, ELEMENTWISE_B_ARRAY };
@@ -67,6 +73,8 @@ enum { ELEMENTWISE_SPEC_COUNT = 6 };
 /* The module of complex.comp, as `out`; and in complex.comp, the value of
  * adtype or bdtype that stands for a complex operand. */
 enum { ELEMENTWISE_OUT_COMPLEX = PIPE_COMPLEX - PIPE_ELEMENTWISE_F32, ELEMENTWISE_DTYPE_COMPLEX = 4 };
+/* The module of reduce.comp, as `out`. */
+enum { ELEMENTWISE_OUT_REDUCE = PIPE_REDUCE - PIPE_ELEMENTWISE_F32 };
 typedef struct {
   uint32_t spec[ELEMENTWISE_SPEC_COUNT];   /* op, adtype, bdtype, bkind, rank, pow2 */
   uint32_t out;
@@ -77,6 +85,14 @@ typedef struct {
   uint32_t n, scalar, aoff, pad;
   uint32_t oshape[4], astr[4], bstr[4];
 } ElementwisePush;
+
+/* The push-constant block of reduce.comp (its comment says what a pass
+ * does): M outputs, `len` elements along the axis, one every `inner`, up to
+ * `chunk` of them for each of `total` invocations, and for mean the bits of
+ * the float 1 / (the axis's length). */
+typedef struct {
+  uint32_t m, len, inner, chunk, total, rcp, pad0, pad1;
+} ReducePush;
 
 /* Start the device if needed, then create the built-in pipelines unless
  * they exist. A shader that the driver rejects is no failure here;
@@ -98,9 +114,9 @@ long na_dispatch(PipeId pipe, const char *label, gpu_core_buffer **bufs, uint32_
                  const void *push, uint32_t push_size,
                  uint32_t group_x, uint32_t group_y, uint32_t group_z);
 
-/* Record one element-wise dispatch of three buffers. The pipeline of
- * `variant` is created the first time it is asked for, and kept until
- * na_pipelines_release. 0 or -1. */
+/* Record one element-wise dispatch of the buffers its module binds (three,
+ * or two for reduce.comp). The pipeline of `variant` is created the first
+ * time it is asked for, and kept until na_pipelines_release. 0 or -1. */
 long na_dispatch_elementwise(const ElementwiseVariant *variant, const char *label,
                              gpu_core_buffer **bufs, const void *push, uint32_t push_size,
                              uint32_t group_x);

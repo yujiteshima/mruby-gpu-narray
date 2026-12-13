@@ -599,20 +599,138 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
   return wrap(mrb, mrb_obj_class(mrb, self), gpu_na_slice(a, (long)argc, kind, begin, end));
 }
 
-/* #sum -> the sum of every element: a Float for float32, an Integer for the
- * integer dtypes (exact), or a Float when it is too large for mrb_int. */
-static mrb_value narray_sum(mrb_state *mrb, mrb_value self) {
+/* #sum, #mean, #max, #min, #argmax and #argmin, each with the keyword
+ * axis: (gpu_narray_core.h, "Reductions").
+ *
+ * Without an axis, over every element: a Float or an Integer, as
+ * gpu_na_reduce_all says. An integer sum too large for mrb_int is a Float.
+ * With an Integer axis (negative counts from the end), an array of the
+ * shape without it, but for a one-dimensional array, which gives what no
+ * axis gives, as NumPy gives a scalar there. */
+static mrb_value reduce_method(mrb_state *mrb, mrb_value self, long op) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
-  gpu_mrb_collect_for(mrb);
-  if (gpu_core_buffer_dtype(a) == GPU_CORE_DTYPE_FLOAT32) {
-    double total;
-    if (gpu_na_sum_float(a, &total) != 0) gpu_mrb_raise_last(mrb);
-    return mrb_float_value(mrb, (mrb_float)total);
+  mrb_value axis = kw_values[0];
+
+  int all = mrb_undef_p(axis) || mrb_nil_p(axis);
+  if (!all) {
+    const long ndim = gpu_core_buffer_ndim(a) - (gpu_na_is_complex(a) ? 1 : 0);
+    if (big_integer_p(mrb, axis)) {
+      mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+                 axis, (mrb_int)ndim, ndim == 1 ? "" : "s");
+    }
+    if (!mrb_integer_p(axis)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "axis must be an Integer or nil, got %C", mrb_obj_class(mrb, axis));
+    }
+    const mrb_int k = mrb_integer(axis);
+    /* A one-dimensional array along its axis gives what no axis gives; the
+     * core reports any other axis of it, before it records anything. */
+    all = ndim == 1 && (k == 0 || k == -1);
+    if (!all) {
+      gpu_mrb_collect_for(mrb);
+      gpu_core_buffer *r = gpu_na_reduce(a, op, (long)k);
+      if (!r) gpu_mrb_raise_last(mrb);
+      /* The receiver's class when the dtype stays, as for arithmetic. */
+      const long dtype = gpu_core_buffer_dtype(r);
+      struct RClass *klass = dtype == gpu_core_buffer_dtype(a) ? mrb_obj_class(mrb, self)
+                                                               : dtype_class(mrb, dtype);
+      return wrap(mrb, klass, r);
+    }
   }
-  int64_t total;
-  if (gpu_na_sum_int(a, &total) != 0) gpu_mrb_raise_last(mrb);
-  return (total >= (int64_t)MRB_INT_MIN && total <= (int64_t)MRB_INT_MAX)
-    ? mrb_int_value(mrb, (mrb_int)total) : mrb_float_value(mrb, (mrb_float)total);
+
+  gpu_mrb_collect_for(mrb);
+  double f;
+  int64_t i;
+  const long kind = gpu_na_reduce_all(a, op, &f, &i);
+  if (kind < 0) gpu_mrb_raise_last(mrb);
+  if (kind == 0) return mrb_float_value(mrb, (mrb_float)f);
+  return (i >= (int64_t)MRB_INT_MIN && i <= (int64_t)MRB_INT_MAX)
+    ? mrb_int_value(mrb, (mrb_int)i) : mrb_float_value(mrb, (mrb_float)i);
+}
+
+static mrb_value narray_sum(mrb_state *mrb, mrb_value self)    { return reduce_method(mrb, self, GPU_NA_REDUCE_SUM); }
+static mrb_value narray_mean(mrb_state *mrb, mrb_value self)   { return reduce_method(mrb, self, GPU_NA_REDUCE_MEAN); }
+static mrb_value narray_max(mrb_state *mrb, mrb_value self)    { return reduce_method(mrb, self, GPU_NA_REDUCE_MAX); }
+static mrb_value narray_min(mrb_state *mrb, mrb_value self)    { return reduce_method(mrb, self, GPU_NA_REDUCE_MIN); }
+static mrb_value narray_argmax(mrb_state *mrb, mrb_value self) { return reduce_method(mrb, self, GPU_NA_REDUCE_ARGMAX); }
+static mrb_value narray_argmin(mrb_state *mrb, mrb_value self) { return reduce_method(mrb, self, GPU_NA_REDUCE_ARGMIN); }
+
+/* The coordinates of one index, as an Array of Integers. `dims` is the
+ * shape as given, for a message. */
+static mrb_value unravel_one(mrb_state *mrb, mrb_value index, long n, const int64_t *shape,
+                             mrb_value dims) {
+  if (big_integer_p(mrb, index)) {
+    mrb_raisef(mrb, E_INDEX_ERROR, "index %v is out of bounds for an array of shape %v",
+               index, dims);
+  }
+  if (!mrb_integer_p(index)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "unravel_index needs Integer indices, got %C",
+               mrb_obj_class(mrb, index));
+  }
+  int64_t out[GPU_NA_UNRAVEL_MAX_DIMS];
+  if (gpu_na_unravel_index((int64_t)mrb_integer(index), n, shape, out) != 0) gpu_mrb_raise_last(mrb);
+  mrb_value coords = mrb_ary_new_capa(mrb, (mrb_int)n);
+  for (long d = 0; d < n; d++) mrb_ary_push(mrb, coords, mrb_int_value(mrb, (mrb_int)out[d]));
+  return coords;
+}
+
+/* unravel_index for an index or an Array of them, nested as deep as it
+ * goes: for an Array, one Array per dimension, nested as the indices are. */
+static mrb_value unravel_any(mrb_state *mrb, mrb_value indices, long n, const int64_t *shape,
+                             mrb_value dims) {
+  if (!mrb_array_p(indices)) return unravel_one(mrb, indices, n, shape, dims);
+  const mrb_int count = RARRAY_LEN(indices);
+  mrb_value per_index = mrb_ary_new_capa(mrb, count);
+  mrb_value result = mrb_ary_new_capa(mrb, (mrb_int)n);
+  /* What each step makes is held by per_index or result. */
+  const int arena = mrb_gc_arena_save(mrb);
+  for (mrb_int k = 0; k < count; k++) {
+    mrb_ary_push(mrb, per_index, unravel_any(mrb, mrb_ary_entry(indices, k), n, shape, dims));
+    mrb_gc_arena_restore(mrb, arena);
+  }
+  for (long d = 0; d < n; d++) {
+    mrb_value part = mrb_ary_new_capa(mrb, count);
+    mrb_ary_push(mrb, result, part);
+    for (mrb_int k = 0; k < count; k++) {
+      mrb_ary_push(mrb, part, mrb_ary_entry(mrb_ary_entry(per_index, k), (mrb_int)d));
+    }
+    mrb_gc_arena_restore(mrb, arena);
+  }
+  return result;
+}
+
+/* GPU.unravel_index(indices, shape) -> the coordinates of a flat index in an
+ * array of `shape` (row-major), as numpy.unravel_index: an Array of one
+ * Integer per dimension, or for an Array of indices, an Array of one Array
+ * per dimension. `shape` is an Array of Integers, or one Integer. */
+static mrb_value gpu_s_unravel_index(mrb_state *mrb, mrb_value self) {
+  mrb_value indices, shape_v;
+  mrb_get_args(mrb, "oo", &indices, &shape_v);
+  (void)self;
+  const mrb_value *dims = &shape_v;
+  mrb_int n = 1;
+  if (mrb_array_p(shape_v)) {
+    dims = RARRAY_PTR(shape_v);
+    n = RARRAY_LEN(shape_v);
+  }
+  if (n > GPU_NA_UNRAVEL_MAX_DIMS) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unravel_index takes 0 to %d extents, got %i",
+               GPU_NA_UNRAVEL_MAX_DIMS, n);
+  }
+  int64_t shape[GPU_NA_UNRAVEL_MAX_DIMS];
+  for (mrb_int d = 0; d < n; d++) {
+    if (big_integer_p(mrb, dims[d])) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "unravel_index: extent %v is too large", dims[d]);
+    }
+    if (!mrb_integer_p(dims[d])) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "an extent must be an Integer, got %C", mrb_obj_class(mrb, dims[d]));
+    }
+    shape[d] = (int64_t)mrb_integer(dims[d]);
+  }
+  return unravel_any(mrb, indices, (long)n, shape, shape_v);
 }
 
 /* =========================================================================
@@ -779,7 +897,12 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "*",       narray_mul,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "/",       narray_div,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "-@",      narray_neg,     MRB_ARGS_NONE());
-  mrb_define_method(mrb, narray, "sum",     narray_sum,     MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "sum",     narray_sum,     MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "mean",    narray_mean,    MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "max",     narray_max,     MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "min",     narray_min,     MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "argmax",  narray_argmax,  MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "argmin",  narray_argmin,  MRB_ARGS_KEY(1, 0));
 
   /* One class per dtype of the runtime. */
   struct RClass *sfloat = NULL;
@@ -795,6 +918,7 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, sfloat, "ifft2", narray_ifft2, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, sfloat, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
   mrb_define_module_function(mrb, gpu, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
+  mrb_define_module_function(mrb, gpu, "unravel_index", gpu_s_unravel_index, MRB_ARGS_REQ(2));
 
   /* Complex float32: a float32 buffer whose last dimension is the two parts
    * (re, im). The Ruby side (mrblib) adjusts the inherited shape, size and

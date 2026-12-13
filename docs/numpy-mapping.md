@@ -92,8 +92,19 @@ Each issue that adds an API adds its rows here.
 
 | NumPy | CuPy | mruby-gpu-narray | Notes |
 |---|---|---|---|
-| `a.sum()` | `a.sum()` | `a.sum` | Over every element. A Float for `SFloat`; an exact Integer for the integer dtypes. No `axis` yet. |
-| `a.mean()` | `a.mean()` | `a.mean` | A Float. No `axis` yet. |
+| `a.sum()` | `a.sum()` | `a.sum` | Over every element. A Float for `SFloat`; an exact Integer for the integer dtypes. |
+| `a.mean()` | `a.mean()` | `a.mean` | A Float. |
+| `a.max()`, `a.min()` | the same | `a.max`, `a.min` | A Float for `SFloat`, an Integer for the integer dtypes. NaN if there is one. Of `-0.0` and `0.0`, `max` gives `0.0` and `min` `-0.0`, as NumPy on arm64. An empty array raises `GPU::ShapeError`, where NumPy raises `ValueError`. |
+| `np.argmax(a)`, `a.argmin()` | the same | `a.argmax`, `a.argmin` | An Integer, the index in the flat array. The first of equal values, and the first NaN if there is one. An empty array raises `GPU::ShapeError` (NumPy: `ValueError`). |
+| `a.sum(axis=0)` | the same | `a.sum(axis: 0)` | `axis` is a keyword only. An array without that axis, and a number for a one-dimensional `a`. Integers give `Int32`, which wraps around at 32 bits, where NumPy gives int64 (uint64 for unsigned). 0 along an empty axis. |
+| `a.mean(axis=1)` | the same | `a.mean(axis: 1)` | `SFloat`, where NumPy gives float64 for integers: the sum (exact for integers) times 1 / n as a float32. NaN along an empty axis, without NumPy's warning. |
+| `a.max(axis=0)`, `a.min(axis=0)` | the same | `a.max(axis: 0)`, `a.min(axis: 0)` | The class of `a`. |
+| `np.argmax(a, axis=1)`, `a.argmin(axis=1)` | the same | `a.argmax(axis: 1)`, `a.argmin(axis: 1)` | `Int32`, where NumPy gives int64. |
+| `a.sum(axis=-1)` | the same | `a.sum(axis: -1)` | Counts from the last axis. An axis out of bounds raises `IndexError` (NumPy's `AxisError` is one too). |
+| `np.unravel_index(i, a.shape)` | `cp.unravel_index(i, a.shape)` | `GPU.unravel_index(i, a.shape)` | An Array of Integers, where NumPy gives a tuple; for an Array of indices, nested or not, one Array per dimension. On the host. An index out of bounds raises `IndexError` (NumPy: `ValueError`). |
+| `np.unravel_index(np.argmax(r), r.shape)` | the same with `cp` | `GPU.unravel_index(r.argmax, r.shape)` | The peak of Example 2. |
+| `z.sum()`, `z.max()`, `np.argmax(z)` (complex `z`) | the same | not yet | Reduce `z.real`, `z.imag` or `z.abs`. |
+| `a.sum(axis=(0, 1))`, `keepdims=True`, `a.sum(dtype=...)`, `np.nanmax`, `np.prod`, `np.std`, `np.ptp` | the same | not yet | For several axes, reduce one after another: `a.sum(axis: 1).sum(axis: 0)`. |
 
 ## Spectral
 

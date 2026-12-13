@@ -9,8 +9,9 @@
  * was, and building it needs no glslang.
  *
  * The element-wise pipelines are made from those modules too (the four of
- * elementwise.comp and the one of complex.comp), but there is one for each
- * ElementwiseVariant a program uses: see "Element-wise pipelines" below.
+ * elementwise.comp, the one of complex.comp and the one of reduce.comp), but
+ * there is one for each ElementwiseVariant a program uses: see "Element-wise
+ * pipelines" below.
  */
 #include "gpu_narray_core_internal.h"
 
@@ -20,6 +21,7 @@
 #include "shader/elementwise_u16_spv.h"
 #include "shader/elementwise_i32_spv.h"
 #include "shader/complex_spv.h"
+#include "shader/reduce_spv.h"
 #include "shader/sum_spv.h"
 #include "shader/sum_int_spv.h"
 #include "shader/fft_bitrev_spv.h"
@@ -55,6 +57,7 @@ static const struct {
   [PIPE_ELEMENTWISE_U16] = { 3, 64 },
   [PIPE_ELEMENTWISE_I32] = { 3, 64 },
   [PIPE_COMPLEX]         = { 3, 64 },   /* ElementwisePush as well */
+  [PIPE_REDUCE]          = { 2, 32 },   /* ReducePush */
   [PIPE_SUM]             = { 2, 8 },    /* { uint n, dtype; } */
   [PIPE_SUM_INT]         = { 2, 8 },
   [PIPE_FFT_BITREV]      = { 2, 16 },   /* FftBitrevPush (gpu_narray_fft.c) */
@@ -76,6 +79,7 @@ static const struct {
   [PIPE_ELEMENTWISE_U16] = { "elementwise_u16", narray_elementwise_u16_spv, sizeof(narray_elementwise_u16_spv) },
   [PIPE_ELEMENTWISE_I32] = { "elementwise_i32", narray_elementwise_i32_spv, sizeof(narray_elementwise_i32_spv) },
   [PIPE_COMPLEX]         = { "complex",         narray_complex_spv,         sizeof(narray_complex_spv) },
+  [PIPE_REDUCE]          = { "reduce",          narray_reduce_spv,          sizeof(narray_reduce_spv) },
   [PIPE_SUM]             = { "sum",             narray_sum_spv,             sizeof(narray_sum_spv) },
   [PIPE_SUM_INT]         = { "sum_int",         narray_sum_int_spv,         sizeof(narray_sum_int_spv) },
   [PIPE_FFT_BITREV]      = { "fft_bitrev",      narray_fft_bitrev_spv,      sizeof(narray_fft_bitrev_spv) },
@@ -163,10 +167,10 @@ long na_ensure_pipeline(PipeId pipe) {
 
 /* ---- Element-wise pipelines ----
  *
- * elementwise.comp and complex.comp read what they do from specialization
- * constants, so that their compiled code holds one operation on known dtypes
- * and no test (elementwise.comp's top comment says what the tests cost on
- * V3D). The runtime's core
+ * elementwise.comp, complex.comp and reduce.comp read what they do from
+ * specialization constants, so that their compiled code holds one operation
+ * on known dtypes and no test (elementwise.comp's top comment says what the
+ * tests cost on V3D). The runtime's core
  * takes SPIR-V and no specialization, so the values are written into a copy
  * of the module instead, as the constants' default values, and the copy is
  * made into a pipeline. The driver sees a module whose constants have those
@@ -242,9 +246,13 @@ static SpecResult spirv_set_spec_constant(uint32_t *words, size_t count,
   return SPEC_MISSING;   /* decorated, but never defined */
 }
 
-/* "elementwise_f32(op 2, a 1, b 0, bkind 2, rank 2, pow2 1)", for error messages. */
+/* "elementwise_f32(op 2, a 1, b 0, bkind 2, rank 2, pow2 1)" or
+ * "reduce(op 4, in 0, stage 2, split 0, axis 1, pow2 0)", for error
+ * messages. */
 static void variant_name(const ElementwiseVariant *v, char *buf, size_t size) {
-  snprintf(buf, size, "%s(op %u, a %u, b %u, bkind %u, rank %u, pow2 %u)",
+  const int reduce = v->out == ELEMENTWISE_OUT_REDUCE;
+  snprintf(buf, size, reduce ? "%s(op %u, in %u, stage %u, split %u, axis %u, pow2 %u)"
+                             : "%s(op %u, a %u, b %u, bkind %u, rank %u, pow2 %u)",
            pipe_shaders[PIPE_ELEMENTWISE_F32 + v->out].name,
            (unsigned)v->spec[0], (unsigned)v->spec[1], (unsigned)v->spec[2],
            (unsigned)v->spec[3], (unsigned)v->spec[4], (unsigned)v->spec[5]);
@@ -359,7 +367,7 @@ long na_dispatch_elementwise(const ElementwiseVariant *variant, const char *labe
   memset(&d, 0, sizeof(d));
   d.pipeline = e->pipeline;
   d.buffers = bufs;
-  d.buffer_count = 3;
+  d.buffer_count = pipe_layouts[PIPE_ELEMENTWISE_F32 + variant->out].storage_buffers;
   d.push_constants = push;
   d.push_constant_size = push_size;
   d.groups[0] = group_x;

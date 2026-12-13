@@ -22,6 +22,8 @@ grid  = f.reshape(1, 256) + f.reshape(256, 1)         # broadcast to [256, 256]
 
 spec = img.fft2                                       # SFloat [256, 256] -> SComplex [256, 256]
 out  = (spec * mask).ifft2.real                       # NumPy: ifft2(fft2(img) * mask).real
+peak = GPU.unravel_index(out.argmax, out.shape)       # NumPy: np.unravel_index(np.argmax(out), out.shape)
+rows = frame.mean(axis: 1)                            # each row's mean -> SFloat [480]
 f    = GPU.fftfreq(256)                               # NumPy: np.fft.fftfreq(256)
 fy   = f.reshape(256, 1)
 ```
@@ -60,7 +62,7 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Element-wise (array ⊗ array) | `+  -  *  /`, broadcast by NumPy's rules |
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
 | Shape | `#reshape(2, 3)`, `#[]` with a Range, an Integer or `true` per dimension |
-| Reduction | `#sum`, `#mean` |
+| Reduction | `#sum`, `#mean`, `#max`, `#min`, `#argmax`, `#argmin`, over every element or along an `axis:`; `GPU.unravel_index` |
 | Spectral | `#fft2`, `#ifft2` → `GPU::SComplex`; `SComplex#real`; `GPU.fftfreq(n, d)`; `SFloat#rfft`, `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
 | Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs` |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
@@ -141,7 +143,8 @@ with 0) and hold Integers and Floats. `GPU::NArray` cannot be constructed, and a
 `to_a` gives nested Arrays, one level per dimension, as in Numo. `head(k)` gives the
 first `k` elements in row-major order as a flat Array. `seq` and `fill` write in
 row-major order. Integer arrays give Integers, and `sum` of an integer array is an
-exact Integer; `mean` is always a Float.
+exact Integer; `mean` is always a Float. Along an axis the reductions give arrays: see
+[Reductions](#reductions).
 
 A value written from Ruby into an integer array (`cast`, `[]`, `fill`, `seq`) follows
 the same rules as arithmetic and cast below: an Integer wraps around, and a Float is
@@ -328,6 +331,65 @@ rgb * GPU::SFloat[0.299, 0.587, 0.114]  # [h, w, 3] with [3]
 Shapes that do not fit raise `GPU::ShapeError` (an `ArgumentError`) with both shapes
 in the message.
 
+### Reductions
+
+`sum`, `mean`, `max`, `min`, `argmax` and `argmin` reduce over every element, or along
+one axis with `axis:`, as NumPy's do:
+
+```ruby
+a = GPU::SFloat[[3, 1, 4], [1, 5, 9]]
+a.max                          # => 9.0
+a.argmax                       # => 5, the index in the flat array
+GPU.unravel_index(5, a.shape)  # => [1, 2], its row and column
+a.sum(axis: 0)                 # => GPU::SFloat [4.0, 6.0, 13.0]
+a.argmin(axis: -1)             # => GPU::Int32 [1, 0]
+frame.mean(axis: 1)            # a UInt8 [480, 640] frame: each row's mean, SFloat [480]
+```
+
+Over every element the result is a number: a Float, or an Integer for `argmax`,
+`argmin`, and `sum`, `max` and `min` of an integer array. Along an axis it is an array
+without that axis (there is no `keepdims`), and a one-dimensional array gives a number,
+as in NumPy. A negative axis counts from the last; one out of bounds raises
+`IndexError` (NumPy: `AxisError`, also an `IndexError`). One axis at a time: for NumPy's
+`axis=(0, 1)`, reduce twice. `axis` is a keyword only, as `a.sum(axis: 0)`.
+
+The class of the result along an axis, where NumPy's would need a 64-bit dtype:
+
+| | `SFloat` | `UInt8`, `UInt16` | `Int32` | NumPy, where it differs |
+|---|---|---|---|---|
+| `sum` | `SFloat` | `Int32` | `Int32` | int64 (uint64 for unsigned) |
+| `mean` | `SFloat` | `SFloat` | `SFloat` | float64 for integers |
+| `max`, `min` | `SFloat` | the same | `Int32` | |
+| `argmax`, `argmin` | `Int32` | `Int32` | `Int32` | int64 |
+
+So an integer `sum` along an axis wraps around at 32 bits, as `Int32` arithmetic does
+(a frame's rows are far from it: 640 · 255 is 163 200); over every element it is an
+exact Integer. A `mean` of integers is their exact sum, in 64 bits, times 1 / n.
+
+- **Ties and NaN**, as in NumPy: `argmax` and `argmin` give the first of equal values,
+  and the first NaN if there is one; `max` and `min` of values with a NaN are NaN.
+  `-0.0` and `0.0` are equal to `argmax` (the first wins), while `max` gives `0.0` and
+  `min` gives `-0.0`, in either order, as NumPy does on arm64 (IEEE 754-2019's
+  maximum and minimum; NumPy on x86 may give the first).
+- **Empty**: along an axis of length 0, or over an empty array, `sum` gives 0 and
+  `mean` NaN, as NumPy does (without its warning); `max`, `min`, `argmax` and `argmin`
+  raise `GPU::ShapeError` (NumPy: `ValueError`). Where another extent is 0 the result
+  is an empty array.
+- **Precision**: along an axis a float32 `sum` is added in float32: chunks of at most
+  1024 elements one after another, then the chunks' sums. NumPy adds pairwise, so the
+  last bits differ: the tests accept 1e-5 of the sum of the magnitudes
+  (`test/fixtures/reduce_numpy.txt`, written by `tools/reduce_reference.py`). A `mean`
+  is the sum times 1 / n rounded to a float32, the same on every GPU, so the mean of a
+  constant may be an ulp off it. Over every element, `sum` and `mean` add in double
+  precision, as before. `max`, `min`, `argmax` and `argmin` are exact.
+- **Speed**: a reduction of a 480 × 640 SFloat along either axis, read back, takes
+  about 0.4 ms on the Apple M6 (35 to 45 µs of it on the GPU), where `to_a` alone takes
+  1 ms and the reduction in Ruby 13 to 43 ms more (`tools/reduce_timing.rb`).
+- `GPU.unravel_index(indices, shape)` turns a flat index into one per dimension, as
+  `numpy.unravel_index`: an Array of Integers for one index, and for an Array of
+  indices (nested or not) one Array per dimension. `shape` may be one Integer. An index
+  out of bounds raises `IndexError` (NumPy: `ValueError`). It runs on the host.
+
 ### Complex arrays and FFT
 
 ```ruby
@@ -401,8 +463,8 @@ Where it differs from NumPy:
   1e-6, about 8 · 2⁻²³ (`test/fixtures/complex_numpy.txt`, written by
   `tools/complex_reference.py`).
 
-`sum`, `mean`, `reshape`, `[]`, `fill` and `seq` are not defined on a complex array yet
-(`NoMethodError`). `magnitude` and `power_spectrum` work on a one-dimensional spectrum,
+`sum`, `mean`, `max`, `min`, `argmax`, `argmin`, `reshape`, `[]`, `fill` and `seq` are
+not defined on a complex array yet (`NoMethodError`). `magnitude` and `power_spectrum` work on a one-dimensional spectrum,
 as before; `abs` works on any shape.
 
 **fft2 and ifft2** take a real (`SFloat`) or complex array of shape `[rows, cols]`
@@ -448,8 +510,6 @@ mruby tools/fft_tolerance.rb /tmp/fft256.txt
 
 `tools/fft_reference.py` without arguments writes `test/fixtures/fft_numpy.txt`, the
 small cases that `test/narray_test.rb` compares with.
-
-`sum` and `mean` reduce over every element; reductions along an axis are not there yet.
 
 ### 8-bit and 16-bit storage
 
@@ -529,7 +589,7 @@ Try it:
 ## How it works
 
 ```
-GPU::SFloat, UInt8, ... (mruby)             mrblib/gpu_narray.rb  (mean, inspect, zeros/ones/[])
+GPU::SFloat, UInt8, ... (mruby)             mrblib/gpu_narray.rb  (inspect, zeros/ones/[])
    │  a * 2 + 1
    ▼
 src/gpu_narray.c    the binding for mruby: reads the arguments, picks the class of a result
@@ -540,7 +600,7 @@ mruby-gpu-runtime   dispatch_pipeline(): descriptor set → recorded into one co
                     gpu_flush():         submit → fence, once per batch, when a result is read
    ▼
 shader/*.comp       elementwise (one build per output dtype, and one pipeline per
-                    operation and dtypes in use) / complex / sum / sum_int
+                    operation and dtypes in use) / complex / sum / sum_int / reduce
                     fft_bitrev / fft_stage / cmag            (GLSL → SPIR-V,
                     built into the binary from src/core/shader/*_spv.h)
    ▼
@@ -563,8 +623,8 @@ It is built four times, once per output dtype (`-DOUT_F32`, `-DOUT_I32`, `-DOUT_
 `-DOUT_U8` in `shader/Makefile`), and each build gives one committed header. A mixed
 operation such as `UInt8 + SFloat` is still one dispatch. Each dispatch is labelled
 with its operation (`add`, `sub`, `mul`, `div`, `neg`, `cast`, `reshape`, `slice`,
-`sum`, and `conj`, `real`, `imag`, `abs` for complex arrays), which is what
-`GPU.profile` shows.
+`sum`, `mean`, `max`, `min`, `argmax`, `argmin`, and `conj`, `real`, `imag`, `abs` for
+complex arrays), which is what `GPU.profile` shows.
 
 Complex arrays are float32 buffers, and `elementwise.comp` does on them what the
 layout gives as it is: two complex arrays added or subtracted, a complex array scaled
@@ -655,6 +715,18 @@ next use; a shader that the driver rejects is not compiled again.
 `sum` is a two-level reduction: each workgroup reduces 256 elements in shared memory
 to one partial, and the host adds the partials: floats in double precision, and
 integers as 64-bit partials, so an integer sum is exact.
+
+The reductions along an axis are `shader/reduce.comp`, which sees the array as
+`[outer, len, inner]` around the axis. Each invocation reduces a chunk of the axis
+for one output, a loop in its registers: no shared memory, no local array (which the
+V3D compiler puts in scratch memory) and no branch on the operation or the dtype,
+which are specialization constants, as in `elementwise.comp`. A pass gives
+`[chunks, outer · inner]` partials, and passes run on the partials until one chunk is
+left: one dispatch when the outputs alone keep the GPU busy, more when they are few.
+The chunks aim at 4096 invocations of at least 64 elements, and hold at most 1024
+(`src/core/gpu_narray_reduce.c`). `argmax` and `argmin` carry (value, index) pairs
+from pass to pass, and a mean of integers a 64-bit sum. `max`, `min` and `argmax`
+over every element are the same passes, read back.
 
 `rfft`, `fft2` and `ifft2` are one radix-2 Cooley–Tukey transform, in place in the
 result's buffer, with two passes in each dispatch:
@@ -748,7 +820,8 @@ GPU.pending               #=> 0
 
 The sync points, where the batch is flushed:
 
-- reading a result (`to_a`, `head`, `sum`, `mean`, `inspect`, …);
+- reading a result (`to_a`, `head`, `inspect`, a reduction over every element such as
+  `sum`, …; a reduction along an axis is an array, recorded like an operator);
 - a host write (`seq`, `fill`) to a buffer that a queued dispatch reads or writes —
   a buffer the batch never touched is written at once;
 - the descriptor pool running dry (256 dispatches), which just flushes early;
@@ -806,8 +879,9 @@ driver limitation: the shaders are built into mruby, so there is nothing to buil
   Vulkan loader" rule. It stays an option if the hand-written transform runs out of road.
 - **L2 — kernel DSL**: turn a Ruby block into a compute shader by tracing operator
   overloads → GLSL → SPIR-V, so `na.map { |x| x * 2 + sin(x) }` runs on the GPU.
-- **L1 growth**: assignment to slices, reductions along an axis, more element-wise ops
-  (`sqrt`/`exp`/`sin`, `angle`), `min`/`max`, scalar-on-left coercion.
+- **L1 growth**: assignment to slices, more element-wise ops (`sqrt`/`exp`/`sin`,
+  `angle`), reductions over several axes at once and `keepdims`, scalar-on-left
+  coercion.
 - **Backends**: a CUDA backend for Jetson behind the same mruby API.
 
 Out of scope for now: dense linear algebra (GEMM/SVD/eigen) — Vulkan has no cuBLAS-class
