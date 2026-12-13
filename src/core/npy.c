@@ -15,12 +15,14 @@
  */
 #if !defined(_WIN32)
 /* For files past 2 GiB where off_t would be 32 bits, and for fstat(),
- * fdopen() and realpath() under a strict -std=c99. */
+ * fdopen() and realpath() under a strict -std=c99. X/Open 7 is POSIX 2008
+ * with the X/Open extensions: glibc declares realpath() only with these
+ * (or with its default set, which naming a standard turns off). */
 #  if !defined(_FILE_OFFSET_BITS)
 #    define _FILE_OFFSET_BITS 64
 #  endif
-#  if !defined(_POSIX_C_SOURCE)
-#    define _POSIX_C_SOURCE 200809L
+#  if !defined(_XOPEN_SOURCE)
+#    define _XOPEN_SOURCE 700
 #  endif
 #endif
 

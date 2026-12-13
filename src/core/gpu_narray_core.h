@@ -1,0 +1,274 @@
+/* gpu_narray_core.h -- the core of mruby-gpu-narray: N-dimensional arrays
+ * on the runtime's core, in plain C.
+ *
+ * Both forms of narray are built on it (the runtime's docs/spinel.md,
+ * section 6): the binding for mruby (src/gpu_narray.c) and the binding for
+ * Spinel. The core includes no mruby header and no Spinel header, and it
+ * never raises. It follows the conventions of the runtime's gpu_core.h:
+ *
+ *  - An array is a gpu_core_buffer of the runtime's core: its dtype and its
+ *    shape are the buffer's, so a buffer that another gem made is an array
+ *    too. A complex array of shape S is a float32 buffer of shape S + [2],
+ *    (re, im) interleaved, with GPU_NA_TAG_COMPLEX in its tag.
+ *  - A function that makes an array returns a new buffer, which the caller
+ *    owns, or NULL. A function that does something else returns 0, or -1.
+ *    The reason for a failure is in the runtime's last-error record
+ *    (gpu_core_last_error_kind(), _message()), and the binding raises what
+ *    it stands for. The messages are the ones mruby-gpu-narray has always
+ *    raised.
+ *  - Arguments and results are integers, doubles, plain pointers and
+ *    handles, so that Spinel's ffi_func can call every function here. A
+ *    shape is an array of int64_t, outermost first.
+ *  - A function that makes a buffer may start a collection (the runtime's
+ *    collect hook) before it returns. Whatever buffer the caller passes in
+ *    must stay reachable until the call returns: an object that holds one
+ *    is kept in a local variable, in `self` or in an argument.
+ *  - The device starts, and the built-in pipelines are made, the first time
+ *    a function needs them, or at gpu_na_init().
+ *  - Everything runs on one thread.
+ *
+ * What a binding does on its own: reading Ruby values (an Integer from a
+ * Float, a Range, a nested Array), choosing the class of a result (from its
+ * dtype, and its tag for GPU::SComplex), and building Ruby values from
+ * elements.
+ *
+ * This file includes "gpu_core.h", a copy of the runtime's src/core/gpu_core.h
+ * kept next to it, because spin gives a package's C no path to another
+ * package's headers. CI fails when the copy differs from the runtime's, and
+ * gpu_na_check_core() fails when the runtime it runs with has another API.
+ */
+#ifndef GPU_NARRAY_CORE_H
+#define GPU_NARRAY_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "gpu_core.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- API version ----
+ *
+ * The version of this header. The rules are those of GPU_CORE_API_VERSION. */
+#define GPU_NA_API_VERSION_MAJOR 0
+#define GPU_NA_API_VERSION_MINOR 1
+#define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
+
+long gpu_na_api_version(void);
+
+/* ---- Start and stop ---- */
+
+/* Check that the runtime's core is the API version of the copy of gpu_core.h
+ * that this core was compiled with: the same major number, and while it is
+ * 0 the same minor number. 0, or -1 (GPU_CORE_RUNTIME) with a message that
+ * names both versions. Needs no device. A binding calls it once, when it
+ * loads. */
+long gpu_na_check_core(void);
+
+/* Start the device and make the built-in pipelines, unless that is done. A
+ * shader that the driver rejects is not a failure here: the operations that
+ * need it fail, and say why. 0, or -1 when the device cannot start (or, on
+ * a host out of memory, a pipeline handle cannot be made). */
+long gpu_na_init(void);
+
+/* Give back what the core holds on the device: the pipelines and the table
+ * of FFT factors. Call it before the runtime's core shuts the device down.
+ * The next function that needs them makes them again. */
+void gpu_na_shutdown(void);
+
+/* ---- Arrays ---- */
+
+/* The bit of a buffer's tag (gpu_core_buffer_tag) that marks a complex
+ * array. The core sets it on the complex arrays it makes. */
+#define GPU_NA_TAG_COMPLEX 1u
+
+/* 1 when `buf` is a complex array, 0 when not. */
+long gpu_na_is_complex(const gpu_core_buffer *buf);
+
+/* The checks a binding makes while it reads a shape from its arguments, in
+ * the order it reads them: the number of dimensions (1 to GPU_CORE_MAX_DIMS;
+ * GPU_CORE_SHAPE), then each extent (0 to 2**32 - 1; GPU_CORE_ARGUMENT).
+ * 0 or -1. */
+long gpu_na_check_ndim(int64_t ndim);
+long gpu_na_check_extent(int64_t extent);
+
+/* The number of elements of `buf`, over every dimension, or -1
+ * (GPU_CORE_ARGUMENT) for a buffer that another gem made with more than
+ * 2**32 - 1, which no operation of this core takes. */
+int64_t gpu_na_count(const gpu_core_buffer *buf);
+
+/* A new array of `dtype` (a GPU_CORE_DTYPE_ value) and the shape given,
+ * with undefined contents. An extent may be 0. GPU_CORE_ARGUMENT when it
+ * would hold more than 2**32 - 1 elements. */
+gpu_core_buffer *gpu_na_create(long dtype, long ndim, const int64_t *shape);
+
+/* A new complex array of shape S, `ndim` 1 to GPU_CORE_MAX_DIMS - 1: a
+ * float32 buffer of shape S + [2], with GPU_NA_TAG_COMPLEX. */
+gpu_core_buffer *gpu_na_create_complex(long ndim, const int64_t *shape);
+
+/* ---- Elements on the host ----
+ *
+ * Element `index` (row-major, from 0) of a buffer of `dtype` that the caller
+ * has mapped with gpu_core_buffer_map(). None of these checks the index, and
+ * none fails.
+ *
+ * Into an integer array an integer wraps around (the low bits are kept), and
+ * a float is truncated toward zero and saturated to the dtype's range, with
+ * NaN as 0, the same rule as gpu_na_cast(). Into a float32 array either is
+ * rounded to the nearest float32. */
+void    gpu_na_store_int(void *mapped, long dtype, int64_t index, int64_t value);
+void    gpu_na_store_float(void *mapped, long dtype, int64_t index, double value);
+/* An element of an integer array as an integer; of a float32 array as a
+ * double (gpu_na_load_int truncates it). */
+int64_t gpu_na_load_int(const void *mapped, long dtype, int64_t index);
+double  gpu_na_load_float(const void *mapped, long dtype, int64_t index);
+
+/* Set every element to `value`, by the rules above. Waits for the
+ * dispatches that use `buf`. 0 or -1. */
+long gpu_na_fill_int(gpu_core_buffer *buf, int64_t value);
+long gpu_na_fill_float(gpu_core_buffer *buf, double value);
+
+/* Set the elements, in row-major order, to start, start + step, ...
+ * gpu_na_seq_int on an integer array computes in integers, which wrap
+ * around; on a float32 array it is gpu_na_seq_float. gpu_na_seq_float
+ * computes start + step * i in double precision and stores it by the rules
+ * above. 0 or -1. */
+long gpu_na_seq_int(gpu_core_buffer *buf, int64_t start, int64_t step);
+long gpu_na_seq_float(gpu_core_buffer *buf, double start, double step);
+
+/* ---- Arithmetic ----
+ *
+ * Element-wise, on the GPU. The result is a new array; the operands do not
+ * change. */
+enum { GPU_NA_ADD = 0, GPU_NA_SUB, GPU_NA_MUL, GPU_NA_DIV };
+
+/* a (op) b, broadcast by NumPy's rules, in the wider dtype of the two
+ * (uint8 < uint16 < int32 < float32). Two complex arrays add and subtract;
+ * a complex and a real array multiply, and the real one also divides a
+ * complex one. GPU_CORE_SHAPE for shapes that do not broadcast,
+ * GPU_CORE_TYPE for what complex arrays cannot do yet. */
+gpu_core_buffer *gpu_na_binop(long op, gpu_core_buffer *a, gpu_core_buffer *b);
+
+/* a (op) an integer. An integer array keeps its dtype and computes in 32
+ * bits (GPU_CORE_RANGE for a value outside int32); a float32 array computes
+ * with the value as a float32. */
+gpu_core_buffer *gpu_na_binop_int(long op, gpu_core_buffer *a, int64_t value);
+
+/* a (op) a float, as a float32: the result is float32. */
+gpu_core_buffer *gpu_na_binop_float(long op, gpu_core_buffer *a, double value);
+
+/* -a, as a * -1: on the unsigned dtypes it wraps around. */
+gpu_core_buffer *gpu_na_neg(gpu_core_buffer *a);
+
+/* Complex arrays take GPU_NA_MUL and GPU_NA_DIV with a number, and add and
+ * subtract nothing but each other. */
+
+/* ---- Copies ---- */
+
+/* The elements of `a` as a new array of `dtype`, converted on the GPU (an
+ * integer from a float by the rules of "Elements on the host"). A new array
+ * also when the dtype is a's. GPU_CORE_TYPE for a complex array. */
+gpu_core_buffer *gpu_na_cast(gpu_core_buffer *a, long dtype);
+
+/* The elements of `a`, in row-major order, in a new array of the shape
+ * given. One extent may be -1, and is inferred. GPU_CORE_SHAPE when the
+ * element counts differ.
+ *
+ * GPU_CORE_TYPE for a complex array, here and in slicing: its float32 buffer
+ * has the part dimension last, and a copy that no longer ends in the (re, im)
+ * pair would not be complex. */
+gpu_core_buffer *gpu_na_reshape(gpu_core_buffer *a, long ndim, const int64_t *shape);
+
+/* Slicing, with one index for each dimension: `kind` says what it is.
+ *
+ *   GPU_NA_INDEX_INT     the element at `begin`, counted from the end when
+ *                        negative; the dimension is dropped
+ *   GPU_NA_INDEX_ALL     the whole dimension
+ *   GPU_NA_INDEX_RANGE   begin..end, with the flags below or-ed into the
+ *                        kind; a negative end counts from the end
+ *
+ * Outside its dimension an integer is GPU_CORE_INDEX and a range is
+ * GPU_CORE_RANGE. A range may be empty, and 0..-1 and ..-1 are the whole
+ * dimension also when it is empty. */
+#define GPU_NA_INDEX_INT       0
+#define GPU_NA_INDEX_ALL       1
+#define GPU_NA_INDEX_RANGE     2
+#define GPU_NA_RANGE_EXCL      0x10   /* begin...end */
+#define GPU_NA_RANGE_NO_BEGIN  0x20   /* ..end; `begin` is not read */
+#define GPU_NA_RANGE_NO_END    0x40   /* begin..; `end` is not read */
+
+/* GPU_CORE_INDEX unless `n` is a's number of dimensions. 0 or -1. A binding
+ * that reads its indices one at a time checks this first. */
+long gpu_na_check_index_count(const gpu_core_buffer *a, long n);
+
+/* Index `d` alone, as gpu_na_slice() checks it: 0, or -1 with the failure
+ * that gpu_na_slice() would report for it. A binding that reads its indices
+ * one at a time calls this after reading each, so that the first wrong
+ * index is the one reported. */
+long gpu_na_check_index(const gpu_core_buffer *a, long d, int64_t kind, int64_t begin,
+                        int64_t end);
+
+/* With an integer for every dimension: the element's position in row-major
+ * order, to read it with gpu_na_load_int() or _float(). -1 on failure. */
+int64_t gpu_na_element_index(const gpu_core_buffer *a, long n, const int64_t *index);
+
+/* With at least one index that is not an integer: a new array of the
+ * elements chosen, copied on the GPU. GPU_CORE_TYPE for a complex array, as
+ * in gpu_na_reshape(). */
+gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
+                              const int64_t *begin, const int64_t *end);
+
+/* ---- Reductions ---- */
+
+/* The sum of every element of a float32 array, added in double precision on
+ * the host from one partial sum per 256 elements. 0.0 for an empty array.
+ * 0 or -1 (GPU_CORE_ARGUMENT for another dtype). Waits for the dispatches
+ * that lead to `a`. The partial sums are a buffer of the core's, given back
+ * before this returns. */
+long gpu_na_sum_float(gpu_core_buffer *a, double *out);
+
+/* The exact sum of every element of an integer array, 0 for an empty one.
+ * 0 or -1 (GPU_CORE_ARGUMENT for float32). */
+long gpu_na_sum_int(gpu_core_buffer *a, int64_t *out);
+
+/* ---- Spectra ----
+ *
+ * Radix-2 transforms on the GPU, of real (float32) or complex arrays. Each
+ * result is a new complex array. A transform is 1 + ceil(log2(rows) / 2) +
+ * ceil(log2(cols) / 2) dispatches, labelled with its name. The table of
+ * factors is the core's: the largest one made so far is kept, for every
+ * shorter transform too, until gpu_na_shutdown(). */
+
+/* The DFT of a one-dimensional array of a power-of-two length >= 2: all n
+ * bins. */
+gpu_core_buffer *gpu_na_rfft(gpu_core_buffer *a);
+
+/* The two-dimensional DFT of a [rows, cols] array with power-of-two
+ * extents, like numpy.fft.fft2: not scaled. */
+gpu_core_buffer *gpu_na_fft2(gpu_core_buffer *a);
+
+/* The inverse of gpu_na_fft2(), scaled by 1 / (rows * cols) like
+ * numpy.fft.ifft2. */
+gpu_core_buffer *gpu_na_ifft2(gpu_core_buffer *a);
+
+/* The real parts of a complex array, as a float32 array of its shape. */
+gpu_core_buffer *gpu_na_real(gpu_core_buffer *a);
+
+/* sqrt(re^2 + im^2), or re^2 + im^2, of the first `count` points of a
+ * one-dimensional complex array, as a float32 array. A negative `count` is
+ * half the points (the bins of a real input that are not mirrored), and a
+ * larger one than there are is all of them. */
+gpu_core_buffer *gpu_na_magnitude(gpu_core_buffer *a, int64_t count);
+gpu_core_buffer *gpu_na_power_spectrum(gpu_core_buffer *a, int64_t count);
+
+/* The sample frequencies of an n-point DFT with a sample spacing of `d`,
+ * like numpy.fft.fftfreq: [0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] /
+ * (d * n), computed in double precision, as a float32 array. */
+gpu_core_buffer *gpu_na_fftfreq(int64_t n, double d);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,9 +1,10 @@
 /* gpu_narray_npy.c -- GPU::NArray#save_npy and GPU::NArray.load_npy: the
- * binding for mruby of the .npy core (npy.h, npy.c).
+ * binding for mruby of the .npy core (src/core/npy.h, npy.c).
  *
- * The core reads and writes the format, with plain C types. What is here is
- * what needs mruby: the arguments, the classes, the array's buffer, and
- * raising the core's errors.
+ * The core reads and writes the format, with plain C types, and narray's
+ * core makes the array a file is read into. What is here is what needs
+ * mruby: the arguments, the classes, the array's buffer, and raising the
+ * core's errors.
  *
  * How the dtypes map:
  *
@@ -28,16 +29,16 @@
 /* The core's limit is the runtime's. */
 typedef char npy_max_dims_is_the_runtimes[NPY_MAX_DIMS == GPU_RT_MAX_DIMS ? 1 : -1];
 
-/* For each dtype of the core: the class, and the dtype of its buffer. */
+/* For each dtype of the .npy core: the class, and the dtype of its buffer. */
 static const struct {
-  const char  *class_name;
-  gpu_rt_dtype dtype;
+  const char *class_name;
+  long        dtype;
 } npy_classes[NPY_DTYPE_COUNT] = {
-  [NPY_FLOAT32]   = { "SFloat",   GPU_RT_DTYPE_FLOAT32 },
-  [NPY_UINT8]     = { "UInt8",    GPU_RT_DTYPE_UINT8   },
-  [NPY_UINT16]    = { "UInt16",   GPU_RT_DTYPE_UINT16  },
-  [NPY_INT32]     = { "Int32",    GPU_RT_DTYPE_INT32   },
-  [NPY_COMPLEX64] = { "SComplex", GPU_RT_DTYPE_FLOAT32 },
+  [NPY_FLOAT32]   = { "SFloat",   GPU_CORE_DTYPE_FLOAT32 },
+  [NPY_UINT8]     = { "UInt8",    GPU_CORE_DTYPE_UINT8   },
+  [NPY_UINT16]    = { "UInt16",   GPU_CORE_DTYPE_UINT16  },
+  [NPY_INT32]     = { "Int32",    GPU_CORE_DTYPE_INT32   },
+  [NPY_COMPLEX64] = { "SComplex", GPU_CORE_DTYPE_FLOAT32 },
 };
 
 static struct RClass *gpu_class(mrb_state *mrb, const char *name) {
@@ -143,14 +144,15 @@ static mrb_value narray_s_load_npy(mrb_state *mrb, mrb_value self) {
     }
   }
 
-  gpu_rt_buffer_desc desc = { .usage = GPU_RT_BUFFER_STORAGE,
-                              .dtype = npy_classes[header.dtype].dtype,
-                              .ndim = header.ndim };
-  for (uint32_t d = 0; d < header.ndim; d++) desc.shape[d] = header.shape[d];
-  if (header.dtype == NPY_COMPLEX64) desc.shape[desc.ndim++] = 2;   /* (re, im) */
-
-  narray_init(mrb);
-  gpu_rt_buffer *buf = gpu_rt_buffer_create(mrb, gpu_rt_context_get(mrb), &desc);
+  /* A complex64 array of shape S is a complex array of shape S: the core
+   * adds the part dimension (re, im) and the tag. */
+  int64_t shape[NPY_MAX_DIMS];
+  for (uint32_t d = 0; d < header.ndim; d++) shape[d] = header.shape[d];
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer *buf = header.dtype == NPY_COMPLEX64
+    ? gpu_na_create_complex((long)header.ndim, shape)
+    : gpu_na_create(npy_classes[header.dtype].dtype, (long)header.ndim, shape);
+  if (!buf) gpu_mrb_raise_last(mrb);
   mrb_value result = gpu_rt_buffer_wrap(mrb, klass, buf);   /* the GC owns it from here */
   npy_status st = NPY_OK;
   if (npy_data_size(&header) > 0) {

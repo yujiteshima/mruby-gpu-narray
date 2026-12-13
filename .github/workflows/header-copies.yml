@@ -1,0 +1,60 @@
+# Checks the copies of other gems' headers that this gem keeps.
+#
+# src/core/gpu_core.h is mruby-gpu-runtime's src/core/gpu_core.h as it is on
+# the runtime's main branch. The core builds against the copy when nothing of
+# the runtime is on the include path: the "Build the core alone" job of
+# ci.yml, and a Spinel pack. This job fails when the two differ, so that the
+# copy is taken again, and the core checked against the new API, in a pull
+# request of this gem. gpu_na_check_core() compares the versions when mruby
+# opens; this compares the text.
+#
+# It runs in every pull request, at each push to main, every Monday, so that
+# a change of the runtime's header shows up without a push here, and by hand
+# (Actions > Header copies > Run workflow), for example right after the
+# runtime's core has changed. ci.yml is left as it is, since it is a copy of
+# mruby-gpu-runtime's template.
+name: Header copies
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 1'    # Mondays, 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Compare with mruby-gpu-runtime's main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch mruby-gpu-runtime
+        run: |
+          git clone --quiet --depth 1 --branch main \
+            https://github.com/yujiteshima/mruby-gpu-runtime.git "$RUNNER_TEMP/runtime"
+          echo "mruby-gpu-runtime main: $(git -C "$RUNNER_TEMP/runtime" log -1 --format='%h %s')"
+
+      - name: Compare the copies
+        shell: bash
+        run: |
+          # <this repository's copy> <the runtime's file>
+          copies='src/core/gpu_core.h src/core/gpu_core.h'
+          failed=0
+          while read -r copy original; do
+            [ -n "$copy" ] || continue
+            if cmp -s "$copy" "$RUNNER_TEMP/runtime/$original"; then
+              echo "same as mruby-gpu-runtime's $original: $copy"
+              echo "$copy is mruby-gpu-runtime's $original" >> "$GITHUB_STEP_SUMMARY"
+            else
+              diff -u "$copy" "$RUNNER_TEMP/runtime/$original" || true
+              echo "::error file=$copy::$copy differs from $original on mruby-gpu-runtime's main. Copy it again, and check the core against it."
+              failed=$((failed + 1))
+            fi
+          done <<< "$copies"
+          [ "$failed" -eq 0 ]
