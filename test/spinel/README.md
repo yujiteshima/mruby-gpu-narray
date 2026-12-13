@@ -141,14 +141,22 @@ Git ignores `bin/`, `build/` and `.cache/` here. Never commit a pack.
   a method of `GPU::NArray` written in C, which never calls `initialize`; in
   Spinel, `new` is Ruby's, which calls it. A subclass's own `initialize` would
   run in Spinel only. `arrays_test.rb`'s `Pixels` defines none.
-- Give no method only Integers and Integers past 64 bits across a program, if
-  the program also calls it on the result of an operation, such as
-  `fft2.power_spectrum(4)`. Spinel then types the parameter as a big Integer.
-  A result of an operation may be one of several classes for Spinel, and at
-  such a call Spinel finds no method for an Integer argument: NoMethodError.
-  A call with nil or a Float as well keeps the parameter boxed, as
-  `errors_test.rb` does for `power_spectrum`. This is Spinel's (at
-  `SPINEL_COMMIT`), not the binding's.
+- No method name, in any class, gets an Integer past 64 bits anywhere in the
+  program. Spinel types a parameter from the calls of every method of that
+  name. If they pass only Integers, one of them past 64 bits, the parameter
+  becomes a big Integer, and a call with an Integer that fits finds no method
+  when Spinel types its receiver as one of several classes: NoMethodError.
+  Spinel gives one class to an array straight from `new`, and can give
+  several to the result of a method. So `c = a.rfft; c.power_spectrum(4)`
+  meets it, as `fft2.power_spectrum(4)` does. In a program with
+  `c.power_spectrum(2**64)`, mrblib's `GPU::SFloat#power_spectrum(3)` meets
+  it too, on `GPU::SFloat.new(8).seq`. This is Spinel's (at `SPINEL_COMMIT`),
+  not the binding's. `errors_test.rb` and `big_integers_test.rb` give such
+  Integers, to test them, and keep clear of the bug. `errors_test.rb` gives
+  each name that gets one nil as well, which keeps the parameter boxed, as a
+  Float would. `big_integers_test.rb` gives them to names that take `*args`,
+  get a Float as well, or get no Integer that fits through an array of
+  several classes.
 - Make no `-(2**63)` from `2**63`. mruby-bigint keeps it a big Integer, which
   the mruby form treats as past 64 bits, and the Spinel form as an int64_t: as
   an extent, for one, the two raise different messages. Write
