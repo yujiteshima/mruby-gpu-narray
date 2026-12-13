@@ -615,14 +615,6 @@ gpu_core_buffer *na_copy(gpu_core_buffer *a, long dtype, uint32_t ndim, const ui
   return c;
 }
 
-/* A copy of a complex array's buffer is complex too: reshape and slicing
- * work on the float32 buffer, part dimension included, and the binding gives
- * the result the class of the array it came from. */
-static gpu_core_buffer *keep_complex(const gpu_core_buffer *a, gpu_core_buffer *c) {
-  if (c && gpu_na_is_complex(a)) set_complex(c);
-  return c;
-}
-
 gpu_core_buffer *gpu_na_cast(gpu_core_buffer *a, long dtype) {
   if (gpu_na_is_complex(a)) {
     gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be cast; use #magnitude or #power_spectrum");
@@ -634,7 +626,14 @@ gpu_core_buffer *gpu_na_cast(gpu_core_buffer *a, long dtype) {
   return na_copy(a, dtype, ndim, shape, 0, NULL, "cast");
 }
 
+/* Reshape and slicing refuse a complex array, as cast does. They would work
+ * on its float32 buffer, part dimension included, and a copy whose last
+ * dimension is no longer the (re, im) pair is not complex. */
 gpu_core_buffer *gpu_na_reshape(gpu_core_buffer *a, long ndim, const int64_t *request) {
+  if (gpu_na_is_complex(a)) {
+    gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be reshaped yet");
+    return NULL;
+  }
   if (check_dtype(a) != 0 || gpu_na_check_ndim(ndim) != 0) return NULL;
   uint32_t shape[GPU_CORE_MAX_DIMS];
   int infer = -1;
@@ -678,8 +677,7 @@ gpu_core_buffer *gpu_na_reshape(gpu_core_buffer *a, long ndim, const int64_t *re
                   na_shape_text(have, andim, ashape), (long long)n, want);
     return NULL;
   }
-  return keep_complex(a, na_copy(a, gpu_core_buffer_dtype(a), (uint32_t)ndim, shape, 0, NULL,
-                                 "reshape"));
+  return na_copy(a, gpu_core_buffer_dtype(a), (uint32_t)ndim, shape, 0, NULL, "reshape");
 }
 
 long gpu_na_check_index_count(const gpu_core_buffer *a, long n) {
@@ -796,6 +794,10 @@ int64_t gpu_na_element_index(const gpu_core_buffer *a, long n, const int64_t *in
 
 gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
                               const int64_t *begin, const int64_t *end) {
+  if (gpu_na_is_complex(a)) {                     /* see gpu_na_reshape */
+    gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be sliced yet; use #real or #to_a");
+    return NULL;
+  }
   if (check_dtype(a) != 0 || gpu_na_check_index_count(a, n) != 0) return NULL;
   uint32_t shape[GPU_CORE_MAX_DIMS], stride[GPU_CORE_MAX_DIMS];
   const uint32_t ndim = strides(a, shape, stride);
@@ -831,8 +833,8 @@ gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
                   "gpu_na_slice: every index is an integer; read the element at gpu_na_element_index");
     return NULL;
   }
-  return keep_complex(a, na_copy(a, gpu_core_buffer_dtype(a), out_ndim, out_shape,
-                                 (uint32_t)offset, out_stride, "slice"));
+  return na_copy(a, gpu_core_buffer_dtype(a), out_ndim, out_shape, (uint32_t)offset, out_stride,
+                 "slice");
 }
 
 /* =========================================================================

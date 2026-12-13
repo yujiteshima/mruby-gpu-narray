@@ -175,8 +175,9 @@ gpu_core_buffer *gpu_na_cast(gpu_core_buffer *a, long dtype);
  * given. One extent may be -1, and is inferred. GPU_CORE_SHAPE when the
  * element counts differ.
  *
- * This and slicing take a complex array as its float32 buffer, part
- * dimension included, and the copy of a complex array is complex too. */
+ * GPU_CORE_TYPE for a complex array, here and in slicing: its float32 buffer
+ * has the part dimension last, and a copy that no longer ends in the (re, im)
+ * pair would not be complex. */
 gpu_core_buffer *gpu_na_reshape(gpu_core_buffer *a, long ndim, const int64_t *shape);
 
 /* Slicing, with one index for each dimension: `kind` says what it is.
@@ -213,7 +214,8 @@ long gpu_na_check_index(const gpu_core_buffer *a, long d, int64_t kind, int64_t 
 int64_t gpu_na_element_index(const gpu_core_buffer *a, long n, const int64_t *index);
 
 /* With at least one index that is not an integer: a new array of the
- * elements chosen, copied on the GPU. */
+ * elements chosen, copied on the GPU. GPU_CORE_TYPE for a complex array, as
+ * in gpu_na_reshape(). */
 gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
                               const int64_t *begin, const int64_t *end);
 

@@ -725,6 +725,15 @@ spec8 = GPU::SFloat.new(8).seq.rfft
 assert_eq("the spectrum of rfft is one-dimensional", [[8], 1, 8], [spec8.shape, spec8.ndim, spec8.size])
 assert_raise("SComplex#reshape -> NoMethodError", NoMethodError) { spec8.reshape(2, 4) }
 assert_raise("SComplex#[] -> NoMethodError", NoMethodError) { spec8[0] }
+# The core refuses them too, so that a copy whose last dimension is no longer
+# the (re, im) pair is never marked complex. Only NArray's own methods reach
+# it, as another gem's binding would.
+assert_raise("NArray#reshape of an SComplex -> TypeError", TypeError) do
+  GPU::NArray.instance_method(:reshape).bind(spec8).call(16)
+end
+assert_raise("NArray#[] of an SComplex -> TypeError", TypeError) do
+  GPU::NArray.instance_method(:[]).bind(spec8).call(true, 0)
+end
 
 # ---- complex arrays ----
 # A complex array of shape S is a float32 buffer of shape S + [2]; the class
