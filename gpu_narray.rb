@@ -1,0 +1,691 @@
+# gpu_narray.rb -- the binding for Spinel of mruby-gpu-narray (mruby-gpu-runtime's
+# docs/spinel.md, section 8).
+#
+# This file is to Spinel what src/gpu_narray.c is to mruby. It declares the
+# core's functions (src/core/gpu_narray_core.h) with ffi_func, defines
+# GPU::NArray and its classes over them with the methods, the checks and the
+# messages of the binding for mruby, and then loads the shared Ruby
+# (mrblib/gpu_narray.rb), the same file that mruby compiles. spin compiles the
+# core (spin.toml), and never the binding for mruby.
+#
+#   require "gpu_narray"
+#
+# What the Spinel form has, and what it does not have yet, is in README.md,
+# "The Spinel form". The programs in test/spinel/ run this file, and mruby
+# runs most of them too.
+#
+# The rules that the bindings for Spinel follow (mruby-gpu-runtime's
+# docs/spinel.md, sections 5 and 8):
+#
+# - A handle is a :ptr. It lives in an instance variable or a local, never in
+#   an Array or a Hash of mixed values.
+# - An array whose handle is passed to a core function is held in a local, in
+#   self or in an argument until the call returns: the runtime's core may run
+#   the collect hook inside the call, and a finalizer must not free a buffer
+#   that the call is using.
+# - A class defines initialize, never self.new.
+# - An ffi_func is called through its module, spelled out:
+#   GPU::NANative.gpu_na_cast, GPU::Native.gpu_core_buffer_map. Spinel does not
+#   follow a constant that names a module to the module's functions.
+require "gpu_runtime"
+
+module GPU
+  # The core's functions and constants (src/core/gpu_narray_core.h). The C
+  # types are those of the header; a handle is a gpu_core_buffer *.
+  module NANative
+    # The version of gpu_narray_core.h that this file was written against.
+    ffi_const :GPU_NA_API_VERSION, 1    # (0 << 16) | 1
+    ffi_func :gpu_na_api_version, [], :long
+    ffi_func :gpu_na_check_core,  [], :long
+    ffi_func :gpu_na_init,        [], :long
+    ffi_func :gpu_na_shutdown,    [], :void
+
+    # Arrays
+    ffi_const :GPU_NA_TAG_COMPLEX, 1
+    ffi_func :gpu_na_is_complex,     [:ptr], :long
+    ffi_func :gpu_na_check_ndim,     [:int64], :long
+    ffi_func :gpu_na_check_extent,   [:int64], :long
+    ffi_func :gpu_na_count,          [:ptr], :int64
+    ffi_func :gpu_na_create,         [:long, :long, :int_array], :ptr
+    ffi_func :gpu_na_create_complex, [:long, :int_array], :ptr
+
+    # Elements on the host, through a mapping (GPU::Native.gpu_core_buffer_map)
+    ffi_func :gpu_na_store_int,   [:ptr, :long, :int64, :int64], :void
+    ffi_func :gpu_na_store_float, [:ptr, :long, :int64, :double], :void
+    ffi_func :gpu_na_load_int,    [:ptr, :long, :int64], :int64
+    ffi_func :gpu_na_load_float,  [:ptr, :long, :int64], :double
+    ffi_func :gpu_na_fill_int,    [:ptr, :int64], :long
+    ffi_func :gpu_na_fill_float,  [:ptr, :double], :long
+    ffi_func :gpu_na_seq_int,     [:ptr, :int64, :int64], :long
+    ffi_func :gpu_na_seq_float,   [:ptr, :double, :double], :long
+
+    # Arithmetic
+    ffi_const :GPU_NA_ADD, 0
+    ffi_const :GPU_NA_SUB, 1
+    ffi_const :GPU_NA_MUL, 2
+    ffi_const :GPU_NA_DIV, 3
+    ffi_func :gpu_na_binop,       [:long, :ptr, :ptr], :ptr
+    ffi_func :gpu_na_binop_int,   [:long, :ptr, :int64], :ptr
+    ffi_func :gpu_na_binop_float, [:long, :ptr, :double], :ptr
+    ffi_func :gpu_na_neg,         [:ptr], :ptr
+
+    # Copies
+    ffi_func :gpu_na_cast,    [:ptr, :long], :ptr
+    ffi_func :gpu_na_reshape, [:ptr, :long, :int_array], :ptr
+
+    # Slicing
+    ffi_const :GPU_NA_INDEX_INT,      0
+    ffi_const :GPU_NA_INDEX_ALL,      1
+    ffi_const :GPU_NA_INDEX_RANGE,    2
+    ffi_const :GPU_NA_RANGE_EXCL,     0x10
+    ffi_const :GPU_NA_RANGE_NO_BEGIN, 0x20
+    ffi_const :GPU_NA_RANGE_NO_END,   0x40
+    ffi_func :gpu_na_check_index_count, [:ptr, :long], :long
+    ffi_func :gpu_na_check_index,       [:ptr, :long, :int64, :int64, :int64], :long
+    ffi_func :gpu_na_element_index,     [:ptr, :long, :int_array], :int64
+    ffi_func :gpu_na_slice,             [:ptr, :long, :int_array, :int_array, :int_array], :ptr
+
+    # Sums: the result is written to the pointer, an IO::Buffer of 8 bytes.
+    ffi_func :gpu_na_sum_float, [:ptr, :ptr], :long
+    ffi_func :gpu_na_sum_int,   [:ptr, :ptr], :long
+
+    # Spectra
+    ffi_func :gpu_na_rfft,           [:ptr], :ptr
+    ffi_func :gpu_na_fft2,           [:ptr], :ptr
+    ffi_func :gpu_na_ifft2,          [:ptr], :ptr
+    ffi_func :gpu_na_real,           [:ptr], :ptr
+    ffi_func :gpu_na_magnitude,      [:ptr, :int64], :ptr
+    ffi_func :gpu_na_power_spectrum, [:ptr, :int64], :ptr
+    ffi_func :gpu_na_fftfreq,        [:int64, :double], :ptr
+  end
+
+  # The core checks that the runtime's core is the version of its copy of
+  # gpu_core.h (src/core/), as mrb_mruby_gpu_narray_gem_init does in mruby.
+  GPU.raise_last if GPU::NANative.gpu_na_check_core != 0
+
+  # A Numo-like N-dimensional array on the GPU (src/gpu_narray.c has the same
+  # methods for mruby). An array is a buffer of the runtime, held by its
+  # handle; its dtype, its shape and whether it is complex are the buffer's.
+  class NArray
+    # The dtype of the arrays that a class makes: GPU::SFloat and the other
+    # dtype classes, and what descends from them, define their own.
+    def self.dtype_code
+      raise TypeError, "#{self} has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32"
+    end
+
+    # GPU::SFloat.new(480, 640) or .new([480, 640]): an array of that shape,
+    # whose elements are not set (like Numo::SFloat.new).
+    def initialize(*shape)
+      dtype = self.class.dtype_code
+      extents = NArray.shape_from_args(shape, false)
+      handle = GPU::NANative.gpu_na_create(dtype, extents.size, extents)
+      GPU.raise_last if handle == nil
+      adopt(handle)
+    end
+
+    # The array that the core made, as an object of `klass`, or the core's
+    # failure raised. The bindings for Spinel of the other gems wrap the
+    # arrays that their cores make with it too: GPU::NArray.wrap(GPU::UInt8, handle).
+    def self.wrap(klass, handle)
+      GPU.raise_last if handle == nil
+      a = klass.allocate
+      a.adopt(handle)
+      a
+    end
+
+    # Takes the buffer: it is released when the array is collected.
+    def adopt(handle)
+      @handle = handle
+      ObjectSpace.define_finalizer(self, NArray.releaser(handle))
+    end
+
+    # The finalizer is made in a class method, so that it holds the handle and
+    # not the array.
+    def self.releaser(handle)
+      proc { GPU::Native.gpu_core_buffer_release(handle) }
+    end
+
+    # The buffer, for the cores of the other gems.
+    def handle
+      @handle
+    end
+
+    # GPU::SFloat.cast([[1, 2], [3, 4]]): an array copied from a nested Array
+    # of Integers and Floats. GPU::SFloat.cast(narray): a new array of this
+    # dtype with the elements of another array, converted on the GPU.
+    def self.cast(obj)
+      if obj.is_a?(Array)
+        NArray.cast_from_array(self, obj)
+      elsif obj.is_a?(NArray)
+        dtype = dtype_code
+        NArray.wrap(self, GPU::NANative.gpu_na_cast(obj.handle, dtype))
+      else
+        raise TypeError, "cast expects an Array or a GPU::NArray, got #{obj.class}"
+      end
+    end
+
+    # #size, #length: the number of elements, over every dimension.
+    def size
+      NArray.buffer_count(@handle)
+    end
+
+    def length
+      NArray.buffer_count(@handle)
+    end
+
+    # #ndim: the number of dimensions.
+    def ndim
+      GPU::Native.gpu_core_buffer_ndim(@handle)
+    end
+
+    # #shape: the extents, outermost first.
+    def shape
+      NArray.buffer_shape(@handle)
+    end
+
+    # #to_a: every element (a copy on the host), nested once per dimension,
+    # like Numo. Integer arrays give Integers.
+    def to_a
+      dims = NArray.buffer_shape(@handle)
+      if NArray.buffer_count(@handle) == 0
+        return NArray.empty_level(dims, 0)
+      end
+      dtype = GPU::Native.gpu_core_buffer_dtype(@handle)
+      mapped = GPU::Native.gpu_core_buffer_map(@handle)
+      GPU.raise_last if mapped == nil
+      out = NArray.read_level(mapped, dtype, dims, 0, 0)
+      GPU::Native.gpu_core_buffer_unmap(@handle)
+      out
+    end
+
+    # #head(k): the first k elements in row-major order, flat.
+    def head(k)
+      count = NArray.buffer_count(@handle)
+      k = 0 if k < 0
+      k = count if k > count
+      out = []
+      return out if k == 0
+      dtype = GPU::Native.gpu_core_buffer_dtype(@handle)
+      mapped = GPU::Native.gpu_core_buffer_map(@handle)
+      GPU.raise_last if mapped == nil
+      i = 0
+      while i < k
+        out << NArray.load(mapped, dtype, i)
+        i += 1
+      end
+      GPU::Native.gpu_core_buffer_unmap(@handle)
+      out
+    end
+
+    # #seq(start = 0, step = 1): self, filled in row-major order with start,
+    # start + step, ... On an integer array with Integer arguments the values
+    # are integers and wrap around.
+    def seq(start = 0, step = 1)
+      NArray.check_number(start)
+      NArray.check_number(step)
+      return self if NArray.buffer_count(@handle) == 0
+      dtype = GPU::Native.gpu_core_buffer_dtype(@handle)
+      status = 0
+      if dtype != GPU::Native::GPU_CORE_DTYPE_FLOAT32 && start.is_a?(Integer) && step.is_a?(Integer)
+        status = GPU::NANative.gpu_na_seq_int(@handle, NArray.element_value(dtype, start),
+                                              NArray.element_value(dtype, step))
+      else
+        status = GPU::NANative.gpu_na_seq_float(@handle, start.to_f, step.to_f)
+      end
+      GPU.raise_last if status != 0
+      self
+    end
+
+    # #fill(value): self, every element set to value.
+    def fill(value)
+      NArray.check_number(value)
+      return self if NArray.buffer_count(@handle) == 0
+      v = NArray.element_value(GPU::Native.gpu_core_buffer_dtype(@handle), value)
+      status = 0
+      if v.is_a?(Integer)
+        status = GPU::NANative.gpu_na_fill_int(@handle, v)
+      else
+        status = GPU::NANative.gpu_na_fill_float(@handle, v.to_f)
+      end
+      GPU.raise_last if status != 0
+      self
+    end
+
+    # Element-wise, on the GPU. Between two arrays NumPy's broadcasting; with
+    # an Integer an integer array keeps its dtype, and a Float makes float32.
+    def +(other)
+      NArray.binop(self, GPU::NANative::GPU_NA_ADD, "+", other)
+    end
+
+    def -(other)
+      NArray.binop(self, GPU::NANative::GPU_NA_SUB, "-", other)
+    end
+
+    def *(other)
+      NArray.binop(self, GPU::NANative::GPU_NA_MUL, "*", other)
+    end
+
+    def /(other)
+      NArray.binop(self, GPU::NANative::GPU_NA_DIV, "/", other)
+    end
+
+    # #-@: negation, as a * -1. On the unsigned dtypes it wraps around.
+    def -@
+      NArray.wrap(self.class, GPU::NANative.gpu_na_neg(@handle))
+    end
+
+    # #reshape(2, 3), #reshape([2, 3]): a new array with the same elements in
+    # row-major order. One extent may be nil (Numo) or -1 (NumPy), and is
+    # then inferred.
+    def reshape(*shape)
+      extents = NArray.shape_from_args(shape, true)
+      NArray.wrap(self.class, GPU::NANative.gpu_na_reshape(@handle, extents.size, extents))
+    end
+
+    # #[] with one index per dimension: an Integer (negative counts from the
+    # end, and the dimension is dropped), a Range (negative ends count from
+    # the end) or true (the whole dimension). Every index an Integer reads
+    # the element on the host. The indices are checked in order, the core
+    # checking each after it is read, so that the first wrong one is reported.
+    def [](*index)
+      count = index.size
+      GPU.raise_last if GPU::NANative.gpu_na_check_index_count(@handle, count) != 0
+      kinds = []
+      begins = []
+      ends = []
+      element = true
+      d = 0
+      while d < count
+        ix = index[d]
+        kind = GPU::NANative::GPU_NA_INDEX_INT
+        b = 0
+        e = 0
+        if NArray.big?(ix)
+          raise IndexError, "index #{ix} is out of range for dimension #{d} of shape #{NArray.shape_text(NArray.buffer_shape(@handle))}"
+        elsif ix.is_a?(Integer)
+          b = ix
+        elsif ix == true
+          kind = GPU::NANative::GPU_NA_INDEX_ALL
+          element = false
+        elsif ix.is_a?(Range)
+          # A Range has no end past 64 bits here: Spinel refuses to build one,
+          # so the RangeError of the binding for mruby for it has no twin.
+          rb = ix.begin
+          re = ix.end
+          if (!rb.nil? && !rb.is_a?(Integer)) || (!re.nil? && !re.is_a?(Integer))
+            raise TypeError, "a Range index needs Integer ends, got #{ix}"
+          end
+          kind = GPU::NANative::GPU_NA_INDEX_RANGE
+          kind |= GPU::NANative::GPU_NA_RANGE_EXCL if ix.exclude_end?
+          if rb.nil?
+            kind |= GPU::NANative::GPU_NA_RANGE_NO_BEGIN
+          else
+            b = rb
+          end
+          if re.nil?
+            kind |= GPU::NANative::GPU_NA_RANGE_NO_END
+          else
+            e = re
+          end
+          element = false
+        else
+          raise TypeError, "an index must be an Integer, a Range or true, got #{ix.class}"
+        end
+        GPU.raise_last if GPU::NANative.gpu_na_check_index(@handle, d, kind, b, e) != 0
+        kinds << kind
+        begins << b
+        ends << e
+        d += 1
+      end
+      if element
+        at = GPU::NANative.gpu_na_element_index(@handle, count, begins)
+        GPU.raise_last if at < 0
+        dtype = GPU::Native.gpu_core_buffer_dtype(@handle)
+        mapped = GPU::Native.gpu_core_buffer_map(@handle)
+        GPU.raise_last if mapped == nil
+        value = NArray.load(mapped, dtype, at)
+        GPU::Native.gpu_core_buffer_unmap(@handle)
+        return value
+      end
+      NArray.wrap(self.class, GPU::NANative.gpu_na_slice(@handle, count, kinds, begins, ends))
+    end
+
+    # #sum: a Float for float32, an Integer for the integer dtypes (exact).
+    def sum
+      out = IO::Buffer.new(8)
+      if GPU::Native.gpu_core_buffer_dtype(@handle) == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+        GPU.raise_last if GPU::NANative.gpu_na_sum_float(@handle, out) != 0
+        return out.get_value(:f64, 0)
+      end
+      GPU.raise_last if GPU::NANative.gpu_na_sum_int(@handle, out) != 0
+      out.get_value(:s64, 0)
+    end
+
+    # --- What the methods above share. Class methods, so that an array has
+    # --- no instance methods that the binding for mruby does not give it but
+    # --- #handle and #adopt, which the bindings of the other gems use.
+
+    # The buffer's element count and shape. For a complex array these count
+    # the part dimension too, as the binding for mruby does: mrblib adjusts
+    # GPU::SComplex's own #size, #ndim and #shape.
+    def self.buffer_count(handle)
+      n = GPU::NANative.gpu_na_count(handle)
+      GPU.raise_last if n < 0
+      n
+    end
+
+    def self.buffer_shape(handle)
+      n = GPU::Native.gpu_core_buffer_ndim(handle)
+      dims = []
+      d = 0
+      while d < n
+        dims << GPU::Native.gpu_core_buffer_dim(handle, d)
+        d += 1
+      end
+      dims
+    end
+
+    # A shape from the arguments of new and reshape: Integers, or one Array
+    # of Integers. With `infer`, one extent may be nil or -1, and is -1 in
+    # what this returns.
+    def self.shape_from_args(args, infer)
+      list = args
+      list = args[0] if args.size == 1 && args[0].is_a?(Array)
+      GPU.raise_last if GPU::NANative.gpu_na_check_ndim(list.size) != 0
+      extents = []
+      inferred = false
+      d = 0
+      while d < list.size
+        e = list[d]
+        if infer && (e.nil? || (e.is_a?(Integer) && e == -1))
+          raise GPU::ShapeError, "only one extent of a shape can be inferred" if inferred
+          inferred = true
+          extents << -1
+        elsif NArray.big?(e)
+          raise ArgumentError, "array size #{e} is outside 0 .. 4294967295"
+        elsif e.is_a?(Integer)
+          GPU.raise_last if GPU::NANative.gpu_na_check_extent(e) != 0
+          extents << e
+        else
+          raise TypeError, "an extent must be an Integer, got #{e.class}"
+        end
+        d += 1
+      end
+      extents
+    end
+
+    def self.check_number(v)
+      unless v.is_a?(Integer) || v.is_a?(Float)
+        raise TypeError, "an element must be an Integer or a Float, got #{v.class}"
+      end
+    end
+
+    # An Integer that the int64_t of the core's functions cannot hold, such
+    # as 2**64. The binding for mruby has the same rules for what mruby-bigint
+    # makes of it, an Integer too large for mrb_int.
+    def self.big?(v)
+      v.is_a?(Integer) && (v < -9223372036854775807 - 1 || v > 9223372036854775807)
+    end
+
+    # The value that a number has as an element of `dtype`. Only a big
+    # Integer changes: it becomes its low 32 bits in an integer array (an
+    # Integer wraps around), and a Float in a float32 array.
+    def self.element_value(dtype, v)
+      return v unless NArray.big?(v)
+      return v.to_f if dtype == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+      bits = v % 4294967296
+      bits >= 2147483648 ? bits - 4294967296 : bits
+    end
+
+    # One element of a mapping: a Float for float32, else an Integer.
+    def self.load(mapped, dtype, index)
+      if dtype == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+        GPU::NANative.gpu_na_load_float(mapped, dtype, index)
+      else
+        GPU::NANative.gpu_na_load_int(mapped, dtype, index)
+      end
+    end
+
+    # The elements of dimension d and below, nested; `base` counts the
+    # elements before them in row-major order, in units of dimension d.
+    def self.read_level(mapped, dtype, dims, d, base)
+      out = []
+      i = 0
+      if d + 1 == dims.size
+        while i < dims[d]
+          out << NArray.load(mapped, dtype, base * dims[d] + i)
+          i += 1
+        end
+      else
+        while i < dims[d]
+          out << NArray.read_level(mapped, dtype, dims, d + 1, base * dims[d] + i)
+          i += 1
+        end
+      end
+      out
+    end
+
+    # #to_a of an array without elements: Arrays nested down to the first
+    # extent of 0.
+    def self.empty_level(dims, d)
+      out = []
+      return out if d + 1 >= dims.size
+      i = 0
+      while i < dims[d]
+        out << NArray.empty_level(dims, d + 1)
+        i += 1
+      end
+      out
+    end
+
+    # "[2, 3]"
+    def self.shape_text(dims)
+      "[" + dims.join(", ") + "]"
+    end
+
+    # The checks of cast_from_array: every level has the extent of its
+    # dimension, and the leaves are numbers.
+    def self.check_nested(ary, d, dims)
+      unless ary.is_a?(Array) && ary.size == dims[d]
+        raise GPU::ShapeError, "the nested Array is not rectangular: expected shape #{NArray.shape_text(dims)}"
+      end
+      i = 0
+      while i < dims[d]
+        e = ary[i]
+        if d + 1 < dims.size
+          NArray.check_nested(e, d + 1, dims)
+        elsif e.is_a?(Array)
+          raise GPU::ShapeError,
+                "the nested Array is not rectangular, or has more than #{GPU::Native::GPU_CORE_MAX_DIMS} dimensions"
+        else
+          NArray.check_number(e)
+        end
+        i += 1
+      end
+    end
+
+    # Stores what check_nested has checked, in row-major order.
+    def self.store_nested(mapped, dtype, ary, d, dims, base)
+      i = 0
+      while i < dims[d]
+        e = ary[i]
+        at = base * dims[d] + i
+        if d + 1 < dims.size
+          NArray.store_nested(mapped, dtype, e, d + 1, dims, at)
+        else
+          v = NArray.element_value(dtype, e)
+          if v.is_a?(Integer)
+            GPU::NANative.gpu_na_store_int(mapped, dtype, at, v)
+          else
+            GPU::NANative.gpu_na_store_float(mapped, dtype, at, v.to_f)
+          end
+        end
+        i += 1
+      end
+    end
+
+    def self.cast_from_array(klass, ary)
+      # GPU::SComplex.cast([[re, im], ...]): the nested Array that #to_a gives,
+      # with each element as a pair. It is the float32 buffer as it is.
+      complex_out = klass == GPU::SComplex
+      dtype = complex_out ? GPU::Native::GPU_CORE_DTYPE_FLOAT32 : klass.dtype_code
+      # The shape is read along the first element of each level.
+      dims = []
+      level = ary
+      while level.is_a?(Array) && dims.size < GPU::Native::GPU_CORE_MAX_DIMS
+        dims << level.size
+        break if level.size == 0
+        level = level[0]
+      end
+      if complex_out && (dims.size < 2 || dims[-1] != 2)
+        raise GPU::ShapeError, "GPU::SComplex.cast expects every element as [re, im], nested like #to_a"
+      end
+      NArray.check_nested(ary, 0, dims)
+      # A complex array of shape S is made from S, and gets the part
+      # dimension and its tag from the core.
+      handle = nil
+      if complex_out
+        handle = GPU::NANative.gpu_na_create_complex(dims.size - 1, dims)
+      else
+        handle = GPU::NANative.gpu_na_create(dtype, dims.size, dims)
+      end
+      a = NArray.wrap(klass, handle)
+      if NArray.buffer_count(a.handle) > 0
+        mapped = GPU::Native.gpu_core_buffer_map(a.handle)
+        GPU.raise_last if mapped == nil
+        NArray.store_nested(mapped, dtype, ary, 0, dims, 0)
+        GPU::Native.gpu_core_buffer_unmap(a.handle)
+      end
+      a
+    end
+
+    # c = a (op) b. Between two arrays the result has the class of the
+    # operand that already has its dtype, so that a subclass keeps its class;
+    # a complex result, the class of the complex operand.
+    def self.binop(a, op, sym, other)
+      if other.is_a?(NArray)
+        handle = GPU::NANative.gpu_na_binop(op, a.handle, other.handle)
+        GPU.raise_last if handle == nil
+        a_complex = GPU::NANative.gpu_na_is_complex(a.handle) != 0
+        b_complex = GPU::NANative.gpu_na_is_complex(other.handle) != 0
+        own = a_complex ||
+              (!b_complex && GPU::Native.gpu_core_buffer_dtype(handle) == GPU::Native.gpu_core_buffer_dtype(a.handle))
+        return NArray.wrap(own ? a.class : other.class, handle)
+      end
+      if other.is_a?(Integer) || other.is_a?(Float)
+        float32 = GPU::Native.gpu_core_buffer_dtype(a.handle) == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+        if !float32 && other.is_a?(Integer)
+          # Integer arithmetic runs in 32 bits, and the core refuses what does
+          # not fit; it never sees an Integer too large for 64 bits.
+          raise RangeError, "integer scalar #{other} does not fit in 32 bits" if NArray.big?(other)
+          return NArray.wrap(a.class, GPU::NANative.gpu_na_binop_int(op, a.handle, other))
+        end
+        klass = float32 ? a.class : GPU::SFloat
+        return NArray.wrap(klass, GPU::NANative.gpu_na_binop_float(op, a.handle, other.to_f))
+      end
+      raise TypeError,
+            "GPU::NArray##{sym} expects an NArray or a Numeric on the right " \
+            "(write `narray #{sym} scalar`, not `scalar #{sym} narray`); got #{other.class}"
+    end
+  end
+
+  # One class per dtype of the runtime.
+  class SFloat < NArray
+    def self.dtype_code
+      GPU::Native::GPU_CORE_DTYPE_FLOAT32
+    end
+
+    # #rfft: the n-point DFT of this real array, all n bins, as a GPU::SComplex.
+    def rfft
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_rfft(@handle))
+    end
+
+    # #fft2: the two-dimensional DFT of a [rows, cols] array, like
+    # numpy.fft.fft2: the full spectrum, not scaled.
+    def fft2
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_fft2(@handle))
+    end
+
+    # #ifft2: the inverse of #fft2, scaled by 1 / (rows * cols).
+    def ifft2
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_ifft2(@handle))
+    end
+
+    # GPU::SFloat.fftfreq(n, d = 1.0): the sample frequencies of an n-point
+    # DFT, like numpy.fft.fftfreq, as an array of the class it is called on.
+    def self.fftfreq(n, d = 1.0)
+      NArray.wrap(self, GPU::NANative.gpu_na_fftfreq(n, d.to_f))
+    end
+  end
+
+  class UInt8 < NArray
+    def self.dtype_code
+      GPU::Native::GPU_CORE_DTYPE_UINT8
+    end
+  end
+
+  class UInt16 < NArray
+    def self.dtype_code
+      GPU::Native::GPU_CORE_DTYPE_UINT16
+    end
+  end
+
+  class Int32 < NArray
+    def self.dtype_code
+      GPU::Native::GPU_CORE_DTYPE_INT32
+    end
+  end
+
+  # Complex float32: a float32 buffer whose last dimension is the two parts
+  # (re, im), tagged complex. mrblib adjusts the inherited shape, size and
+  # host transfer to count complex elements.
+  class SComplex < NArray
+    def fft2
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_fft2(@handle))
+    end
+
+    def ifft2
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_ifft2(@handle))
+    end
+
+    # #real: the real parts, as a GPU::SFloat of the complex array's shape.
+    def real
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_real(@handle))
+    end
+
+    # #magnitude(count = size / 2): sqrt(re^2 + im^2) of the first count bins.
+    def magnitude(count = -1)
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_magnitude(@handle, count))
+    end
+
+    # #power_spectrum(count = size / 2): re^2 + im^2 of the first count bins.
+    def power_spectrum(count = -1)
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_power_spectrum(@handle, count))
+    end
+  end
+
+  # GPU.fftfreq(n, d = 1.0): GPU::SFloat.fftfreq, called on the module.
+  def self.fftfreq(n, d = 1.0)
+    NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_fftfreq(n, d.to_f))
+  end
+
+  # GPU.init: start the device and make the built-in pipelines now, instead
+  # of at the first operation. Calling it is optional. A directory, which
+  # mruby-gpu-narray 0.2.0 read shaders from, is ignored with a warning.
+  def self.init(dir = nil)
+    unless dir.nil?
+      $stderr.puts "warning: GPU.init: the shaders are built into the program now, " \
+                   "so the directory #{dir.inspect} is ignored"
+    end
+    GPU.raise_last if GPU::NANative.gpu_na_init != 0
+    nil
+  end
+
+  # Spinel runs no final functions of gems, as mruby does. The core gives its
+  # pipelines and its table of FFT factors back here, while there is a device:
+  # at_exit runs the blocks in the reverse order of their registration, so
+  # this runs before gpu_runtime.rb's, which shuts the device down.
+  at_exit { GPU::NANative.gpu_na_shutdown }
+end
+
+require_relative "mrblib/gpu_narray"     # the shared Ruby, the same file that mruby compiles

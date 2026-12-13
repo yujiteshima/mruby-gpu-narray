@@ -1,0 +1,4 @@
+# Copies of the programs for spin pack, and spin's caches (README.md).
+# build/ is ignored by the top-level .gitignore.
+bin/
+.cache/

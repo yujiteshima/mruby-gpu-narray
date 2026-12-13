@@ -1,0 +1,95 @@
+== classes without a dtype
+TypeError: GPU::NArray has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: GPU::SComplex has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: GPU::NArray has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: GPU::NArray has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: GPU::NArray has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: GPU::NArray has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: GPU::SComplex has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: GPU::NArray has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+== shapes
+GPU::ShapeError: a shape has 1 to 4 dimensions, got 0
+GPU::ShapeError: a shape has 1 to 4 dimensions, got 0
+GPU::ShapeError: a shape has 1 to 4 dimensions, got 5
+ArgumentError: negative array size
+ArgumentError: negative array size
+ArgumentError: array size 4294967296 exceeds the maximum of 4294967295
+TypeError: an extent must be an Integer, got String
+TypeError: an extent must be an Integer, got Float
+TypeError: an extent must be an Integer, got NilClass
+TypeError: an extent must be an Integer, got Array
+GPU::ShapeError: cannot reshape an array of shape [2, 3] (6 elements) into [4]
+GPU::ShapeError: only one extent of a shape can be inferred
+GPU::ShapeError: only one extent of a shape can be inferred
+GPU::ShapeError: cannot reshape an array of shape [2, 3] (6 elements) into [4, -1]
+GPU::ShapeError: cannot reshape an array of shape [2, 3] (6 elements) into [0, -1]
+TypeError: an extent must be an Integer, got String
+ArgumentError: negative array size
+GPU::ShapeError: a shape has 1 to 4 dimensions, got 0
+== elements
+TypeError: an element must be an Integer or a Float, got String
+TypeError: an element must be an Integer or a Float, got NilClass
+TypeError: an element must be an Integer or a Float, got String
+TypeError: an element must be an Integer or a Float, got Symbol
+TypeError: an element must be an Integer or a Float, got String
+GPU::ShapeError: the nested Array is not rectangular: expected shape [2, 2]
+GPU::ShapeError: the nested Array is not rectangular: expected shape [2, 2]
+GPU::ShapeError: the nested Array is not rectangular, or has more than 4 dimensions
+TypeError: an element must be an Integer or a Float, got NilClass
+GPU::ShapeError: the nested Array is not rectangular, or has more than 4 dimensions
+TypeError: cast expects an Array or a GPU::NArray, got String
+TypeError: cast expects an Array or a GPU::NArray, got NilClass
+GPU::ShapeError: GPU::SComplex.cast expects every element as [re, im], nested like #to_a
+GPU::ShapeError: GPU::SComplex.cast expects every element as [re, im], nested like #to_a
+TypeError: an element must be an Integer or a Float, got String
+== operators
+TypeError: GPU::NArray#+ expects an NArray or a Numeric on the right (write `narray + scalar`, not `scalar + narray`); got String
+TypeError: GPU::NArray#- expects an NArray or a Numeric on the right (write `narray - scalar`, not `scalar - narray`); got Array
+TypeError: GPU::NArray#* expects an NArray or a Numeric on the right (write `narray * scalar`, not `scalar * narray`); got NilClass
+TypeError: GPU::NArray#/ expects an NArray or a Numeric on the right (write `narray / scalar`, not `scalar / narray`); got Symbol
+GPU::ShapeError: shapes [2, 3] and [3, 2] do not broadcast (add)
+GPU::ShapeError: shapes [2, 3] and [4] do not broadcast (mul)
+RangeError: integer scalar 4294967296 does not fit in 32 bits
+RangeError: integer scalar -2147483649 does not fit in 32 bits
+RangeError: integer scalar 2147483648 does not fit in 32 bits
+RangeError: integer scalar 4294967295 does not fit in 32 bits
+== indices
+IndexError: an array of shape [2, 3] takes 2 indices, one per dimension, got 1
+IndexError: an array of shape [2, 3] takes 2 indices, one per dimension, got 0
+IndexError: an array of shape [2, 3] takes 2 indices, one per dimension, got 3
+IndexError: index 2 is out of range for dimension 0 of shape [2, 3]
+IndexError: index -3 is out of range for dimension 0 of shape [2, 3]
+IndexError: index 3 is out of range for dimension 1 of shape [2, 3]
+IndexError: index -4 is out of range for dimension 1 of shape [2, 3]
+RangeError: range 1..3 is out of range for dimension 1 of shape [2, 3]
+RangeError: range 4.. is out of range for dimension 1 of shape [2, 3]
+RangeError: range -4.. is out of range for dimension 1 of shape [2, 3]
+RangeError: range 0..2 is out of range for dimension 0 of shape [2, 3]
+RangeError: range ..3 is out of range for dimension 1 of shape [2, 3]
+TypeError: an index must be an Integer, a Range or true, got String
+TypeError: an index must be an Integer, a Range or true, got NilClass
+TypeError: an index must be an Integer, a Range or true, got FalseClass
+TypeError: a Range index needs Integer ends, got a..b
+== complex arrays
+NoMethodError: GPU::SComplex#sum is not defined yet; use #real, #magnitude or #power_spectrum
+NoMethodError: GPU::SComplex#mean is not defined yet; use #real, #magnitude or #power_spectrum
+NoMethodError: GPU::SComplex#reshape is not defined yet
+NoMethodError: GPU::SComplex#[] is not defined yet; use #real or #to_a
+NoMethodError: GPU::SComplex#cast_to is not defined; use #real, #magnitude or #power_spectrum
+NoMethodError: GPU::SComplex#seq is not defined
+NoMethodError: GPU::SComplex#fill is not defined
+TypeError: a GPU::SComplex cannot be cast; use #magnitude or #power_spectrum
+TypeError: a GPU::SComplex cannot be cast; use #magnitude or #power_spectrum
+TypeError: a complex array + a real array is not supported yet: complex arrays add and subtract each other, and multiply and divide by real arrays and numbers (mruby-gpu-narray#15 adds the rest)
+== spectra
+GPU::ShapeError: rfft needs a power-of-two length >= 2, got shape [6]
+GPU::ShapeError: rfft works on one-dimensional arrays, got shape [4, 4]; use fft2 for a two-dimensional array
+GPU::ShapeError: rfft needs a power-of-two length >= 2, got shape [0]
+GPU::ShapeError: fft2 works on two-dimensional arrays, got shape [8]
+GPU::ShapeError: fft2 needs power-of-two extents, got shape [3, 4]
+GPU::ShapeError: rfft works on one-dimensional arrays, got shape [4, 4]; use fft2 for a two-dimensional array
+GPU::ShapeError: magnitude works on a one-dimensional spectrum, got shape [4, 4] (mruby-gpu-narray#15 adds abs)
+GPU::ShapeError: power_spectrum works on a one-dimensional spectrum, got shape [4, 4] (mruby-gpu-narray#15 adds abs)
+ArgumentError: fftfreq needs n >= 1, got 0
+ArgumentError: fftfreq needs n >= 1, got -1
+ArgumentError: fftfreq needs n >= 1, got 0

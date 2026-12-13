@@ -1,0 +1,24 @@
+== the version of gpu_narray_core.h
+true
+0
+== an array of a buffer that the runtime's core made
+GPU::UInt8
+[2, 3]
+[[1, 2, 3], [4, 5, 6]]
+[[2, 4, 6], [8, 10, 12]]
+1
+2
+6
+0
+== a complex array is a tagged float32 buffer
+0
+true
+1
+[2, 1]
+[16, 8]
+== a failure of the core, raised by wrap
+GPU::ShapeError: a shape has 1 to 4 dimensions, got 5
+GPU::ShapeError: cannot reshape an array of shape [2, 3] (6 elements) into [7]
+ArgumentError: negative array size
+== the finalizer of adopt releases the buffer
+arrays alive after 100 were dropped, beyond those before: 0

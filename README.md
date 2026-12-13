@@ -427,7 +427,7 @@ packing assumes a little-endian host, which every target is.
 - A Vulkan 1.1+ loader and a compute-capable device.
   - **Target:** Raspberry Pi 5 / VideoCore VII (Mesa V3DV).
   - **Dev:** also runs on macOS via MoltenVK (portability is auto-detected).
-- mruby 3.x.
+- mruby 3.x, or [Spinel](https://github.com/matz/spinel) for [the Spinel form](#the-spinel-form).
 - [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime), the Vulkan
   core this gem is built on (device, buffers, pipelines, the deferred batch). The build
   fetches it from GitHub unless `build_config.rb` already lists it. This gem uses only
@@ -487,13 +487,65 @@ Try it:
 ./build/host/bin/mruby /path/to/mruby-gpu-narray/test/narray_test.rb   # ALL TESTS PASSED
 ```
 
+## The Spinel form
+
+[Spinel](https://github.com/matz/spinel) compiles a Ruby program ahead of time into one
+executable. This repository is a spin package as well as an mrbgem: `spin.toml` makes it
+the package `gpu_narray`, and `require "gpu_narray"` loads [`gpu_narray.rb`](gpu_narray.rb),
+the binding for Spinel. It declares the core's functions with `ffi_func`, in
+`GPU::NANative`, and defines `GPU::NArray` and its classes over them in Ruby, with the
+methods, the checks and the messages of the binding for mruby. Then it loads
+`mrblib/gpu_narray.rb`, the Ruby that both forms share. spin compiles the core,
+`src/core/`, and never the binding for mruby. The design is mruby-gpu-runtime's
+[docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md).
+
+```toml
+# spin.toml of an application: mruby-gpu-runtime comes with it
+[dependencies]
+gpu_narray = { git = "https://github.com/yujiteshima/mruby-gpu-narray" }
+```
+
+```ruby
+require "gpu_narray"                      # the one line that mruby does not need
+bins = GPU::SFloat.cast(samples).power_spectrum
+```
+
+What each form has:
+
+| | mruby | Spinel |
+|---|---|---|
+| The dtype classes, `GPU::SComplex`, and the methods of [Status](#status--what-works-today) | Yes | Yes: the same results, errors and messages |
+| `GPU.init`, `GPU.fftfreq` | Yes | Yes |
+| Integers past 64 bits, such as `2**64` | Yes, with mruby-bigint (the default gembox) | Yes, but no Range can end at one: Spinel refuses to build it |
+| `#save_npy`, `GPU::NArray.load_npy`, `GPU::NpyError` | Yes | Not yet |
+| Arrays of the buffers that another gem's core makes | The runtime's C API, `gpu_rt_buffer_wrap` | `GPU::NArray.wrap(klass, handle)`, `#handle`, and the core's functions in `GPU::NANative` |
+
+The two bindings give the same answers because the core decides everything but the Ruby
+objects: the operations, their checks and their messages are the core's. What each
+binding does itself, reading Ruby's arguments, choosing the class of a result, and the
+messages about Ruby values, is written the same way in both. Spinel runs no final
+functions of gems, so the core gives its pipelines back in `at_exit`, before the
+runtime's binding shuts the device down.
+
+For the binding of another gem, `gpu_narray.rb` lists the rules. The one that matters
+most: an array whose handle is passed to a core function is held in a local, in `self` or
+in an argument until the call returns. The runtime's core may start a GC inside the call,
+and the GC must not free a buffer that the call is using.
+
+[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each
+with the output it must print. CI runs them on lavapipe, x86-64 and arm64, with Spinel
+built at a pinned commit (`SPINEL_COMMIT`), and once more with the runtime's stress
+switch, `GPU_CORE_GC_STRESS=1`. Seven of the eight use only what both forms have, and run
+under mruby too, where they must print the same bytes.
+
 ## How it works
 
 ```
 GPU::SFloat, UInt8, ... (mruby)             mrblib/gpu_narray.rb  (mean, inspect, zeros/ones/[])
    │  a * 2 + 1
    ▼
-src/gpu_narray.c    the binding for mruby: reads the arguments, picks the class of a result
+src/gpu_narray.c    the binding for mruby (gpu_narray.rb for Spinel): reads the arguments,
+                    picks the class of a result
    ▼
 src/core/           the core, plain C: dtypes and shapes; picks a pipeline; keeps results on the GPU
    ▼
@@ -516,7 +568,8 @@ and returns its errors as values. Whether an array is complex is in its buffer's
 (`GPU_NA_TAG_COMPLEX`), so a buffer says everything about the array it holds. The
 binding for mruby, `src/gpu_narray.c` and `src/gpu_narray_npy.c`, reads Ruby's
 arguments (nested Arrays, Ranges, Integers past 64 bits), chooses the class of a
-result, and raises what the core reports.
+result, and raises what the core reports. The binding for Spinel, `gpu_narray.rb`,
+does the same in Ruby ([The Spinel form](#the-spinel-form)).
 
 One shader, `shader/elementwise.comp`, does every element-wise operation: `+ - * /`
 between arrays and with a scalar, and the copies behind `cast`, `reshape` and slicing.

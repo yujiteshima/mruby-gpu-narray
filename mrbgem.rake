@@ -24,6 +24,11 @@ MRuby::Gem::Specification.new('mruby-gpu-narray') do |spec|
     objfile(f.relative_path_from(dir).pathmap("#{build_dir}/%X"))
   end
 
+  # The tests are test/*.rb. mruby reads test/**/*.rb by default, and
+  # test/spinel/ holds the programs that `spin test` runs on the binding for
+  # Spinel (test/spinel/README.md).
+  spec.test_rbfiles = Dir.glob(File.join(dir, 'test/*.rb')).sort
+
   # This gem reaches the GPU only through the runtime (its core, gpu_core.h,
   # and its C API, gpu_runtime.h), so it lists no library of its own: the
   # Vulkan loader, the one link dependency, comes with mruby-gpu-runtime. No

@@ -107,7 +107,7 @@ env:
   # has a .expected that its output must equal.
   #
   # Leave it empty (SPIN_TEST_DIR: '') when the gem has no binding for Spinel.
-  SPIN_TEST_DIR: ''
+  SPIN_TEST_DIR: test/spinel
 
   # The Spinel commit that the "spin test" job builds and caches. Move it in a
   # pull request of its own, which the programs of SPIN_TEST_DIR must pass.
@@ -118,10 +118,19 @@ env:
   # each of them under mruby as well, with the mruby it built (this gem and
   # TEST_GEMS), and compares the output with the same .expected that `spin
   # test` compares Spinel's with: the two bindings must print the same bytes,
-  # and mruby must exit with status 0.
+  # and mruby must exit with status 0. Here, every program of
+  # test/spinel/test but binding_test.rb, which uses what only the binding for
+  # Spinel has.
   #
   # Leave it empty (TWIN_TESTS: '') when there are none.
-  TWIN_TESTS: ''
+  TWIN_TESTS: >-
+    test/spinel/test/arrays_test.rb
+    test/spinel/test/arithmetic_test.rb
+    test/spinel/test/slicing_test.rb
+    test/spinel/test/errors_test.rb
+    test/spinel/test/spectra_test.rb
+    test/spinel/test/memory_test.rb
+    test/spinel/test/big_integers_test.rb
 
   # Whether the tests run once more with GPU_CORE_GC_STRESS=1, which makes the
   # core collect before every creation of a buffer (docs/spinel.md, section
