@@ -48,7 +48,7 @@ MRUBY_CONFIG=/path/to/build_config.rb rake
 ```
 
 The compute shaders are built into the binary as SPIR-V. It is committed, as
-C headers in `src/shader/`, so the build runs no shader compiler and the binary
+C headers in `src/core/shader/`, so the build runs no shader compiler and the binary
 reads no shader file: it still runs after it is moved to another directory.
 
 ## Changing a shader
@@ -57,7 +57,7 @@ The GLSL sources are `shader/*.comp`. After editing one, or adding one, write
 the headers again and commit the `.comp` and its header together:
 
 ```sh
-make -C shader     # shader/*.comp -> src/shader/<name>_spv.h
+make -C shader     # shader/*.comp -> src/core/shader/<name>_spv.h
 ```
 
 - Use **glslang 16.6.0** (`glslangValidator --version` prints
@@ -73,17 +73,17 @@ make -C shader     # shader/*.comp -> src/shader/<name>_spv.h
   that version, and commit the workflow and every header in one commit.
 - Until the header is written again, the build keeps using the old shader.
 - A new shader also needs a rule in `shader/Makefile`, an entry in
-  `src/gpu_pipelines.c` (its `#include`, its layout and its name) and one in
-  `PipeId` in `src/narray_internal.h`.
+  `src/core/gpu_narray_pipelines.c` (its `#include`, its layout and its name)
+  and one in `PipeId` in `src/core/gpu_narray_core_internal.h`.
 - A shader can have several builds, each with a `-D` define and a header of
   its own: `elementwise.comp` has one per output dtype, and `sum.comp` has
   `sum` and `sum_int`. `shader/Makefile` lists them.
 - `elementwise.comp` reads its operation and the dtypes of its inputs from
   specialization constants (`layout(constant_id = N)`), and
-  `src/gpu_pipelines.c` makes one pipeline for each combination in use by
-  writing the values into a copy of the module. The `constant_id` numbers are
-  the indices of `ElementwiseVariant.spec` in `src/narray_internal.h`: change
-  them together. Do not move such a choice into a push constant: an `if` on a
+  `src/core/gpu_narray_pipelines.c` makes one pipeline for each combination in
+  use by writing the values into a copy of the module. The `constant_id`
+  numbers are the indices of `ElementwiseVariant.spec` in
+  `src/core/gpu_narray_core_internal.h`: change them together. Do not move such a choice into a push constant: an `if` on a
   push constant is paid for by every element
   ([#27](https://github.com/yujiteshima/mruby-gpu-narray/issues/27)).
 
@@ -114,7 +114,7 @@ tools/.venv/bin/python tools/npy_fixtures.py
 
 The test script compares what `save_npy` writes with those files, byte for byte, since
 CI has no NumPy. To have NumPy itself load files written by the gem, after a change
-to `src/npy.c`:
+to `src/core/npy.c`:
 
 ```sh
 mkdir -p /tmp/npy && mruby tools/npy_write.rb /tmp/npy
@@ -126,34 +126,51 @@ The arrays are written out three times, in `tools/npy_fixtures.py`,
 
 ## Core and binding
 
-New C is laid out in two layers, so that it can also be compiled without mruby:
+The C is laid out in two layers, so that it can also be compiled without mruby, as
+mruby-gpu-runtime's is (its `docs/spinel.md`):
 
-- a **core** in plain C, which includes no mruby header (and so not `gpu_runtime.h`
-  either), takes and returns C types and buffers, and reports an error as a value: a
-  status and a message. `src/npy.h` and `src/npy.c` are one.
-- a **binding for mruby**, which parses arguments, wraps buffers in classes, defines
-  the methods and raises the core's errors: `src/gpu_narray_npy.c`.
+- the **core**, `src/core/`, in plain C, which includes no mruby header (and so not
+  `gpu_runtime.h` either). `gpu_narray_core.h` is its interface. It works on the
+  runtime's core (`gpu_core.h`), takes and returns C types and buffers, and reports
+  an error as a value: `gpu_core_fail()` records a kind and a message and returns -1,
+  and a function that returns a buffer returns NULL. `src/core/gpu_core.h` is a copy
+  of the runtime's, which `.github/workflows/header-copies.yml` compares with the
+  runtime's main: take it again when the runtime's changes. The .npy format,
+  `npy.h` and `npy.c`, is part of the core, with its own errors (a status and a
+  message). CI builds the core alone (the "Build the core alone" job of `ci.yml`).
+- the **binding for mruby**, `src/gpu_narray.c` and `src/gpu_narray_npy.c`, which
+  parses arguments, wraps buffers in classes, defines the methods and raises the
+  core's errors with `gpu_mrb_raise_last()`. Before a call of the core that may
+  create a buffer it calls `gpu_mrb_collect_for()`, so that a GC that the runtime's
+  core starts for device memory runs on this mrb_state.
+
+A complex array is a float32 buffer whose tag has the core's `GPU_NA_TAG_COMPLEX`, so
+a buffer says everything about its array, and the binding chooses the class of a
+result from it.
 
 Because `mrb_raise` unwinds, whatever a core hands out that has to be released must
-be given to the GC before anything can raise. `npy_open` returns an open file, and
-the binding keeps it in a data object, made before the file is opened, whose free
-function closes it.
+be given to the GC before anything can raise: the binding wraps a buffer that the core
+returns at once. `npy_open` returns an open file, and the binding keeps it in a data
+object, made before the file is opened, whose free function closes it.
 
 ## Error handling
 
-This gem does not call Vulkan itself. Buffers, pipelines and dispatches go
-through mruby-gpu-runtime's C API (`gpu_runtime.h`, the `gpu_rt_` functions),
-and the runtime checks every Vulkan result: a failed call raises an mruby
-exception (`GPU::Error` or a subclass) instead of leaving an unusable handle
-behind. To raise one of those classes here, take it from
+This gem does not call Vulkan itself. Its core reaches buffers, pipelines and
+dispatches through mruby-gpu-runtime's core (`gpu_core.h`, the `gpu_core_`
+functions), and its binding through the runtime's C API (`gpu_runtime.h`, the
+`gpu_rt_` functions). The runtime checks every Vulkan result: a failed call
+records an error of a kind, which `gpu_mrb_raise_last()` raises as `GPU::Error` or
+a subclass, instead of leaving an unusable handle behind. In the core, report a
+failure with `gpu_core_fail()` and the kind of the class it should raise; a shape
+mismatch is `GPU_CORE_SHAPE`. In the binding, take a class from
 `gpu_rt_error_class`; a shape mismatch is `GPU_RT_ERROR_SHAPE`. Please keep it that
 way, and add what is missing to the runtime rather than including `vulkan.h`
 here.
 
 Because `mrb_raise` unwinds, anything already allocated has to be released
-*before* a call that can raise. In particular, wrap a new buffer with
-`gpu_rt_buffer_wrap` as soon as it is created, before the dispatch that fills
-it, so the GC owns it if the dispatch raises.
+*before* a call that can raise. In the binding, wrap a buffer that the core returns
+with `gpu_rt_buffer_wrap` at once, so the GC owns it whatever raises next. In the
+core, a call that fails gives back what it made before it returns the error.
 
 ## Reporting issues
 
@@ -168,7 +185,8 @@ GPU behavior is environment-specific, so please include:
 
 - Keep the **only link dependency `libvulkan`** — please don't add new external
   libraries to `mrbgem.rake`.
-- Match the surrounding style (C: the existing `src/*.c`; Ruby: `mrblib`).
+- Match the surrounding style (C: the existing `src/*.c` and `src/core/*.c`;
+  Ruby: `mrblib`).
 - Add or update tests and keep `test/narray_test.rb` green.
 - One focused change per PR. In the description, say **what you verified and on
   which device** (e.g. "tested on Raspberry Pi 5 / V3D and macOS / MoltenVK").

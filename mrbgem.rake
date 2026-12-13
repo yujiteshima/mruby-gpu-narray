@@ -12,13 +12,25 @@ MRuby::Gem::Specification.new('mruby-gpu-narray') do |spec|
   # only "main".
   spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
 
-  # This gem reaches the GPU only through the runtime's C API (gpu_runtime.h),
-  # so it lists no library of its own: the Vulkan loader, the one link
-  # dependency, comes with mruby-gpu-runtime. No ncnn / SDL2 / glslang lib /
-  # OpenMP.
+  # The core: plain C in src/core/ (gpu_narray_core.h), with no mruby header
+  # (mruby-gpu-runtime's docs/spinel.md), on the runtime's core. The binding
+  # for mruby is src/*.c. mruby compiles only src/*.c by itself, so the core's
+  # files are added here. src/core/ also holds a copy of the runtime's
+  # gpu_core.h, which the core includes from beside it; the runtime exports its
+  # own src/core/ too, and .github/workflows/header-copies.yml checks that the
+  # two are the same.
+  spec.cc.include_paths << File.join(dir, 'src/core')
+  spec.objs += Dir.glob(File.join(dir, 'src/core/*.c')).map do |f|
+    objfile(f.relative_path_from(dir).pathmap("#{build_dir}/%X"))
+  end
+
+  # This gem reaches the GPU only through the runtime (its core, gpu_core.h,
+  # and its C API, gpu_runtime.h), so it lists no library of its own: the
+  # Vulkan loader, the one link dependency, comes with mruby-gpu-runtime. No
+  # ncnn / SDL2 / glslang lib / OpenMP.
 
   # The compute shaders need nothing here. Their SPIR-V is committed as
-  # headers (src/shader/<name>_spv.h, written by `make -C shader`), and
-  # src/gpu_pipelines.c includes them, so the build runs no glslang and the
-  # binary reads no shader file. See shader/Makefile.
+  # headers (src/core/shader/<name>_spv.h, written by `make -C shader`), and
+  # src/core/gpu_narray_pipelines.c includes them, so the build runs no
+  # glslang and the binary reads no shader file. See shader/Makefile.
 end

@@ -224,7 +224,7 @@ np.save("mask.npy", mask.astype(np.float32))  # GPU::NArray.load_npy("mask.npy")
   with a comment, a `u'...'` string, an escape or `+3` is rejected though
   `numpy.load` reads it.
 
-The reading and writing is `src/npy.c`, plain C that includes no mruby header;
+The reading and writing is `src/core/npy.c`, plain C that includes no mruby header;
 `src/gpu_narray_npy.c` binds it to mruby.
 
 ### Integer arithmetic
@@ -460,7 +460,7 @@ cd /path/to/mruby && MRUBY_CONFIG=build_config.rb rake
 ```
 
 The compute shaders are built into the binary. Their SPIR-V is committed as C
-headers (`src/shader/*_spv.h`, written from `shader/*.comp` by `make -C shader`),
+headers (`src/core/shader/*_spv.h`, written from `shader/*.comp` by `make -C shader`),
 so the build runs no shader compiler, and the program reads no shader file. A
 built `mruby` keeps working after it is moved to another directory, and does not
 need the gem's source tree.
@@ -493,7 +493,9 @@ Try it:
 GPU::SFloat, UInt8, ... (mruby)             mrblib/gpu_narray.rb  (mean, inspect, zeros/ones/[])
    │  a * 2 + 1
    ▼
-src/gpu_narray.c    dtypes and shapes; picks a pipeline; keeps results on the GPU
+src/gpu_narray.c    the binding for mruby: reads the arguments, picks the class of a result
+   ▼
+src/core/           the core, plain C: dtypes and shapes; picks a pipeline; keeps results on the GPU
    ▼
 mruby-gpu-runtime   dispatch_pipeline(): descriptor set → recorded into one command buffer, + barrier
                     gpu_flush():         submit → fence, once per batch, when a result is read
@@ -501,10 +503,20 @@ mruby-gpu-runtime   dispatch_pipeline(): descriptor set → recorded into one co
 shader/*.comp       elementwise (one build per output dtype, and one pipeline per
                     operation and dtypes in use) / sum / sum_int
                     fft_bitrev / fft_stage / cmag            (GLSL → SPIR-V,
-                    built into the binary from src/shader/*_spv.h)
+                    built into the binary from src/core/shader/*_spv.h)
    ▼
 Vulkan driver → GPU (VideoCore VII on the Pi, or Metal via MoltenVK on macOS)
 ```
+
+The gem is a core and a binding, as mruby-gpu-runtime is (its `docs/spinel.md`). The
+core, `src/core/` with `gpu_narray_core.h`, is plain C that includes no mruby header:
+it works on the runtime's core (`gpu_core.h`, of which `src/core/` keeps a copy that CI
+compares with the runtime's), holds every operation with its checks and their messages,
+and returns its errors as values. Whether an array is complex is in its buffer's tag
+(`GPU_NA_TAG_COMPLEX`), so a buffer says everything about the array it holds. The
+binding for mruby, `src/gpu_narray.c` and `src/gpu_narray_npy.c`, reads Ruby's
+arguments (nested Arrays, Ranges, Integers past 64 bits), chooses the class of a
+result, and raises what the core reports.
 
 One shader, `shader/elementwise.comp`, does every element-wise operation: `+ - * /`
 between arrays and with a scalar, and the copies behind `cast`, `reshape` and slicing.
@@ -518,7 +530,7 @@ What a dispatch does is in two places:
 
 - **Fixed in the pipeline**, as specialization constants of the shader: the operation,
   the dtypes of the two inputs, whether the right operand is a scalar, and how an
-  output element finds its inputs. `src/gpu_pipelines.c` writes the values into a
+  output element finds its inputs. `src/core/gpu_narray_pipelines.c` writes the values into a
   copy of the module and makes a pipeline of it, the first time a program uses that
   combination; the pipeline is kept until mruby closes. The driver compiles one
   operation on known dtypes, with no test left in it.

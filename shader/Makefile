@@ -1,9 +1,9 @@
 # Regenerate the embedded SPIR-V after editing a shader:  make -C shader
 #
-# Each header src/shader/<name>_spv.h holds one SPIR-V module, the C array
-# narray_<name>_spv, which src/gpu_pipelines.c builds into the binary. The
-# headers are committed, so building the gem needs no glslang. Commit a .comp
-# and its headers together.
+# Each header src/core/shader/<name>_spv.h holds one SPIR-V module, the C
+# array narray_<name>_spv, which src/core/gpu_narray_pipelines.c builds into
+# the binary. The headers are committed, so building the gem needs no
+# glslang. Commit a .comp and its headers together.
 #
 # A shader with one build makes the header of its own name. A shader with
 # several builds is compiled once for each, with a -D define:
@@ -16,7 +16,7 @@
 # Use glslang 16.6.0, the GLSLANG_VERSION of .github/workflows/ci.yml. CI makes
 # the headers again with that version and fails if they differ from the commit.
 GLSLANG ?= glslangValidator
-OUT = ../src/shader
+OUT = ../src/core/shader
 
 PLAIN = sum fft_bitrev fft_stage fft_stage4 cmag
 ELEMENTWISE = f32 i32 u16 u8

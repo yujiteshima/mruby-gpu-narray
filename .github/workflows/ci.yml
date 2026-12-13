@@ -31,7 +31,10 @@ env:
   # starts with "SKIP". 'true' here: the script skips one test only on a device
   # that allows more than 64M elements per dispatch, and lavapipe does not.
   # Set it to 'false' if your script skips tests on purpose on lavapipe. The DOWNSTREAM
-  # suites never check this: their scripts belong to other gems.
+  # suites never check this: their scripts belong to other gems. With 'true',
+  # the first `spin test` also fails when a program skips itself, and the run
+  # with GPU_CORE_GC_STRESS=1 (GC_STRESS) fails when a program skips itself
+  # for a reason that does not name GPU_CORE_GC_STRESS.
   FAIL_ON_SKIP: 'true'
 
   # Test-only gems inside this repository: directories relative to the
@@ -51,7 +54,7 @@ env:
   #   it, in order. Here, those are the built-in shaders.
   #
   # Leave it empty (SPIRV_FILES: '') when the repository ships no SPIR-V.
-  SPIRV_FILES: src/shader/*_spv.h
+  SPIRV_FILES: src/core/shader/*_spv.h
 
   # What spirv-val validates against (its --target-env). The runtime asks for
   # Vulkan 1.1.
@@ -78,6 +81,63 @@ env:
   GLSLANG_VERSION: '16.6.0'
   GLSLANG_SHA256: 2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce
 
+  # The core: the C files, relative to the repository root and separated by
+  # spaces, that must build with no mruby header and no Spinel header
+  # (docs/spinel.md in mruby-gpu-runtime). The "Build the core alone" job
+  # compiles each of them with -Wall -Werror and no mruby include path, so a
+  # core file that includes mruby.h fails there. The include path is the
+  # directories of the matched files. It fails if a pattern matches nothing.
+  # Here, src/core/ holds a copy of the runtime's gpu_core.h, which
+  # header-copies.yml compares with the runtime's.
+  #
+  # Leave it empty (CORE_SOURCES: '') when the gem has no core yet.
+  CORE_SOURCES: src/core/*.c
+
+  # Libraries the core links against, separated by spaces, without -l. When
+  # set, the job also links the core's objects with an empty main() and these
+  # libraries, so the core must need nothing from the binding either.
+  #
+  # Leave it empty (CORE_LIBRARIES: '') for a core that needs another gem's
+  # core to link. Here, it needs the runtime's.
+  CORE_LIBRARIES: ''
+
+  # The binding for Spinel: the directory, relative to the repository root, of
+  # the spin application whose test/*.rb programs the "spin test" job runs.
+  # Its spin.toml names this checkout as a path dependency, and each program
+  # has a .expected that its output must equal.
+  #
+  # Leave it empty (SPIN_TEST_DIR: '') when the gem has no binding for Spinel.
+  SPIN_TEST_DIR: ''
+
+  # The Spinel commit that the "spin test" job builds and caches. Move it in a
+  # pull request of its own, which the programs of SPIN_TEST_DIR must pass.
+  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+
+  # Programs of SPIN_TEST_DIR, relative to the repository root and separated
+  # by spaces, that use only what both forms have. This gem's own suite runs
+  # each of them under mruby as well, with the mruby it built (this gem and
+  # TEST_GEMS), and compares the output with the same .expected that `spin
+  # test` compares Spinel's with: the two bindings must print the same bytes,
+  # and mruby must exit with status 0.
+  #
+  # Leave it empty (TWIN_TESTS: '') when there are none.
+  TWIN_TESTS: ''
+
+  # Whether the tests run once more with GPU_CORE_GC_STRESS=1, which makes the
+  # core collect before every creation of a buffer (docs/spinel.md, section
+  # 5): a binding that leaves an array in use unreachable then fails at once.
+  # What that collection frees goes back to the device, not to the pool, and
+  # the host record of every freed buffer is kept, overwritten, so a handle
+  # used after its buffer was freed does not read the next buffer (README.md,
+  # "Memory and the GC"). With 'true', this gem's own suite runs a second time
+  # with it, and so does `spin test` when SPIN_TEST_DIR is set. A test that
+  # counts the core's collections or the pool's hits cannot expect the same
+  # numbers then: it checks less, or a Spinel program skips itself (exit
+  # status 77) with a reason that names GPU_CORE_GC_STRESS.
+  #
+  # Set it to 'false' when the gem's tests do not create buffers.
+  GC_STRESS: 'true'
+
   # Gems that build on this one. Each line adds one suite, which builds those
   # gems on top of this checkout and runs their tests, so a change here that
   # breaks them shows up before it is merged. The format of a line is:
@@ -93,6 +153,8 @@ env:
   # Leave it empty (DOWNSTREAM: '') when no gem builds on this one.
   DOWNSTREAM: |
     kernel test/kernel_test.rb yujiteshima/mruby-gpu-kernel@main
+    image test/image_test.rb yujiteshima/mruby-gpu-image@main
+    camera test/camera_test.rb yujiteshima/mruby-gpu-camera@main
 # ---- End of inputs ----
 
 jobs:
@@ -240,6 +302,176 @@ jobs:
           echo "spirv-val ($SPIRV_TARGET_ENV): $count modules, $failed rejected" >> "$GITHUB_STEP_SUMMARY"
           [ "$failed" -eq 0 ]
 
+  # The core is plain C (CORE_SOURCES). This job builds it with nothing of
+  # mruby: each file compiles with -Wall -Werror and no mruby include path,
+  # with gcc and with clang, and with CORE_LIBRARIES the objects link into a
+  # program by themselves.
+  core:
+    name: Build the core alone (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Vulkan headers
+        if: env.CORE_SOURCES != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libvulkan-dev
+          "$CC" --version | head -1
+
+      - name: Compile each file
+        if: env.CORE_SOURCES != ''
+        shell: bash
+        run: |
+          # Split the input into patterns without expanding them yet, so a
+          # pattern that matches nothing is noticed.
+          set -f; patterns=($CORE_SOURCES); set +f
+          files=()
+          for pattern in "${patterns[@]}"; do
+            matched=$(compgen -G "$pattern" || true)
+            if [ -z "$matched" ]; then
+              echo "::error::CORE_SOURCES: no file matches $pattern"
+              exit 1
+            fi
+            while IFS= read -r file; do files+=("$file"); done <<< "$matched"
+          done
+          includes=$(for file in "${files[@]}"; do dirname "$file"; done | sort -u | sed 's/^/-I/')
+          mkdir -p "$RUNNER_TEMP/core"
+          failed=0
+          for file in "${files[@]}"; do
+            object="$RUNNER_TEMP/core/$(echo "$file" | tr / _).o"
+            if "$CC" -std=gnu99 -O2 -Wall -Werror $includes -c "$file" -o "$object"; then
+              echo "compiled: $file"
+            else
+              echo "::error file=$file::$file does not build alone with $CC -Wall -Werror"
+              failed=$((failed + 1))
+            fi
+          done
+          echo "The core alone, $CC: ${#files[@]} files, $failed failed" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+
+      - name: Link the objects with an empty main()
+        if: env.CORE_SOURCES != '' && env.CORE_LIBRARIES != ''
+        shell: bash
+        run: |
+          echo 'int main(void) { return 0; }' > "$RUNNER_TEMP/core-main.c"
+          libraries=$(for library in $CORE_LIBRARIES; do echo "-l$library"; done)
+          "$CC" "$RUNNER_TEMP/core-main.c" "$RUNNER_TEMP"/core/*.o $libraries -o "$RUNNER_TEMP/core-alone"
+          echo "linked: the core with $libraries"
+
+  # The binding for Spinel, on lavapipe: `spin test` in SPIN_TEST_DIR, with
+  # Spinel built at SPINEL_COMMIT. spin compiles the core from this checkout
+  # and each program against it, and each output must equal its .expected.
+  spinel:
+    name: spin test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      # How Spinel is built: the Ruby that runs its build, and the commands,
+      # run with bash -e. The cache key holds a hash of both, so changing
+      # them builds Spinel again instead of restoring one built the old way.
+      SPINEL_RUBY: '3.4'
+      SPINEL_BUILD: |
+        git clone --quiet https://github.com/matz/spinel.git "$RUNNER_TEMP/spinel-src"
+        cd "$RUNNER_TEMP/spinel-src"
+        git checkout --quiet "$SPINEL_COMMIT"
+        make deps
+        make -j"$(nproc)"
+        make install PREFIX="$RUNNER_TEMP/spinel"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the toolchain and Mesa lavapipe
+        if: env.SPIN_TEST_DIR != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential mesa-vulkan-drivers libvulkan-dev vulkan-tools
+          echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> "$GITHUB_ENV"
+          # spin keeps compiled package C and fetched packages under
+          # XDG_CACHE_HOME, shared by every checkout of a package version.
+          echo "XDG_CACHE_HOME=$RUNNER_TEMP/spin-cache" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/spinel/bin" >> "$GITHUB_PATH"
+
+      - name: Name the Spinel cache
+        id: spinel-key
+        if: env.SPIN_TEST_DIR != ''
+        shell: bash
+        run: |
+          build=$(printf 'ruby %s\n%s' "$SPINEL_RUBY" "$SPINEL_BUILD" | sha256sum | cut -c1-16)
+          echo "key=spinel-$SPINEL_COMMIT-$RUNNER_OS-$RUNNER_ARCH-$build" >> "$GITHUB_OUTPUT"
+
+      # The toolchain as `make install` lays it out. The compiler needs more
+      # than bin/ and lib/ of its build tree (builtins/, packages/), and the
+      # installed tree has all of it.
+      - name: Restore Spinel
+        id: spinel
+        if: env.SPIN_TEST_DIR != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/spinel
+          key: ${{ steps.spinel-key.outputs.key }}
+
+      # Building Spinel runs Ruby with Prism, which Ubuntu 24.04's Ruby 3.2
+      # does not have.
+      - uses: ruby/setup-ruby@v1
+        if: env.SPIN_TEST_DIR != '' && steps.spinel.outputs.cache-hit != 'true'
+        with:
+          ruby-version: ${{ env.SPINEL_RUBY }}
+
+      - name: Build Spinel
+        if: env.SPIN_TEST_DIR != '' && steps.spinel.outputs.cache-hit != 'true'
+        run: bash -e -c "$SPINEL_BUILD"
+
+      - name: Run spin test
+        if: env.SPIN_TEST_DIR != ''
+        shell: bash
+        run: |
+          spinel --version
+          vulkaninfo --summary | grep -E 'deviceName|driverName'
+          cd "$SPIN_TEST_DIR"
+          status=0
+          spin test | tee "$RUNNER_TEMP/spin-test.log" || status=$?
+          echo "spin test, $RUNNER_ARCH: $(tail -1 "$RUNNER_TEMP/spin-test.log")" >> "$GITHUB_STEP_SUMMARY"
+          # Without GPU_CORE_GC_STRESS no program may skip itself (see FAIL_ON_SKIP).
+          if [ "$FAIL_ON_SKIP" = true ] && grep -q '^skip ' "$RUNNER_TEMP/spin-test.log"; then
+            echo "::error::spin test skipped a program: $(grep -m1 '^skip ' "$RUNNER_TEMP/spin-test.log")"
+            status=1
+          fi
+          exit "$status"
+
+      - name: Run spin test with GPU_CORE_GC_STRESS=1
+        # GC_STRESS: the same programs, with a collection before every
+        # creation. spin test builds nothing again; it runs each program.
+        if: env.SPIN_TEST_DIR != '' && env.GC_STRESS == 'true'
+        shell: bash
+        env:
+          GPU_CORE_GC_STRESS: '1'
+        run: |
+          cd "$SPIN_TEST_DIR"
+          status=0
+          spin test | tee "$RUNNER_TEMP/spin-test-stress.log" || status=$?
+          echo "spin test with GPU_CORE_GC_STRESS=1, $RUNNER_ARCH: $(tail -1 "$RUNNER_TEMP/spin-test-stress.log")" >> "$GITHUB_STEP_SUMMARY"
+          # A program may skip itself here only for the switch, and its reason
+          # says so (see FAIL_ON_SKIP).
+          other=$(grep '^skip ' "$RUNNER_TEMP/spin-test-stress.log" | grep -v 'GPU_CORE_GC_STRESS' || true)
+          if [ "$FAIL_ON_SKIP" = true ] && [ -n "$other" ]; then
+            echo "::error::spin test with GPU_CORE_GC_STRESS=1 skipped a program for another reason: $(echo "$other" | head -1)"
+            status=1
+          fi
+          exit "$status"
+
   test:
     name: ${{ matrix.suite.name }} (mruby ${{ matrix.mruby }}, ${{ matrix.os }})
     needs: suites
@@ -343,5 +575,61 @@ jobs:
           # This gem's own suite must not leave tests out (see FAIL_ON_SKIP).
           if [ -z "$SUITE_REPOS" ] && [ "$FAIL_ON_SKIP" = true ] && grep -q '^SKIP' "$RUNNER_TEMP/test.log"; then
             echo "::error::$SUITE_TEST skipped tests: $(grep -m1 '^SKIP' "$RUNNER_TEMP/test.log")"
+            exit 1
+          fi
+
+      - name: Run the programs that both forms run
+        # TWIN_TESTS: the output under mruby must equal the .expected that
+        # `spin test` compares Spinel's output with.
+        if: matrix.suite.repos == '' && env.TWIN_TESTS != ''
+        shell: bash
+        run: |
+          set -f; patterns=($TWIN_TESTS); set +f
+          count=0
+          failed=0
+          for pattern in "${patterns[@]}"; do
+            files=$(compgen -G "$pattern" || true)
+            if [ -z "$files" ]; then
+              echo "::error::TWIN_TESTS: no file matches $pattern"
+              exit 1
+            fi
+            while IFS= read -r file; do
+              count=$((count + 1))
+              if [ ! -f "$file.expected" ]; then
+                echo "::error file=$file::TWIN_TESTS: $file has no $file.expected"
+                failed=$((failed + 1))
+                continue
+              fi
+              status=0
+              "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$file" > "$RUNNER_TEMP/twin.out" 2>&1 || status=$?
+              same=true
+              diff -u "$file.expected" "$RUNNER_TEMP/twin.out" || same=false
+              if [ "$status" -ne 0 ]; then
+                echo "::error file=$file::$file exits with status $status under mruby"
+                failed=$((failed + 1))
+              elif [ "$same" = false ]; then
+                echo "::error file=$file::$file prints under mruby what its .expected does not have"
+                failed=$((failed + 1))
+              else
+                echo "same bytes as Spinel: $file"
+              fi
+            done <<< "$files"
+          done
+          echo "Both forms, mruby $MRUBY_VERSION, $RUNNER_ARCH: $count programs, $failed differ" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+
+      - name: Test with GPU_CORE_GC_STRESS=1
+        # GC_STRESS: this gem's own suite once more, with a collection before
+        # every creation of a buffer.
+        if: matrix.suite.repos == '' && env.GC_STRESS == 'true'
+        shell: bash
+        env:
+          GPU_CORE_GC_STRESS: '1'
+        run: |
+          "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$SUITE_TEST" | tee "$RUNNER_TEMP/test-stress.log"
+          echo "$SUITE_NAME with GPU_CORE_GC_STRESS=1, mruby $MRUBY_VERSION, $RUNNER_ARCH: $(grep -E '^[0-9]+ tests, ' "$RUNNER_TEMP/test-stress.log" | tail -1)" >> "$GITHUB_STEP_SUMMARY"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test-stress.log"
+          if [ "$FAIL_ON_SKIP" = true ] && grep -q '^SKIP' "$RUNNER_TEMP/test-stress.log"; then
+            echo "::error::$SUITE_TEST skipped tests: $(grep -m1 '^SKIP' "$RUNNER_TEMP/test-stress.log")"
             exit 1
           fi

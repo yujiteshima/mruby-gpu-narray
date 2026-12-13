@@ -8,9 +8,9 @@
 //
 // What a pipeline does is fixed when it is created, by the specialization
 // constants below: the operation, the dtypes of the inputs, and how an output
-// element finds its inputs. src/gpu_pipelines.c creates one pipeline for each
-// combination a program uses, the first time it is used, by writing the
-// values into a copy of this module. So the `if`s on these constants cost
+// element finds its inputs. src/core/gpu_narray_pipelines.c creates one
+// pipeline for each combination a program uses, the first time it is used, by
+// writing the values into a copy of this module. So the `if`s on these constants cost
 // nothing when the shader runs: the driver's compiler removes every path but
 // one.
 //
@@ -64,8 +64,9 @@ const uint B_SCALAR = 1u;  // b is pc.scalar
 const uint B_ARRAY  = 2u;  // b is the buffer
 
 // Fixed per pipeline. The constant_id numbers are the indices of
-// ElementwiseVariant's fields (src/narray_internal.h). The values here are
-// only what the module holds before src/gpu_pipelines.c writes its own.
+// ElementwiseVariant's fields (src/core/gpu_narray_core_internal.h). The
+// values here are only what the module holds before
+// src/core/gpu_narray_pipelines.c writes its own.
 layout(constant_id = 0) const uint OP     = OP_ADD;
 layout(constant_id = 1) const uint ADTYPE = DT_F32;
 layout(constant_id = 2) const uint BDTYPE = DT_F32;
@@ -185,7 +186,8 @@ T element(uint i) {
     if (RANK != 0u) {
         // The host leaves no dimension of extent 1 among the last RANK, and
         // merges those that both inputs step through as one (push_index in
-        // src/gpu_narray.c), so RANK is as small as the operation allows.
+        // src/core/gpu_narray_core.c), so RANK is as small as the operation
+        // allows.
         uint r = i;
         ia = pc.aoff;
         ib = 0u;
