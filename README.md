@@ -64,11 +64,13 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Spectral | `#fft2`, `#ifft2` → `GPU::SComplex`; `SComplex#real`; `GPU.fftfreq(n, d)`; `SFloat#rfft`, `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
 | Complex | `GPU::SComplex` (complex float32): `+ -` with each other, `* /` by real arrays and numbers |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
+| Files | `#save_npy(path)`, `GPU::NArray.load_npy(path)`: NumPy's `.npy` format, every dtype |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
 | Device | `GPU.info` (device, API version, backend, `:max_workgroups`) and `GPU.device_name`, from [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime); `GPU.init` (optional) |
 
 Data lives in a `VkBuffer` the whole time; the only host copies happen in `#to_a`,
-`#head`, `#inspect` and an element read `a[i, j]`. Arithmetic, cast, reshape, slicing,
+`#head`, `#inspect`, an element read `a[i, j]`, and `#save_npy` / `load_npy`, which
+copy between the buffer and a file. Arithmetic, cast, reshape, slicing,
 reduction and the FFT are Vulkan compute dispatches.
 
 ```ruby
@@ -141,6 +143,85 @@ A value written from Ruby into an integer array (`cast`, `[]`, `fill`, `seq`) fo
 the same rules as arithmetic and cast below: an Integer wraps around, and a Float is
 truncated toward zero and saturated. Numo wraps an Integer too; NumPy 2 raises
 `OverflowError` for one that does not fit.
+
+### .npy files
+
+`save_npy` writes an array as a NumPy `.npy` file, and `load_npy` reads one, so
+recorded data opens directly in Python and data prepared there opens here.
+
+```ruby
+frame = GPU::UInt16.new(480, 640).seq
+frame.save_npy("frame.npy")                   # returns frame
+
+a = GPU::NArray.load_npy("frame.npy")         # a GPU::UInt16 of shape [480, 640]
+b = GPU::UInt16.load_npy("frame.npy")         # the same; TypeError if the file holds another dtype
+
+img.fft2.save_npy("spectrum.npy")             # complex64 of shape [rows, cols] in NumPy
+```
+
+```python
+import numpy as np
+frame = np.load("frame.npy")                  # dtype uint16, shape (480, 640)
+np.save("mask.npy", mask.astype(np.float32))  # GPU::NArray.load_npy("mask.npy")
+```
+
+| Class | NumPy dtype | In the file |
+|---|---|---|
+| `GPU::SFloat` | `float32` | `<f4` |
+| `GPU::UInt8` | `uint8` | `\|u1` |
+| `GPU::UInt16` | `uint16` | `<u2` |
+| `GPU::Int32` | `int32` | `<i4` |
+| `GPU::SComplex` | `complex64` | `<c8` |
+
+- **What is written** is format version 1.0, little-endian, in C order, and byte for
+  byte the file that `numpy.save` writes for the same array (NumPy 2.0), header
+  included. The path is used as given: `.npy` is not added to it, as `numpy.save`
+  would.
+- **A file is whole or untouched.** The array is written to a new file next to the
+  path (`<name>.<pid>-0.tmp`), which then replaces the old file, with its
+  permissions. So a failed save (a full disk) leaves what was there, a program that
+  reads the file while it is saved again sees the old one or the new one, and a
+  symbolic link stays a link to the file that was replaced. This needs permission to
+  create a file in the directory. A path that is not a regular file, such as
+  `/dev/stdout` or a named pipe, is written to directly.
+- **Complex arrays.** A `GPU::SComplex` of shape S is a float32 buffer of shape
+  S + `[2]`, and a `complex64` element is those same eight bytes: two float32, the real
+  part first. So the buffer is written as it is, under the header of a `complex64`
+  array of shape S: NumPy gets a complex array, not a float array with one dimension
+  more, and a `complex64` file becomes a `GPU::SComplex` of the same shape. A
+  `GPU::SFloat` whose last dimension happens to be 2 stays `float32` both ways, because
+  the class says which it is.
+- **What is read** is versions 1.0, 2.0 and 3.0 with those five dtypes, in C order,
+  with 1 to 4 dimensions (1 to 3 for `complex64`) and at most 2³² − 1 numbers. Also
+  read, because NumPy reads them and the bytes are the same: a dtype without a byte
+  order (`=f4`, `|f4`, `f4`), which means the reader's own, and Fortran order when at
+  most one extent is above 1, such as `(3,)` or `(1, 3)`. The file is opened once and
+  read in order, so the path can be a pipe (`/dev/stdin`), and an array never mixes
+  one file's header with another's data when the file is replaced meanwhile. Nothing
+  is converted: `GPU::SFloat.cast(GPU::NArray.load_npy(path))` converts a real array
+  on the GPU (a complex one has `#real`; `cast` does not take it).
+- **Anything else raises `GPU::NpyError`** (a `StandardError`), with the path and the
+  reason: Fortran order of an array with several extents above 1, big-endian data,
+  another dtype (`float64`, `int64`, `bool`,
+  structured, object, …), a zero-dimensional array, more dimensions, a file that is
+  not `.npy`, one that is cut short, an array too large for this machine's memory,
+  and a file that cannot be opened, read or written. For
+  the first three the message says what to save from NumPy instead, for example
+  `a.astype('<f4')` for `>f4`. Since `np.save` keeps whatever dtype the array has,
+  and NumPy's defaults are `float64` and `int64`, convert before saving:
+  `np.save(path, a.astype(np.float32))`.
+- `save_npy` reads the array, so it waits for the batch, like `to_a`. Neither goes
+  through Ruby Arrays: the file is read into, and written from, the mapped buffer.
+  On the Apple M6, a 1080 × 1920 `SFloat` (8.3 MB) saves in 1.0 ms and loads in
+  0.65 ms, where `to_a` alone takes 7 ms; 4096 × 4096 (64 MB) takes about 6 ms each
+  way.
+- `.npz` archives and memory-mapped files are not supported. A header is read as
+  NumPy writes it, in any key order and spacing, not as a Python expression: one
+  with a comment, a `u'...'` string, an escape or `+3` is rejected though
+  `numpy.load` reads it.
+
+The reading and writing is `src/npy.c`, plain C that includes no mruby header;
+`src/gpu_narray_npy.c` binds it to mruby.
 
 ### Integer arithmetic
 

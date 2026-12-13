@@ -113,4 +113,9 @@ void dispatch_elementwise(mrb_state *mrb, const ElementwiseVariant *variant, con
                           gpu_rt_buffer **bufs, const void *push_data, uint32_t push_size,
                           uint32_t group_x);
 
+/* ---- gpu_narray_npy.c ---- */
+
+/* Define GPU::NArray#save_npy, GPU::NArray.load_npy and GPU::NpyError. */
+void narray_npy_init(mrb_state *mrb, struct RClass *gpu, struct RClass *narray);
+
 #endif

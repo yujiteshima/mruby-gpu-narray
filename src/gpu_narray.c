@@ -12,6 +12,8 @@
  * It is copied to the host only on #to_a / #head and friends. Arithmetic,
  * cast, reshape and slicing run as compute dispatches.
  *
+ * GPU::NArray#save_npy and GPU::NArray.load_npy are in gpu_narray_npy.c.
+ *
  * Buffers, pipelines, dispatch and the GPU module's device and batch functions
  * (GPU.info, GPU.sync, GPU.pending, GPU.sync_mode) come from
  * mruby-gpu-runtime, through its C API (gpu_runtime.h). This gem does not call
@@ -1306,6 +1308,9 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, scomplex, "magnitude", complex_magnitude, MRB_ARGS_OPT(1));
   mrb_define_method(mrb, scomplex, "power_spectrum",
                     complex_power_spectrum, MRB_ARGS_OPT(1));
+
+  /* .npy files: gpu_narray_npy.c. */
+  narray_npy_init(mrb, gpu, narray);
 }
 
 /* mruby runs gem finals in reverse dependency order, so this runs before
