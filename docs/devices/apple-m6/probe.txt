@@ -1,0 +1,39 @@
+What mruby-gpu-runtime reports
+  device 0                       Apple M6, integrated (in use)
+  api_version                    1.1.357
+  storage_8bit                   true
+  timestamp_query                true
+  subgroups                      true
+  memory_budget                  true
+  heap_bytes                     26800603136 (24.96 GiB)
+  GPU.profile                    clock gpu: mul 11.0 us gpu, add 5.7 us gpu
+  GPU.profile(timestamps: false) clock cpu: mul 140.1 us cpu, add 140.1 us cpu
+
+From vulkaninfo (vulkaninfo.txt, GPU0)
+  deviceName                     Apple M6, PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+  driver                         MoltenVK (1.4.2)
+  apiVersion                     1.4.357
+  timestampComputeAndGraphics    true
+  timestampPeriod                1
+  compute queue family           0 of 4: QUEUE_GRAPHICS_BIT | QUEUE_COMPUTE_BIT | QUEUE_TRANSFER_BIT
+  timestampValidBits             64
+  storageBuffer8BitAccess        true
+  VK_KHR_8bit_storage            listed
+  subgroupSize                   32 (4 to 32)
+  subgroup stages                tessellation_control, fragment, compute
+  subgroup operations            basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad, rotate, rotate_clustered
+  VK_EXT_memory_budget           listed
+  heap of the buffers            0: size 32.00 GiB, budget 24.96 GiB
+
+The runtime's answers and vulkaninfo
+  storage_8bit     true   follows: storageBuffer8BitAccess true, VK_KHR_8bit_storage listed
+  timestamp_query  true   follows: timestampValidBits 64, timestampPeriod 1
+  subgroups        true   follows: compute is a subgroup stage, basic is an operation, size 32
+  memory_budget    true   follows: VK_EXT_memory_budget listed
+  heap_bytes       the budget of heap 0 when the device started, smaller than its size (vulkaninfo read a budget of 26800603136)
+  api_version      1.1.357, where vulkaninfo has 1.4.357: the runtime's instance asks for Vulkan 1.1, and this driver gives it no higher version
+
+Rows for docs/devices/README.md (put the device's link in the first cell)
+| Apple M6 | MoltenVK (1.4.2) | 1.4.357 | macOS 27.2.1, Darwin 27.2.0, arm64 | 2026-12-12 |
+| Apple M6 | true | 1 | 64 | true | 32 (4 to 32) | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad, rotate, rotate_clustered | yes |
+| Apple M6 | 1.1.357 | true | true | true | true | 24.96 GiB (budget) | gpu |

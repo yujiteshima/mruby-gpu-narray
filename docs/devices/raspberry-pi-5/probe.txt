@@ -1,0 +1,40 @@
+What mruby-gpu-runtime reports
+  device 0                       V3D 7.1.10.2, integrated (in use)
+  device 1                       llvmpipe (LLVM 20.1.2, 128 bits), cpu
+  api_version                    1.3.318
+  storage_8bit                   true
+  timestamp_query                true
+  subgroups                      true
+  memory_budget                  true
+  heap_bytes                     1035454464 (987 MiB)
+  GPU.profile                    clock gpu: mul 233.5 us gpu, add 237.3 us gpu
+  GPU.profile(timestamps: false) clock cpu: mul 274.6 us cpu, add 274.6 us cpu
+
+From vulkaninfo (vulkaninfo.txt, GPU0)
+  deviceName                     V3D 7.1.10.2, PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+  driver                         V3DV Mesa (Mesa 25.2.8-0ubuntu0.24.04.2)
+  apiVersion                     1.3.318
+  timestampComputeAndGraphics    true
+  timestampPeriod                1
+  compute queue family           0 of 1: QUEUE_GRAPHICS_BIT | QUEUE_COMPUTE_BIT | QUEUE_TRANSFER_BIT
+  timestampValidBits             64
+  storageBuffer8BitAccess        true
+  VK_KHR_8bit_storage            listed
+  subgroupSize                   16
+  subgroup stages                fragment, compute
+  subgroup operations            basic, vote, ballot, shuffle, shuffle_relative, quad
+  VK_EXT_memory_budget           listed
+  heap of the buffers            0: size 987 MiB, budget 987 MiB
+
+The runtime's answers and vulkaninfo
+  storage_8bit     true   follows: storageBuffer8BitAccess true, VK_KHR_8bit_storage listed
+  timestamp_query  true   follows: timestampValidBits 64, timestampPeriod 1
+  subgroups        true   follows: compute is a subgroup stage, basic is an operation, size 16
+  memory_budget    true   follows: VK_EXT_memory_budget listed
+  heap_bytes       the size of heap 0
+  api_version      the same as vulkaninfo's
+
+Rows for docs/devices/README.md (put the device's link in the first cell)
+| V3D 7.1.10.2 | V3DV Mesa (Mesa 25.2.8-0ubuntu0.24.04.2) | 1.3.318 | Ubuntu 24.04.4 LTS, Linux 6.8.0-1068-raspi, aarch64 | 2026-12-12 |
+| V3D 7.1.10.2 | true | 1 | 64 | true | 16 | basic, vote, ballot, shuffle, shuffle_relative, quad | yes |
+| V3D 7.1.10.2 | 1.3.318 | true | true | true | true | 987 MiB (size) | gpu |

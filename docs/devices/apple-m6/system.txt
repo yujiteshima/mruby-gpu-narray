@@ -1,0 +1,7 @@
+date: 2026-12-12 17:28 UTC
+system: macOS 27.2.1, Darwin 27.2.0, arm64
+Vulkan loader: 1.4.363
+glslangValidator: Glslang Version: 11:16.6.0
+mruby: mruby 4.0.0 (2026-04-20)
+mruby-gpu-runtime: b8ec9c7 2026-12-13
+mruby-gpu-narray: 8d83dac 2026-12-13

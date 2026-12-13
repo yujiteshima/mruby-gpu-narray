@@ -1,0 +1,39 @@
+What mruby-gpu-runtime reports
+  device 0                       llvmpipe (LLVM 20.1.2, 128 bits), cpu (in use)
+  api_version                    1.4.318
+  storage_8bit                   true
+  timestamp_query                true
+  subgroups                      true
+  memory_budget                  true
+  heap_bytes                     16715898880 (15.57 GiB)
+  GPU.profile                    clock gpu: mul 260.6 us gpu, add 280.4 us gpu
+  GPU.profile(timestamps: false) clock cpu: mul 173.2 us cpu, add 173.2 us cpu
+
+From vulkaninfo (vulkaninfo.txt, GPU0)
+  deviceName                     llvmpipe (LLVM 20.1.2, 128 bits), PHYSICAL_DEVICE_TYPE_CPU
+  driver                         llvmpipe (Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2))
+  apiVersion                     1.4.318
+  timestampComputeAndGraphics    true
+  timestampPeriod                1
+  compute queue family           0 of 1: QUEUE_GRAPHICS_BIT | QUEUE_COMPUTE_BIT | QUEUE_TRANSFER_BIT | QUEUE_SPARSE_BINDING_BIT
+  timestampValidBits             64
+  storageBuffer8BitAccess        true
+  VK_KHR_8bit_storage            listed
+  subgroupSize                   4
+  subgroup stages                fragment, compute, task_ext, mesh_ext
+  subgroup operations            basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad
+  VK_EXT_memory_budget           listed
+  heap of the buffers            0: size 15.57 GiB, budget 15.57 GiB
+
+The runtime's answers and vulkaninfo
+  storage_8bit     true   follows: storageBuffer8BitAccess true, VK_KHR_8bit_storage listed
+  timestamp_query  true   follows: timestampValidBits 64, timestampPeriod 1
+  subgroups        true   follows: compute is a subgroup stage, basic is an operation, size 4
+  memory_budget    true   follows: VK_EXT_memory_budget listed
+  heap_bytes       the size of heap 0
+  api_version      the same as vulkaninfo's
+
+Rows for docs/devices/README.md (put the device's link in the first cell)
+| llvmpipe (LLVM 20.1.2, 128 bits) | llvmpipe (Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)) | 1.4.318 | Ubuntu 24.04.5 LTS, Linux 7.0.0-1020-azure, aarch64 | 2026-12-12 |
+| llvmpipe (LLVM 20.1.2, 128 bits) | true | 1 | 64 | true | 4 | basic, vote, arithmetic, ballot, shuffle, shuffle_relative, clustered, quad | yes |
+| llvmpipe (LLVM 20.1.2, 128 bits) | 1.4.318 | true | true | true | true | 15.57 GiB (size) | gpu |
