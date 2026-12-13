@@ -595,7 +595,7 @@ gpu_core_buffer *na_copy(gpu_core_buffer *a, long dtype, uint32_t ndim, const ui
 
 gpu_core_buffer *gpu_na_cast(gpu_core_buffer *a, long dtype) {
   if (gpu_na_is_complex(a)) {
-    gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be cast; use #magnitude or #power_spectrum");
+    gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be cast; use #real, #imag or #abs");
     return NULL;
   }
   if (check_dtype(a) != 0) return NULL;
