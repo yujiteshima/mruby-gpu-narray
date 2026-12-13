@@ -757,8 +757,8 @@ assert_raise("SComplex.cast of triples -> GPU::ShapeError", GPU::ShapeError) { G
 assert_raise("SComplex.cast of an SFloat -> TypeError", TypeError) { GPU::SComplex.cast(GPU::SFloat[1, 2]) }
 assert_raise("SComplex#fill -> NoMethodError", NoMethodError) { cc.fill(0) }
 
-# What complex arrays do in arithmetic: + and - with each other, * and / by
-# real arrays and numbers. The rest raises until narray#15.
+# Complex arithmetic: + - * / between complex arrays, real arrays and numbers,
+# as NumPy does it for complex64 (narray#15). A real operand is (x, 0).
 assert_eq("complex * number", [[[2.0, 4.0], [6.0, -8.0]], [[10.0, 12.0], [14.0, 16.0]]], (cc * 2).to_a)
 assert_eq("complex / number", [[[0.5, 1.0], [1.5, -2.0]], [[2.5, 3.0], [3.5, 4.0]]], (cc / 2).to_a)
 assert_eq("-complex", [[[-1.0, -2.0], [-3.0, 4.0]], [[-5.0, -6.0], [-7.0, -8.0]]], (-cc).to_a)
@@ -776,26 +776,96 @@ assert_eq("complex + complex", [[[2.0, 4.0], [6.0, -8.0]], [[10.0, 12.0], [14.0,
 assert_eq("complex - complex", [[[0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0], [0.0, 0.0]]], (cc - cc).to_a)
 assert_eq("complex + a complex row broadcasts", [[[2.0, 4.0], [6.0, -8.0]], [[6.0, 8.0], [10.0, 4.0]]],
           (cc + GPU::SComplex.cast([[1, 2], [3, -4]])).to_a)
-[cc * 2, cc * GPU::SFloat[1, 2], GPU::SFloat[1, 2] * cc, cc + cc, -cc].each_with_index do |r, i|
+# The divisors below make Smith's division exact: 1 + i, 2 - 2i, 2i.
+w2 = GPU::SComplex.cast([[1, 1], [2, -2]])
+assert_eq("complex * complex", [[[-3.0, 4.0], [-7.0, -24.0]], [[-11.0, 60.0], [-15.0, 112.0]]], (cc * cc).to_a)
+assert_eq("complex * its conjugate is real, to the last bit", [[[5.0, 0.0], [25.0, 0.0]], [[61.0, 0.0], [113.0, 0.0]]],
+          (cc * cc.conj).to_a)
+assert_eq("complex * a complex of one element broadcasts", [[[-2.0, 1.0], [4.0, 3.0]], [[-6.0, 5.0], [-8.0, 7.0]]],
+          (cc * GPU::SComplex.cast([[0, 1]])).to_a)
+assert_eq("complex / complex", [[[1.5, 0.5], [1.75, -0.25]], [[5.5, 0.5], [-0.25, 3.75]]], (cc / w2).to_a)
+assert_eq("complex / a complex of 2i", [[[1.0, -0.5], [-2.0, -1.5]], [[3.0, -2.5], [4.0, -3.5]]],
+          (cc / GPU::SComplex.cast([[0, 2]])).to_a)
+assert_eq("complex + number", [[[2.0, 2.0], [4.0, -4.0]], [[6.0, 6.0], [8.0, 8.0]]], (cc + 1).to_a)
+assert_eq("complex - number", [[[-0.5, 2.0], [1.5, -4.0]], [[3.5, 6.0], [5.5, 8.0]]], (cc - 1.5).to_a)
+assert_eq("complex + real array", [[[2.0, 2.0], [5.0, -4.0]], [[6.0, 6.0], [9.0, 8.0]]], (cc + GPU::SFloat[1, 2]).to_a)
+assert_eq("real array + complex", [[[2.0, 2.0], [5.0, -4.0]], [[6.0, 6.0], [9.0, 8.0]]], (GPU::SFloat[1, 2] + cc).to_a)
+assert_eq("real array - complex", [[[9.0, -2.0], [17.0, 4.0]], [[5.0, -6.0], [13.0, -8.0]]], (GPU::SFloat[10, 20] - cc).to_a)
+assert_eq("complex - an integer column", [[[0.0, 2.0], [2.0, -4.0]], [[2.0, 6.0], [4.0, 8.0]]],
+          (cc - GPU::Int32[[1], [3]]).to_a)
+assert_eq("real array / complex", [[1.0, -1.0], [1.0, 1.0]], (GPU::SFloat[2, 4] / w2).to_a)
+assert_eq("integer array / complex", [[1.0, -1.0], [1.0, 1.0]], (GPU::UInt16[2, 4] / w2).to_a)
+assert_eq("a complex column * a complex row: [2, 1] and [2] make [2, 2]",
+          [[[-1.0, 3.0], [5.0, 0.0]], [[1.0, 5.0], [7.0, -4.0]]],
+          (GPU::SComplex.cast([[[1, 2]], [[3, 2]]]) * GPU::SComplex.cast([[1, 1], [1, -2]])).to_a)
+# Three dimensions, broadcast on both sides: [2, 1, 3] * [4, 1] is [2, 4, 3].
+z3 = GPU::SComplex.cast([[[[1, 0], [0, 1], [1, 1]]], [[[2, 0], [0, 2], [2, -2]]]])
+w3 = GPU::SComplex.cast([[[1, 0]], [[0, 1]], [[-1, 0]], [[1, -1]]])
+cmul = lambda { |p, q| [p[0] * q[0] - p[1] * q[1], p[0] * q[1] + p[1] * q[0]] }
+want3 = z3.to_a.map { |plane| w3.to_a.map { |wr| plane[0].map { |e| cmul.call(e, wr[0]) } } }
+assert_eq("[2, 1, 3] * [4, 1] complex", [[2, 4, 3], want3], [(z3 * w3).shape, (z3 * w3).to_a])
+[cc * 2, cc * GPU::SFloat[1, 2], GPU::SFloat[1, 2] * cc, cc + cc, -cc, cc * cc, cc / w2, cc + 1, cc - 1.5, cc / 2.5,
+ cc + GPU::SFloat[1, 2], GPU::SFloat[1, 2] + cc, GPU::SFloat[1, 2] - cc, GPU::SFloat[2, 4] / cc, GPU::UInt8[1, 2] / cc,
+ cc.conj].each_with_index do |r, i|
   assert_true("complex arithmetic gives an SComplex (#{i})", r.class == GPU::SComplex && r.shape == [2, 2], r.inspect)
 end
-assert_raise("complex * complex -> TypeError", TypeError) { cc * cc }
-assert_raise("complex / complex -> TypeError", TypeError) { cc / cc }
-assert_raise("complex + number -> TypeError", TypeError) { cc + 1 }
-assert_raise("complex - number -> TypeError", TypeError) { cc - 1.5 }
-assert_raise("complex + real array -> TypeError", TypeError) { cc + GPU::SFloat[1, 2] }
-assert_raise("real array + complex -> TypeError", TypeError) { GPU::SFloat[1, 2] + cc }
-assert_raise("real array / complex -> TypeError", TypeError) { GPU::SFloat[1, 2] / cc }
+class TestImage < GPU::SFloat; end
+timg = TestImage.cast([1, 2])
+assert_eq("a subclass of SFloat with a complex array gives an SComplex", [GPU::SComplex] * 3,
+          [(timg + cc).class, (cc - timg).class, (timg / cc).class])
 assert_raise("complex * a real array that does not broadcast -> GPU::ShapeError", GPU::ShapeError) { cc * GPU::SFloat[1, 2, 3] }
 begin
   cc * GPU::SFloat[1, 2, 3]
 rescue => e
   assert_true("the error shows the complex shape, not the buffer's", e.message.include?("[2, 2]") && e.message.include?("[3]"), e.message)
 end
+assert_raise("complex / a complex that does not broadcast -> GPU::ShapeError", GPU::ShapeError) { cc / GPU::SComplex.cast([[1, 0]] * 3) }
 begin
-  cc * cc
+  GPU::SFloat[1, 2, 3] + cc
 rescue => e
-  assert_true("the error names the issue that adds the rest", e.message.include?("#15"), e.message)
+  assert_true("so does the error of complex arithmetic", e.message == "shapes [3] and [2, 2] do not broadcast (add)", e.message)
+end
+r4 = GPU::SFloat.new(1, 1, 2, 2).fill(1)
+assert_raise("complex + a real array of four dimensions -> GPU::ShapeError", GPU::ShapeError) { cc + r4 }
+assert_raise("a real array of four dimensions / complex -> GPU::ShapeError", GPU::ShapeError) { r4 / cc }
+assert_raise("complex * a real array of four dimensions -> GPU::ShapeError", GPU::ShapeError) { cc * r4 }
+begin
+  r4 / cc
+rescue => e
+  assert_true("the error says that a complex array has at most 3 dimensions", e.message.include?("at most 3"), e.message)
+end
+assert_raise("complex + a String -> TypeError", TypeError) { cc + "1" }
+
+# conj, imag, abs. conj keeps the class; imag and abs are SFloats, as real is.
+assert_eq("conj", [[[1.0, -2.0], [3.0, 4.0]], [[5.0, -6.0], [7.0, -8.0]]], cc.conj.to_a)
+assert_eq("conjugate is conj", cc.conj.to_a, cc.conjugate.to_a)
+assert_eq("imag", [[2.0, -4.0], [6.0, 8.0]], cc.imag.to_a)
+assert_true("imag is an SFloat of the same shape", cc.imag.class == GPU::SFloat && cc.imag.shape == [2, 2])
+assert_eq("imag of a one-dimensional spectrum", [2.0, -4.0], GPU::SComplex.cast([[1, 2], [3, -4]]).imag.to_a)
+ab = cc.abs
+assert_true("abs is an SFloat of the same shape", ab.class == GPU::SFloat && ab.shape == [2, 2], ab.inspect)
+assert_ary("abs", [Math.sqrt(5), 5.0, Math.sqrt(61), Math.sqrt(113)], ab.to_a.flatten, 1e-5)
+c3 = GPU::SComplex.cast([[[[3, 4]], [[0, -2]]], [[[-5, 12]], [[0, 0]]]])
+assert_eq("conj, imag and abs keep three dimensions", [[2, 2, 1], [2, 2, 1], [2, 2, 1]], [c3.conj.shape, c3.imag.shape, c3.abs.shape])
+assert_ary("abs of three dimensions", [5.0, 2.0, 13.0, 0.0], c3.abs.to_a.flatten, 1e-5)
+# hypot: no overflow or underflow of re^2 + im^2.
+big = GPU::SComplex.cast([[3e30, 4e30], [3e-30, -4e-30]]).abs.to_a
+assert_true("abs of 3e30 + 4e30i is 5e30, and of 3e-30 - 4e-30i 5e-30",
+            (big[0] / 5e30 - 1).abs < 1e-6 && (big[1] / 5e-30 - 1).abs < 1e-6, big.inspect)
+assert_true("abs of an infinite part is inf, next to NaN too",
+            GPU::SComplex.cast([[INF, NAN], [NAN, -INF], [1, NAN]]).abs.to_a.map { |v| v.to_s } == ["Infinity", "Infinity", "NaN"])
+if GPU.respond_to?(:profile)
+  prof_c = GPU.profile { ((cc * cc.conj) / cc.abs + 1).imag.to_a }
+  assert_eq("complex arithmetic is labelled with its operation", ["conj", "mul", "abs", "div", "add", "imag"],
+            prof_c.dispatches.map { |d| d[:label] })
+end
+# One pipeline per operation and dtypes, as for real arrays.
+if Object.const_defined?(:GPURuntimeTest) && GPURuntimeTest.respond_to?(:pipeline_count)
+  GPU.sync
+  (cc * cc).to_a; (cc / cc.abs).to_a; cc.conj.to_a; (cc - GPU::SFloat[1, 2]).to_a
+  before = GPURuntimeTest.pipeline_count
+  (c3 * c3).to_a; (c3 / c3.abs).to_a; c3.conj.to_a; (GPU::SComplex.cast([[1, 1]] * 4) - GPU::SFloat.new(4, 1).seq).to_a
+  assert_eq("complex arithmetic on other shapes makes no pipeline", 0, GPURuntimeTest.pipeline_count - before)
 end
 
 # ---- fft2 / ifft2 / fftfreq against NumPy ----
@@ -887,6 +957,113 @@ if Object.const_defined?(:File) && File.exist?(fixture)
   end
 else
   puts "SKIP the NumPy comparison: #{fixture} cannot be read (run from the gem's root, with mruby-io)"
+end
+
+# ---- complex arithmetic against NumPy ----
+# test/fixtures/complex_numpy.txt holds cases from tools/complex_reference.py:
+# NumPy's complex64 results for the same float32 inputs. Where a case gives a
+# scale, each part of each element may differ from NumPy's by COMPLEX_TOL
+# times it: the size of the exact result that the rounding is relative to
+# (|a| |b| for a product, |a| / |b| for a quotient). NumPy itself is within
+# 1.8e-7 of it. Where a case gives none, the result must be NumPy's to the
+# bit, NaN, infinities and the signs of zeros included.
+COMPLEX_TOL = 1e-6
+
+def fixture_number(v)
+  case v
+  when "nan"  then NAN
+  when "inf"  then INF
+  when "-inf" then -INF
+  else v.to_f
+  end
+end
+
+# name => { "op" => op, key => [kind, shape, values] }, the values flat (a
+# complex array's interleaved), or [kind, nil, value] for a number.
+def read_complex_fixture(path)
+  cases = {}
+  cur = nil
+  File.read(path).each_line do |l|
+    w = l.split(" ")
+    next if w.empty? || w[0] == "#"
+    if w[0] == "case"
+      cur = cases[w[1]] = { "op" => w[2] }
+    elsif w[1] == "float" || w[1] == "int"
+      cur[w[0]] = [w[1], nil, w[1] == "int" ? w[2].to_i : fixture_number(w[2])]
+    elsif w[0] == "scale"
+      cur["scale"] = ["f64", w[1].split("x").map { |d| d.to_i }, w[2..-1].map { |v| fixture_number(v) }]
+    else
+      ints = w[1] == "u8" || w[1] == "i32"
+      cur[w[0]] = [w[1], w[2].split("x").map { |d| d.to_i }, w[3..-1].map { |v| ints ? v.to_i : fixture_number(v) }]
+    end
+  end
+  cases
+end
+
+# A fixture's operand: an array of its class, or the number.
+def fixture_operand(entry)
+  kind, shape, flat = entry
+  return flat if shape.nil?
+  vals = kind == "c64" ? (0...flat.size / 2).map { |i| [flat[2 * i], flat[2 * i + 1]] } : flat
+  nest = lambda { |v, dims| dims.size == 1 ? v : v.each_slice(v.size / dims[0]).map { |s| nest.call(s, dims[1..-1]) } }
+  { "c64" => GPU::SComplex, "f32" => GPU::SFloat, "u8" => GPU::UInt8, "i32" => GPU::Int32 }[kind].cast(nest.call(vals, shape))
+end
+
+# A Float that == compares to the bit, but NaN equal to NaN: NaN as "nan", and
+# a zero with its sign.
+def exact_key(v)
+  return "nan" if v.nan?
+  return (1.0 / v > 0 ? "+0" : "-0") if v == 0
+  v
+end
+
+cfix = "test/fixtures/complex_numpy.txt"
+if Object.const_defined?(:File) && File.exist?(cfix)
+  read_complex_fixture(cfix).each do |name, c|
+    wkind, wshape, wflat = c["want"]
+    a = fixture_operand(c["a"])
+    b = c["b"] && fixture_operand(c["b"])
+    if c["op"] == "example2"
+      # Example 2: the phase correlation of a frame and the frame moved.
+      cross = a.fft2 * b.fft2.conj
+      r = (cross / cross.abs).ifft2.real
+      flat = r.to_a.flatten
+      worst = (0...flat.size).map { |i| (flat[i] - wflat[i]).abs }.max
+      assert_true("#{name}: ifft2(F * conj(G) / abs(F * conj(G))).real matches NumPy", worst <= 1e-4, "largest difference #{worst}")
+      assert_eq("#{name}: its peak is where NumPy's argmax is", c["peak"][2], flat.index(flat.max))
+      next
+    end
+    got = case c["op"]
+          when "add"  then a + b
+          when "sub"  then a - b
+          when "mul"  then a * b
+          when "div"  then a / b
+          when "conj" then a.conj
+          when "imag" then a.imag
+          when "abs"  then a.abs
+          end
+    want_class = wkind == "c64" ? GPU::SComplex : GPU::SFloat
+    assert_true("#{name}: a #{want_class} of shape #{wshape.inspect}", got.class == want_class && got.shape == wshape, got.inspect)
+    g = got.to_a.flatten
+    if c["scale"]
+      scale = c["scale"][2]
+      parts = wkind == "c64" ? 2 : 1
+      worst = 0.0
+      g.each_index do |i|
+        sc = scale[i / parts]
+        e = sc > 0 ? (g[i] - wflat[i]).abs / sc : (g[i] == wflat[i] ? 0.0 : INF)
+        worst = e if e > worst || e.nan?
+      end
+      assert_true("#{name}: matches NumPy", g.size == wflat.size && worst <= COMPLEX_TOL, "error #{worst} of the scale")
+    else
+      # The fixture's text read as float32: mruby's String#to_f can be a few
+      # units of a double off, which the float32 rounds away.
+      want32 = GPU::SFloat.cast(wflat).to_a
+      assert_eq("#{name}: matches NumPy to the bit", want32.map { |v| exact_key(v) }, g.map { |v| exact_key(v) })
+    end
+  end
+else
+  puts "SKIP the NumPy comparison of complex arithmetic: #{cfix} cannot be read (run from the gem's root, with mruby-io)"
 end
 
 # fftfreq without the fixture: even and odd n, by NumPy's definition.
@@ -1081,12 +1258,21 @@ end
 rspec = GPU::SFloat.new(8).seq.rfft
 rcol = GPU::SFloat.new(2, 1).fill(2)
 rv = rspec.to_a
-assert_raise("spectrum + a [2, 1] real -> TypeError", TypeError) { rspec + rcol }
-assert_raise("spectrum - a [2, 1] real -> TypeError", TypeError) { rspec - rcol }
-assert_raise("a [2, 1] real + spectrum -> TypeError", TypeError) { rcol + rspec }
-assert_raise("a [2, 1] real - spectrum -> TypeError", TypeError) { rcol - rspec }
-assert_raise("a [2, 1] real / spectrum -> TypeError", TypeError) { rcol / rspec }
-assert_raise("an Int32 [16] + spectrum -> TypeError", TypeError) { GPU::Int32.new(16).fill(0) + rspec }
+radd = rspec + rcol
+assert_true("spectrum + a [2, 1] real is a well-formed [2, 8]", well_formed(radd) && radd.shape == [2, 8], radd.inspect)
+assert_eq("its rows are the spectrum plus 2", [rv.map { |c| [c[0] + 2, c[1]] }] * 2, radd.to_a)
+rsub = rspec - rcol
+assert_true("spectrum - a [2, 1] real is a well-formed [2, 8]", well_formed(rsub) && rsub.shape == [2, 8], rsub.inspect)
+rradd = rcol + rspec
+assert_true("a [2, 1] real + spectrum is a well-formed [2, 8]", well_formed(rradd) && rradd.to_a == radd.to_a, rradd.inspect)
+rrsub = rcol - rspec
+assert_true("a [2, 1] real - spectrum is a well-formed [2, 8]", well_formed(rrsub) && rrsub.shape == [2, 8], rrsub.inspect)
+assert_eq("its rows are 2 minus the spectrum", [rv.map { |c| [2 - c[0], c[1] == 0 ? 0.0 : -c[1]] }] * 2, rrsub.to_a)
+rrdiv = rcol / rspec
+assert_true("a [2, 1] real / spectrum is a well-formed [2, 8]", well_formed(rrdiv) && rrdiv.shape == [2, 8], rrdiv.inspect)
+assert_ary("its rows are 2 over the spectrum",
+           ([rv.map { |c| d = c[0] * c[0] + c[1] * c[1]; [2 * c[0] / d, -2 * c[1] / d] }] * 2).flatten, rrdiv.to_a.flatten, 1e-6)
+assert_raise("an Int32 [16] + spectrum -> GPU::ShapeError", GPU::ShapeError) { GPU::Int32.new(16).fill(0) + rspec }
 rmul = rspec * rcol
 assert_true("spectrum * a [2, 1] real is a well-formed [2, 8]", well_formed(rmul) && rmul.shape == [2, 8], rmul.inspect)
 assert_eq("its rows are the spectrum times 2", [rv.map { |c| [c[0] * 2, c[1] * 2] }] * 2, rmul.to_a)

@@ -1,0 +1,241 @@
+#version 450
+
+// Complex arithmetic, as NumPy does it for complex64: c = a (op) b where one
+// operand or both are complex, with broadcasting, and the functions conj and
+// abs of a complex array.
+//
+// A complex array of shape S is a float32 buffer of shape S + [2], the two
+// parts (re, im) of each element side by side. A real operand is any dtype,
+// read as elementwise.comp reads it, and counts as (x, 0), as NumPy converts
+// it before a complex operation. One invocation makes one output element:
+// two words (re, im) of a complex result, or the one word of abs.
+//
+// src/core/gpu_narray_complex.c dispatches it. What a pipeline does is fixed
+// when it is created, by the specialization constants below, as in
+// elementwise.comp: the operation, what each input is, and how an output
+// element finds its inputs. The constants have the same ids and the push
+// constants the same layout as there, counted in elements of each operand: a
+// complex element is two words.
+//
+// Where NumPy's result depends on how the arithmetic is done, this shader
+// does it as NumPy's loops do (numpy/_core/src/umath/loops.c.src):
+//
+//  - a real operand x is (x, +0), so the imaginary part of x + b is
+//    0 + bi and that of x - b is 0 - bi, signs of zero included;
+//  - a * b is (ar br - ai bi, ar bi + ai br);
+//  - a / b is Smith's division, with NumPy's choice of branch, and a divisor
+//    of 0 + 0i divides each part by +0: an infinity of the part's sign, or
+//    NaN for a part that is 0 or NaN, whatever the signs of the divisor's
+//    zeros;
+//  - abs is hypot: no overflow or underflow on the way, and an infinite part
+//    gives +inf even next to a NaN;
+//  - conj flips the sign bit of the imaginary part.
+//
+// The products and sums are `precise`, so that no driver fuses them into
+// multiply-adds and every device gets the same bits: z * conj(z) has an
+// imaginary part of exactly 0. (NumPy fuses them on CPUs that have
+// multiply-adds, so its last bit can differ.) The division and the square
+// root are the device's, within the precision that Vulkan allows them. The
+// special values (an infinity, NaN, a zero divisor, the sign of a zero
+// imaginary part next to a real operand) are tested on the words, not on
+// floats: a driver may assume that no float is NaN or infinite, and that the
+// sign of a zero does not matter.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { uint a[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { uint c[]; };
+
+// The values of gpu_core_dtype, and one more for a complex operand.
+const uint DT_F32 = 0u;
+const uint DT_U8  = 1u;
+const uint DT_U16 = 2u;
+const uint DT_I32 = 3u;
+const uint DT_C64 = 4u;
+
+// The operations: GPU_NA_ADD .. GPU_NA_DIV, then the functions of one complex
+// array (ELEMENTWISE_OP_CONJ and _ABS in src/core/gpu_narray_core_internal.h).
+const uint OP_ADD  = 0u;
+const uint OP_SUB  = 1u;
+const uint OP_MUL  = 2u;
+const uint OP_DIV  = 3u;
+const uint OP_CONJ = 5u;   // a complex; b is not read
+const uint OP_ABS  = 6u;   // a complex; b is not read; one word out
+
+const uint B_NONE   = 0u;  // conj, abs
+const uint B_SCALAR = 1u;  // b is the real number pc.scalar
+const uint B_ARRAY  = 2u;  // b is the buffer
+
+// Fixed per pipeline, with the constant_ids of elementwise.comp. The values
+// here are only what the module holds before src/core/gpu_narray_pipelines.c
+// writes its own.
+layout(constant_id = 0) const uint OP     = OP_MUL;
+layout(constant_id = 1) const uint ADTYPE = DT_C64;
+layout(constant_id = 2) const uint BDTYPE = DT_C64;
+layout(constant_id = 3) const uint BKIND  = B_ARRAY;
+// 0: output element i reads element i of a and of b. 1 to 4: it reads where
+// the last RANK entries of oshape, astr and bstr say (broadcasting).
+layout(constant_id = 4) const uint RANK   = 4u;
+// 1: every extent that RANK makes the shader divide by is a power of two.
+layout(constant_id = 5) const uint POW2   = 0u;
+
+layout(push_constant) uniform PushConstants {
+    uint  n;        // output elements
+    uint  scalar;   // B_SCALAR: the bits of the float32
+    uint  aoff;     // not used: 0
+    uint  pad;
+    uvec4 oshape;   // the output's shape, padded on the left with 1
+    uvec4 astr;     // a's step, in a's elements, per output dimension; 0 where a is broadcast
+    uvec4 bstr;
+} pc;
+
+const uint SIGN = 0x80000000u;
+const uint MAGNITUDE = 0x7fffffffu;
+const uint INF = 0x7f800000u;
+const uint QNAN = 0x7fc00000u;
+
+// Element i of an operand of dtype dt, as the words of (re, im). dt is a
+// specialization constant, so one line is left. A real element is converted
+// to float32 as elementwise.comp converts it, and its imaginary part is +0.
+#define LOAD(NAME, BUF)                                                              \
+uvec2 NAME(uint dt, uint i) {                                                        \
+    if (dt == DT_C64) return uvec2(BUF[2u * i], BUF[2u * i + 1u]);                   \
+    if (dt == DT_U8)  return uvec2(floatBitsToUint(float((BUF[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu)), 0u);    \
+    if (dt == DT_U16) return uvec2(floatBitsToUint(float((BUF[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu)), 0u); \
+    if (dt == DT_I32) return uvec2(floatBitsToUint(float(int(BUF[i]))), 0u);         \
+    return uvec2(BUF[i], 0u);                                                        \
+}
+LOAD(load_a, a)
+LOAD(load_b, b)
+
+vec2 to_float(uvec2 w) { return uintBitsToFloat(w); }
+uvec2 to_words(vec2 v) { return floatBitsToUint(v); }
+
+// x / +0 from the word of x, as IEEE 754 gives it: NaN for a zero or a NaN,
+// and otherwise an infinity of x's sign.
+uint over_zero(uint w) {
+    uint m = w & MAGNITUDE;
+    if (m == 0u || m > INF) return QNAN;
+    return (w & SIGN) | INF;
+}
+
+uvec2 complex_mul(uvec2 wx, uvec2 wy) {
+    vec2 x = to_float(wx), y = to_float(wy);
+    precise float re = x.x * y.x - x.y * y.y;
+    precise float im = x.x * y.y + x.y * y.x;
+    return to_words(vec2(re, im));
+}
+
+// numpy/_core/src/umath/loops.c.src, @TYPE@_divide, for complex64.
+uvec2 complex_div(uvec2 wx, uvec2 wy) {
+    if (((wy.x | wy.y) & MAGNITUDE) == 0u) {
+        return uvec2(over_zero(wx.x), over_zero(wx.y));
+    }
+    vec2 x = to_float(wx), y = to_float(wy);
+    precise float re, im;
+    if (abs(y.x) >= abs(y.y)) {
+        precise float rat = y.y / y.x;
+        precise float scl = 1.0 / (y.x + y.y * rat);
+        re = (x.x + x.y * rat) * scl;
+        im = (x.y - x.x * rat) * scl;
+    } else {
+        precise float rat = y.x / y.y;
+        precise float scl = 1.0 / (y.y + y.x * rat);
+        re = (x.x * rat + x.y) * scl;
+        im = (x.y * rat - x.x) * scl;
+    }
+    return to_words(vec2(re, im));
+}
+
+// a + b or a - b. A real operand's imaginary part is +0, and only the sign
+// of a zero changes: ai + 0 is +0 for -0, ai - 0 is ai, 0 + bi is +0 for -0,
+// and 0 - bi is -bi but +0 for either zero.
+uvec2 complex_add(uvec2 wx, uvec2 wy) {
+    vec2 x = to_float(wx), y = to_float(wy);
+    precise float re = OP == OP_ADD ? x.x + y.x : x.x - y.x;
+    uint im;
+    if (BKIND == B_SCALAR || BDTYPE != DT_C64) {
+        im = (OP == OP_ADD && wx.y == SIGN) ? 0u : wx.y;
+    } else if (ADTYPE != DT_C64) {
+        if (OP == OP_ADD) im = wy.y == SIGN ? 0u : wy.y;
+        else              im = (wy.y & MAGNITUDE) == 0u ? 0u : wy.y ^ SIGN;
+    } else {
+        precise float v = OP == OP_ADD ? x.y + y.y : x.y - y.y;
+        im = floatBitsToUint(v);
+    }
+    return uvec2(floatBitsToUint(re), im);
+}
+
+// hypot(re, im), as numpy.abs computes it: scaled by the larger part.
+uint complex_abs(uvec2 w) {
+    uint mr = w.x & MAGNITUDE, mi = w.y & MAGNITUDE;
+    if (mr == INF || mi == INF) return INF;
+    if (mr > INF || mi > INF) return QNAN;
+    float x = uintBitsToFloat(mr), y = uintBitsToFloat(mi);
+    float big = max(x, y), small = min(x, y);
+    // Below 2**-12 of the larger part, 1 + r * r rounds to 1, and the larger
+    // part is the answer: |x| exactly for a real element.
+    if (small <= big * 0.000244140625) return floatBitsToUint(big);
+    precise float r = small / big;
+    precise float h = big * sqrt(1.0 + r * r);
+    return floatBitsToUint(h);
+}
+
+// Take the index along dimension D off the flat index r, and step a and b by
+// it, as elementwise.comp does.
+#define PEEL(D)                                                                 \
+    {                                                                           \
+        uint q, e;                                                              \
+        if (POW2 != 0u) {                                                       \
+            q = r >> uint(findMSB(pc.oshape.D));                                \
+            e = r & (pc.oshape.D - 1u);                                         \
+        } else {                                                                \
+            q = r / pc.oshape.D;                                                \
+            e = r - q * pc.oshape.D;                                            \
+        }                                                                       \
+        ia += e * pc.astr.D;                                                    \
+        ib += e * pc.bstr.D;                                                    \
+        r = q;                                                                  \
+    }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    uint ia = i;
+    uint ib = i;
+    if (RANK != 0u) {
+        uint r = i;
+        ia = 0u;
+        ib = 0u;
+        if (RANK >= 2u) PEEL(w)
+        if (RANK >= 3u) PEEL(z)
+        if (RANK >= 4u) PEEL(y)
+        ia += r * pc.astr[(4u - RANK) & 3u];
+        ib += r * pc.bstr[(4u - RANK) & 3u];
+    }
+
+    uvec2 x = load_a(ADTYPE, ia);
+    if (OP == OP_ABS) {
+        c[i] = complex_abs(x);
+        return;
+    }
+    uvec2 z;
+    if (OP == OP_CONJ) {
+        z = uvec2(x.x, x.y ^ SIGN);
+    } else {
+        uvec2 y;
+        if (BKIND == B_SCALAR) y = uvec2(pc.scalar, 0u);
+        else                   y = load_b(BDTYPE, ib);
+        if (OP == OP_MUL) {
+            z = complex_mul(x, y);
+        } else if (OP == OP_DIV) {
+            z = complex_div(x, y);
+        } else {
+            z = complex_add(x, y);
+        }
+    }
+    c[2u * i] = z.x;
+    c[2u * i + 1u] = z.y;
+}

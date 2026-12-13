@@ -90,6 +90,9 @@ module GPU
     end
     alias length size
 
+    # NumPy and Ruby's Complex have both names.
+    alias conjugate conj
+
     # The inherited to_a is already right: nested like the shape, with each
     # element as [re, im].
 
@@ -129,12 +132,12 @@ module GPU
     # `rescue => e` catches it -- NotImplementedError is a ScriptError.
     def sum
       raise NoMethodError,
-            "#{self.class}#sum is not defined yet; use #real, #magnitude or #power_spectrum"
+            "#{self.class}#sum is not defined yet; use #real, #imag or #abs"
     end
 
     def mean
       raise NoMethodError,
-            "#{self.class}#mean is not defined yet; use #real, #magnitude or #power_spectrum"
+            "#{self.class}#mean is not defined yet; use #real, #imag or #abs"
     end
 
     # Not written for complex arrays yet: the inherited ones would treat the
@@ -149,7 +152,7 @@ module GPU
 
     def cast_to(*)
       raise NoMethodError,
-            "#{self.class}#cast_to is not defined; use #real, #magnitude or #power_spectrum"
+            "#{self.class}#cast_to is not defined; use #real, #imag or #abs"
     end
 
     def seq(*)

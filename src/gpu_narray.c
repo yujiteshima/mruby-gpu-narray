@@ -659,6 +659,31 @@ static mrb_value complex_real(mrb_state *mrb, mrb_value self) {
   return wrap(mrb, sfloat, gpu_na_real(a));
 }
 
+/* SComplex#imag -> GPU::SFloat of the imaginary parts, as #real. */
+static mrb_value complex_imag(mrb_state *mrb, mrb_value self) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  struct RClass *sfloat = gpu_class(mrb, "SFloat");
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, sfloat, gpu_na_imag(a));
+}
+
+/* SComplex#conj -> the complex conjugate, in the receiver's class: the
+ * imaginary parts with their signs flipped. */
+static mrb_value complex_conj(mrb_state *mrb, mrb_value self) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, mrb_obj_class(mrb, self), gpu_na_conj(a));
+}
+
+/* SComplex#abs -> GPU::SFloat of |z| with the complex array's shape, as
+ * numpy.abs computes it: hypot(re, im). */
+static mrb_value complex_abs(mrb_state *mrb, mrb_value self) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  struct RClass *sfloat = gpu_class(mrb, "SFloat");
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, sfloat, gpu_na_abs(a));
+}
+
 /* GPU.fftfreq(n, d = 1.0), GPU::SFloat.fftfreq(n, d = 1.0) -> the sample
  * frequencies of an n-point DFT as a GPU::SFloat, like numpy.fft.fftfreq:
  * [0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] / (d * n). Computed on the
@@ -779,6 +804,9 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, scomplex, "fft2",  narray_fft2,  MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "ifft2", narray_ifft2, MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "real",  complex_real, MRB_ARGS_NONE());
+  mrb_define_method(mrb, scomplex, "imag",  complex_imag, MRB_ARGS_NONE());
+  mrb_define_method(mrb, scomplex, "conj",  complex_conj, MRB_ARGS_NONE());
+  mrb_define_method(mrb, scomplex, "abs",   complex_abs,  MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "magnitude", complex_magnitude, MRB_ARGS_OPT(1));
   mrb_define_method(mrb, scomplex, "power_spectrum",
                     complex_power_spectrum, MRB_ARGS_OPT(1));

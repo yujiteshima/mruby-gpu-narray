@@ -8,7 +8,8 @@
  * dispatch is, the dtypes of its inputs and how an output element finds its
  * inputs choose the pipeline (ElementwiseVariant). Where each output element
  * reads its inputs is in push constants: that is what broadcasting and
- * slicing are.
+ * slicing are. Complex arithmetic that the buffers do not give as they are
+ * is in gpu_narray_complex.c, on shader/complex.comp.
  */
 
 /* This file computes floats on the host (seq, sums, the conversions into an
@@ -311,14 +312,7 @@ long gpu_na_seq_float(gpu_core_buffer *buf, double start, double step) {
  * Element-wise operations (run on the GPU)
  * ========================================================================= */
 
-/* The push-constant block of elementwise.comp. */
-typedef struct {
-  uint32_t n, scalar, aoff, pad;
-  uint32_t oshape[4], astr[4], bstr[4];
-} ElementwisePush;
-
 static const char *const op_label[] = { "add", "sub", "mul", "div" };
-static const char *const op_symbol[] = { "+", "-", "*", "/" };
 
 /* How many elements one 32-bit word of a buffer holds. */
 static uint32_t elems_per_word(long dtype) {
@@ -328,7 +322,7 @@ static uint32_t elems_per_word(long dtype) {
 /* Record c = a (op) b. `b` is NULL for a scalar (`bkind` says which) and for
  * a copy; the binding still needs a buffer, so `a` is bound there and not
  * read. `rank` is 0 when output element i reads a[i] and b[i], and otherwise
- * what push_index returned. One invocation writes one word of c, so the
+ * what na_push_index returned. One invocation writes one word of c, so the
  * dispatch covers c's words, not its elements. 0 or -1. */
 static long elementwise_dispatch(uint32_t op, uint32_t bkind, uint32_t rank,
                                  gpu_core_buffer *a, gpu_core_buffer *b, gpu_core_buffer *c,
@@ -356,8 +350,8 @@ static long elementwise_dispatch(uint32_t op, uint32_t bkind, uint32_t rank,
  * dimensions, aligned at the last one: its row-major stride where it has the
  * dimension, and 0 where it is missing or has extent 1, so that every output
  * index reads its one element there. */
-static void broadcast_strides(uint32_t ndim, uint32_t opnd_ndim, const uint32_t *shape,
-                              uint32_t str[GPU_CORE_MAX_DIMS]) {
+void na_broadcast_strides(uint32_t ndim, uint32_t opnd_ndim, const uint32_t *shape,
+                          uint32_t str[GPU_CORE_MAX_DIMS]) {
   for (uint32_t d = 0; d < ndim; d++) str[d] = 0;
   uint32_t stride = 1;
   for (uint32_t d = opnd_ndim; d-- > 0;) {
@@ -380,8 +374,8 @@ static void broadcast_strides(uint32_t ndim, uint32_t opnd_ndim, const uint32_t 
  * So [h, w, 2] * [h, w, 1] runs as [h * w, 2] * [h * w, 1] with one division,
  * and a slice of a one-dimensional array, or an operand of one element, with
  * none. */
-static uint32_t push_index(ElementwisePush *push, uint32_t ndim, const uint32_t *shape,
-                           const uint32_t *astr, const uint32_t *bstr) {
+uint32_t na_push_index(ElementwisePush *push, uint32_t ndim, const uint32_t *shape,
+                       const uint32_t *astr, const uint32_t *bstr) {
   uint32_t os[GPU_CORE_MAX_DIMS], as[GPU_CORE_MAX_DIMS], bs[GPU_CORE_MAX_DIMS], rank = 0;
   for (uint32_t d = 0; d < ndim; d++) {
     uint32_t sa = astr[d], sb = bstr ? bstr[d] : 0;
@@ -435,23 +429,27 @@ static long check_dtype(const gpu_core_buffer *buf) {
   return 0;
 }
 
-/* What complex arrays cannot do yet. */
-static long complex_unsupported(const char *left, long op, const char *right) {
-  return gpu_core_fail(GPU_CORE_TYPE,
-    "%s %s %s is not supported yet: complex arrays add and subtract each other, and "
-    "multiply and divide by real arrays and numbers (mruby-gpu-narray#15 adds the rest)",
-    left, op_symbol[op], right);
-}
-
-/* The shape of a real operand next to a complex one: S becomes S + [1]. */
-static long append_unit_dim(uint32_t *ndim, uint32_t shape[GPU_CORE_MAX_DIMS]) {
-  if (*ndim >= GPU_CORE_MAX_DIMS) {
+long na_check_complex_partner(uint32_t ndim) {
+  if (ndim >= GPU_CORE_MAX_DIMS) {
     return gpu_core_fail(GPU_CORE_SHAPE,
       "an array of %d dimensions cannot be combined with a complex array, which has at most %d",
       GPU_CORE_MAX_DIMS, GPU_CORE_MAX_DIMS - 1);
   }
+  return 0;
+}
+
+/* The shape of a real operand next to a complex one: S becomes S + [1]. */
+static long append_unit_dim(uint32_t *ndim, uint32_t shape[GPU_CORE_MAX_DIMS]) {
+  if (na_check_complex_partner(*ndim) != 0) return -1;
   shape[(*ndim)++] = 1;
   return 0;
+}
+
+long na_fail_broadcast(uint32_t an, const uint32_t *as, uint32_t bn, const uint32_t *bs,
+                       const char *label) {
+  char at[NA_SHAPE_TEXT], bt[NA_SHAPE_TEXT];
+  return gpu_core_fail(GPU_CORE_SHAPE, "shapes %s and %s do not broadcast (%s)",
+                       na_shape_text(at, an, as), na_shape_text(bt, bn, bs), label);
 }
 
 static void set_complex(gpu_core_buffer *buf) {
@@ -461,32 +459,19 @@ static void set_complex(gpu_core_buffer *buf) {
 gpu_core_buffer *gpu_na_binop(long op, gpu_core_buffer *a, gpu_core_buffer *b) {
   if (check_op(op) != 0 || check_dtype(a) != 0 || check_dtype(b) != 0) return NULL;
   const char *label = op_label[op];
-  uint32_t as[GPU_CORE_MAX_DIMS], bs[GPU_CORE_MAX_DIMS], os[GPU_CORE_MAX_DIMS];
-  uint32_t an = na_shape(a, as), bn = na_shape(b, bs);
 
   /* A complex array of shape S is a float32 buffer of shape S + [2]. Two of
-   * them add and subtract as they are. A real array multiplies or divides
-   * both parts, which is broadcasting once its shape is S + [1]. Everything
-   * else needs complex arithmetic, which is not written yet. */
+   * them add and subtract as they are, and a real array multiplies both
+   * parts of a complex one, which is broadcasting once its shape is S + [1]:
+   * those run here, on the buffers. The rest is complex arithmetic
+   * (gpu_narray_complex.c). */
   const int ac = (int)gpu_na_is_complex(a), bc = (int)gpu_na_is_complex(b);
-  if (ac && bc) {
-    if (op != GPU_NA_ADD && op != GPU_NA_SUB) {
-      complex_unsupported("a complex array", op, "a complex array");
-      return NULL;
-    }
-  } else if (ac) {
-    if (op != GPU_NA_MUL && op != GPU_NA_DIV) {
-      complex_unsupported("a complex array", op, "a real array");
-      return NULL;
-    }
-    if (append_unit_dim(&bn, bs) != 0) return NULL;
-  } else if (bc) {
-    if (op != GPU_NA_MUL) {
-      complex_unsupported("a real array", op, "a complex array");
-      return NULL;
-    }
-    if (append_unit_dim(&an, as) != 0) return NULL;
-  }
+  const int on_buffers = ac && bc ? op == GPU_NA_ADD || op == GPU_NA_SUB : op == GPU_NA_MUL;
+  if ((ac || bc) && !on_buffers) return na_complex_binop(op, a, b, label);
+  uint32_t as[GPU_CORE_MAX_DIMS], bs[GPU_CORE_MAX_DIMS], os[GPU_CORE_MAX_DIMS];
+  uint32_t an = na_shape(a, as), bn = na_shape(b, bs);
+  if (ac && !bc && append_unit_dim(&bn, bs) != 0) return NULL;
+  if (bc && !ac && append_unit_dim(&an, as) != 0) return NULL;
 
   /* Shapes are aligned at their last dimension. Two extents fit when they
    * are equal or one of them is 1. */
@@ -496,10 +481,7 @@ gpu_core_buffer *gpu_na_binop(long op, gpu_core_buffer *a, gpu_core_buffer *b) {
     uint32_t eb = k <= bn ? bs[bn - k] : 1;
     if (ea != eb && ea != 1 && eb != 1) {
       /* The shapes as the caller sees them: without the part dimension. */
-      char at[NA_SHAPE_TEXT], bt[NA_SHAPE_TEXT];
-      gpu_core_fail(GPU_CORE_SHAPE, "shapes %s and %s do not broadcast (%s)",
-                    na_shape_text(at, an - (ac || bc), as), na_shape_text(bt, bn - (ac || bc), bs),
-                    label);
+      na_fail_broadcast(an - (ac || bc), as, bn - (ac || bc), bs, label);
       return NULL;
     }
     os[on - k] = ea == 1 ? eb : ea;
@@ -520,9 +502,9 @@ gpu_core_buffer *gpu_na_binop(long op, gpu_core_buffer *a, gpu_core_buffer *b) {
   /* An operand with as many elements as the output is not broadcast. */
   if (na != nc || nb != nc) {
     uint32_t astr[GPU_CORE_MAX_DIMS], bstr[GPU_CORE_MAX_DIMS];
-    broadcast_strides(on, an, as, astr);
-    broadcast_strides(on, bn, bs, bstr);
-    rank = push_index(&push, on, os, astr, bstr);
+    na_broadcast_strides(on, an, as, astr);
+    na_broadcast_strides(on, bn, bs, bstr);
+    rank = na_push_index(&push, on, os, astr, bstr);
   }
   if (elementwise_dispatch((uint32_t)op, ELEMENTWISE_B_ARRAY, rank, a, b, c, &push, label) != 0) {
     gpu_core_buffer_release(c);
@@ -550,16 +532,6 @@ static gpu_core_buffer *scalar_dispatch(long op, gpu_core_buffer *a, long out, u
   return c;
 }
 
-/* A real number scales both parts of a complex array; adding it to both
- * would be wrong. */
-static long check_scalar_op(long op, const gpu_core_buffer *a) {
-  if (check_op(op) != 0 || check_dtype(a) != 0) return -1;
-  if (gpu_na_is_complex(a) && op != GPU_NA_MUL && op != GPU_NA_DIV) {
-    return complex_unsupported("a complex array", op, "a number");
-  }
-  return 0;
-}
-
 static uint32_t float_bits(double value) {
   const float f = (float)value;
   uint32_t bits;
@@ -567,12 +539,18 @@ static uint32_t float_bits(double value) {
   return bits;
 }
 
+/* a (op) a float32, for a float32 or a complex array. A real number scales
+ * both parts of a complex array on the buffer; the rest is complex
+ * arithmetic. */
+static gpu_core_buffer *float_op(long op, gpu_core_buffer *a, uint32_t bits, const char *label) {
+  if (gpu_na_is_complex(a) && op != GPU_NA_MUL) return na_complex_scalar(op, a, bits, label);
+  return scalar_dispatch(op, a, GPU_CORE_DTYPE_FLOAT32, bits, label);
+}
+
 static gpu_core_buffer *int_op(long op, gpu_core_buffer *a, int64_t value, const char *label) {
-  if (check_scalar_op(op, a) != 0) return NULL;
+  if (check_op(op) != 0 || check_dtype(a) != 0) return NULL;
   const long adt = gpu_core_buffer_dtype(a);
-  if (adt == GPU_CORE_DTYPE_FLOAT32) {
-    return scalar_dispatch(op, a, GPU_CORE_DTYPE_FLOAT32, float_bits((double)value), label);
-  }
+  if (adt == GPU_CORE_DTYPE_FLOAT32) return float_op(op, a, float_bits((double)value), label);
   /* Integer arithmetic runs in 32 bits and the store keeps the low bits. */
   if (value < INT32_MIN || value > INT32_MAX) {
     gpu_core_fail(GPU_CORE_RANGE, "integer scalar %lld does not fit in 32 bits", (long long)value);
@@ -587,8 +565,8 @@ gpu_core_buffer *gpu_na_binop_int(long op, gpu_core_buffer *a, int64_t value) {
 }
 
 gpu_core_buffer *gpu_na_binop_float(long op, gpu_core_buffer *a, double value) {
-  if (check_scalar_op(op, a) != 0) return NULL;
-  return scalar_dispatch(op, a, GPU_CORE_DTYPE_FLOAT32, float_bits(value), op_label[op]);
+  if (check_op(op) != 0 || check_dtype(a) != 0) return NULL;
+  return float_op(op, a, float_bits(value), op_label[op]);
 }
 
 gpu_core_buffer *gpu_na_neg(gpu_core_buffer *a) {
@@ -606,7 +584,7 @@ gpu_core_buffer *na_copy(gpu_core_buffer *a, long dtype, uint32_t ndim, const ui
   push.aoff = aoff;
   gpu_core_buffer *c = na_create(dtype, ndim, shape);
   if (!c) return NULL;
-  const uint32_t rank = astr ? push_index(&push, ndim, shape, astr, NULL) : 0;
+  const uint32_t rank = astr ? na_push_index(&push, ndim, shape, astr, NULL) : 0;
   if (elementwise_dispatch(ELEMENTWISE_OP_COPY, ELEMENTWISE_B_NONE, rank, a, NULL, c, &push,
                            label) != 0) {
     gpu_core_buffer_release(c);

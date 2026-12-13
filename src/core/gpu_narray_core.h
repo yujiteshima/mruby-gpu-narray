@@ -50,9 +50,13 @@ extern "C" {
 
 /* ---- API version ----
  *
- * The version of this header. The rules are those of GPU_CORE_API_VERSION. */
+ * The version of this header. The rules are those of GPU_CORE_API_VERSION.
+ *
+ *   0.1  the first
+ *   0.2  complex arithmetic: every operation between complex arrays, real
+ *        arrays and numbers; gpu_na_conj, gpu_na_imag, gpu_na_abs */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 1
+#define GPU_NA_API_VERSION_MINOR 2
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -144,10 +148,9 @@ long gpu_na_seq_float(gpu_core_buffer *buf, double start, double step);
 enum { GPU_NA_ADD = 0, GPU_NA_SUB, GPU_NA_MUL, GPU_NA_DIV };
 
 /* a (op) b, broadcast by NumPy's rules, in the wider dtype of the two
- * (uint8 < uint16 < int32 < float32). Two complex arrays add and subtract;
- * a complex and a real array multiply, and the real one also divides a
- * complex one. GPU_CORE_SHAPE for shapes that do not broadcast,
- * GPU_CORE_TYPE for what complex arrays cannot do yet. */
+ * (uint8 < uint16 < int32 < float32). With a complex operand the result is
+ * complex, and a real operand counts as (x, 0), as NumPy converts it: see
+ * "Complex arrays" below. GPU_CORE_SHAPE for shapes that do not broadcast. */
 gpu_core_buffer *gpu_na_binop(long op, gpu_core_buffer *a, gpu_core_buffer *b);
 
 /* a (op) an integer. An integer array keeps its dtype and computes in 32
@@ -161,8 +164,35 @@ gpu_core_buffer *gpu_na_binop_float(long op, gpu_core_buffer *a, double value);
 /* -a, as a * -1: on the unsigned dtypes it wraps around. */
 gpu_core_buffer *gpu_na_neg(gpu_core_buffer *a);
 
-/* Complex arrays take GPU_NA_MUL and GPU_NA_DIV with a number, and add and
- * subtract nothing but each other. */
+/* ---- Complex arrays ----
+ *
+ * With a complex array, every operation above gives a complex array, as
+ * NumPy computes it for complex64 (numpy/_core/src/umath/loops.c.src),
+ * within the precision that Vulkan gives a division and a square root:
+ *
+ *  - a real array or a number counts as (x, 0): z + x is (re + x, im + 0),
+ *    and x - z is (x - re, 0 - im), signs of zero included;
+ *  - z * w is (ar br - ai bi, ar bi + ai br), not fused into multiply-adds;
+ *  - a quotient is Smith's division, as NumPy does it, and a divisor of
+ *    0 + 0i divides each part by +0: an infinity of the part's sign, or NaN
+ *    for a part that is 0 or NaN, whatever the signs of the zeros;
+ *  - a real array or a number times a complex array scales both parts. That
+ *    is NumPy's value but for an infinite or NaN part, whose product with the
+ *    other's 0 NumPy adds in, and the sign of a part that comes out 0.
+ *
+ * A real operand of GPU_CORE_MAX_DIMS dimensions is GPU_CORE_SHAPE: the
+ * result would have more than a complex array can. An integer operand is
+ * converted to float32 first, and the result is complex64 also where NumPy
+ * would give complex128 (an int32 array). */
+
+/* conj(z): the imaginary part with its sign flipped, as a new complex array.
+ * GPU_CORE_TYPE for a real array. */
+gpu_core_buffer *gpu_na_conj(gpu_core_buffer *a);
+
+/* |z| as numpy.abs computes it, hypot(re, im): no overflow or underflow on
+ * the way, and +inf for an infinite part even next to a NaN. A float32 array
+ * of the complex array's shape. GPU_CORE_TYPE for a real array. */
+gpu_core_buffer *gpu_na_abs(gpu_core_buffer *a);
 
 /* ---- Copies ---- */
 
@@ -252,8 +282,10 @@ gpu_core_buffer *gpu_na_fft2(gpu_core_buffer *a);
  * numpy.fft.ifft2. */
 gpu_core_buffer *gpu_na_ifft2(gpu_core_buffer *a);
 
-/* The real parts of a complex array, as a float32 array of its shape. */
+/* The real or the imaginary parts of a complex array, as a float32 array of
+ * its shape. GPU_CORE_TYPE for a real array. */
 gpu_core_buffer *gpu_na_real(gpu_core_buffer *a);
+gpu_core_buffer *gpu_na_imag(gpu_core_buffer *a);
 
 /* sqrt(re^2 + im^2), or re^2 + im^2, of the first `count` points of a
  * one-dimensional complex array, as a float32 array. A negative `count` is
