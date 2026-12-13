@@ -57,6 +57,13 @@ puts error_of { GPU::NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_create_comp
 puts error_of { GPU::NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_reshape(c.handle, 1, [16])) }
 puts error_of { GPU::NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_slice(c.handle, 2, [1, 0], [0, 0], [0, 0])) }
 
+puts "== an array takes one buffer, and a copy has none"
+puts error_of { a.adopt(a.handle) }
+puts a.to_a.inspect
+puts error_of { a.dup.handle }
+puts error_of { a.clone.handle }
+puts error_of { GPU::UInt8.allocate.handle }
+
 puts "== the finalizer of adopt releases the buffer"
 GC.start
 start = GPU.memory[:buffers]

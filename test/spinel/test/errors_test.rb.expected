@@ -93,3 +93,37 @@ GPU::ShapeError: power_spectrum works on a one-dimensional spectrum, got shape [
 ArgumentError: fftfreq needs n >= 1, got 0
 ArgumentError: fftfreq needs n >= 1, got -1
 ArgumentError: fftfreq needs n >= 1, got 0
+== arrays without a buffer
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::SFloat
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::SComplex
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
+TypeError: GPU::NArray#+ expects an NArray or a Numeric on the right (write `narray + scalar`, not `scalar + narray`); got GPU::Int32
+TypeError: cast expects an Array or a GPU::NArray, got GPU::Int32
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
+TypeError: nil cannot be converted to Integer
+== arguments read as an Integer or a Float
+[0, 1]
+[]
+2
+4
+RangeError: integer out of range
+RangeError: integer out of range
+RangeError: integer out of range
+RangeError: float NaN out of range
+RangeError: float -Infinity out of range
+TypeError: nil cannot be converted to Integer
+TypeError: String cannot be converted to Integer
+TypeError: true cannot be converted to Integer
+TypeError: nil cannot be converted to Integer
+RangeError: integer out of range
+TypeError: nil cannot be converted to Integer
+RangeError: integer out of range
+RangeError: integer out of range
+TypeError: nil cannot be converted to Integer
+RangeError: integer out of range
+TypeError: can't convert nil into Float
+TypeError: can't convert nil into Float
+TypeError: String cannot be converted to Float
+TypeError: false cannot be converted to Float

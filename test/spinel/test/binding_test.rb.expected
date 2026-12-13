@@ -22,5 +22,11 @@ GPU::ShapeError: cannot reshape an array of shape [2, 3] (6 elements) into [7]
 ArgumentError: negative array size
 TypeError: a GPU::SComplex cannot be reshaped yet
 TypeError: a GPU::SComplex cannot be sliced yet; use #real or #to_a
+== an array takes one buffer, and a copy has none
+TypeError: GPU::UInt8 already has a buffer
+[[1, 2, 3], [4, 5, 6]]
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::UInt8
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::UInt8
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::UInt8
 == the finalizer of adopt releases the buffer
 arrays alive after 100 were dropped, beyond those before: 0

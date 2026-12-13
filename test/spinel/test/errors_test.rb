@@ -114,3 +114,45 @@ puts error_of { GPU::SFloat.new(4, 4).fft2.power_spectrum(4) }
 puts error_of { GPU.fftfreq(0) }
 puts error_of { GPU.fftfreq(-1) }
 puts error_of { GPU::SFloat.fftfreq(0, 2.0) }
+
+puts "== arrays without a buffer"
+# dup, clone and allocate make an array without a buffer: in mruby an object
+# without its C data, in Spinel one whose handle initialize_copy clears.
+puts error_of { a.dup.to_a }
+puts error_of { a.clone.to_a }
+puts error_of { GPU::SFloat.allocate.shape }
+puts error_of { c.dup.magnitude }
+puts error_of { a.dup + 1 }
+puts error_of { a + a.dup }
+puts error_of { GPU::SFloat.cast(a.dup) }
+puts error_of { a.dup.reshape(-5) }
+puts error_of { a.dup.head(nil) }
+
+puts "== arguments read as an Integer or a Float"
+# As mrb_get_args reads them with "i" and "f": a Float is cut toward zero.
+puts a.head(2.5).inspect
+puts a.head(-0.5).inspect
+puts c.magnitude(2.5).size
+puts GPU.fftfreq(4.9).size
+puts error_of { a.head(2**64) }
+puts error_of { a.head(-(2**64)) }
+puts error_of { a.head(1e30) }
+puts error_of { a.head(Float::NAN) }
+puts error_of { a.head(-Float::INFINITY) }
+puts error_of { a.head(nil) }
+puts error_of { a.head("2") }
+puts error_of { a.head(true) }
+puts error_of { c.magnitude(nil) }
+puts error_of { c.magnitude(2**64) }
+# power_spectrum takes nil too. Given only Integers and one past 64 bits,
+# Spinel would type count as a big Integer, and find no method for
+# `fft2.power_spectrum(4)` above (test/spinel/README.md).
+puts error_of { c.power_spectrum(nil) }
+puts error_of { c.power_spectrum(-(2**64)) }
+puts error_of { GPU.fftfreq(2**64) }
+puts error_of { GPU.fftfreq(nil) }
+puts error_of { GPU::SFloat.fftfreq(2**63) }
+puts error_of { GPU.fftfreq(4, nil) }
+puts error_of { GPU::SFloat.fftfreq(4, nil) }
+puts error_of { GPU.fftfreq(4, "2") }
+puts error_of { GPU.fftfreq(4, false) }
