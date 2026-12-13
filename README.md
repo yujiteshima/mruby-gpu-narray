@@ -371,7 +371,7 @@ cross = f.fft2 * g.fft2.conj
 r     = (cross / cross.abs).ifft2.real   # peaks where g is f moved
 ```
 
-The results are NumPy's, computed as NumPy computes them for complex64:
+The formulas are NumPy's for complex64:
 
 - `z * w` is (ar·br − ai·bi, ar·bi + ai·br), with no fused multiply-add, so the bits
   do not depend on the device (but for subnormal numbers, which a device may flush to
