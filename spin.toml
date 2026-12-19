@@ -1,0 +1,8 @@
+[package]
+name = "gpu_narray"
+version = "0.2.0"
+sources = ["src/core/*.c"]
+exclude = ["src/*.c"]        # the binding for mruby: spin never compiles it
+
+[dependencies]
+gpu_runtime = { git = "https://github.com/yujiteshima/mruby-gpu-runtime" }

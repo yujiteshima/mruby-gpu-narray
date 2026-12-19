@@ -143,6 +143,18 @@ mruby-gpu-runtime's is (its `docs/spinel.md`):
   core's errors with `gpu_mrb_raise_last()`. Before a call of the core that may
   create a buffer it calls `gpu_mrb_collect_for()`, so that a GC that the runtime's
   core starts for device memory runs on this mrb_state.
+- the **binding for Spinel**, `gpu_narray.rb` at the root, which does the same in
+  Ruby over the core's functions (`ffi_func`), and raises the core's errors with
+  `GPU.raise_last`. `spin.toml` makes the repository a spin package, which compiles
+  `src/core/` and not `src/*.c` (README.md, "The Spinel form"). The rules for it
+  are at the top of the file.
+
+Both bindings define the same methods, with the same checks and messages, and
+both load `mrblib/gpu_narray.rb`. A change to what one binding does goes into the
+other in the same pull request. The programs in `test/spinel/` run the binding for
+Spinel with `spin test`, and most of them run under mruby too, where they must
+print the same bytes ([test/spinel/README.md](test/spinel/README.md)); CI runs
+both.
 
 A complex array is a float32 buffer whose tag has the core's `GPU_NA_TAG_COMPLEX`, so
 a buffer says everything about its array, and the binding chooses the class of a
@@ -187,7 +199,8 @@ GPU behavior is environment-specific, so please include:
   libraries to `mrbgem.rake`.
 - Match the surrounding style (C: the existing `src/*.c` and `src/core/*.c`;
   Ruby: `mrblib`).
-- Add or update tests and keep `test/narray_test.rb` green.
+- Add or update tests and keep `test/narray_test.rb` green, and `spin test` in
+  `test/spinel/` too when a change reaches the binding for Spinel or what it calls.
 - One focused change per PR. In the description, say **what you verified and on
   which device** (e.g. "tested on Raspberry Pi 5 / V3D and macOS / MoltenVK").
 
