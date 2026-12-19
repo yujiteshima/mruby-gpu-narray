@@ -207,11 +207,17 @@ GPU behavior is environment-specific, so please include:
 ## Scope (current)
 
 `v0.1.0` is the **L1 foundation**: FP32, 1-D `GPU::SFloat`, element-wise and
-scalar arithmetic, `sum` / `mean`, and a radix-2 `#rfft` with its spectral
-helpers. `v0.2.0`, the baseline for the Ruby Association Grant 2026 work,
+scalar arithmetic, and `sum` / `mean`. `v0.2.0`, the baseline for the Ruby
+Association Grant 2026 work, adds a radix-2 `#rfft` with its spectral helpers,
 records dispatches into one batch and submits it when a result is read, checks
-every Vulkan result, and runs the tests on lavapipe in CI. Since then: integer
-dtypes, arrays of up to four dimensions, complex arrays and `fft2` / `ifft2`. Dense
+every Vulkan result, and runs the tests on lavapipe in CI. `v0.3.0` (pending
+tag) builds on `mruby-gpu-runtime`, embeds the shaders as committed SPIR-V
+headers, moves operations into a plain-C core with a Spinel package, and adds
+integer dtypes, 1D–4D shapes (1D–3D complex), `cast`, `reshape`, slicing and
+slice assignment (`[]` / `[]=`), `frombuffer`, complex arrays and arithmetic,
+`fft2` / `ifft2`, axis FFTs (`fft` / `ifft` / `rfft` / `irfft`), `fftshift` /
+`ifftshift`, `fftfreq` / `rfftfreq`, window functions, `argmax` / `argmin` /
+`unravel_index` and axis reductions, `.npy` I/O, and V3D optimizations. Dense
 linear algebra (GEMM / SVD) is intentionally **out of scope on Vulkan** (see
 the README roadmap for why). If you're unsure whether a change fits, please
 open an issue first.
