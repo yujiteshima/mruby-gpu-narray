@@ -44,9 +44,20 @@ extern "C" {
  *
  * Another gem's core that carries a copy of this header compares this with
  * gpu_core_api_version() when it starts, so a stale copy is an error at
- * once and not a crash later. The rules are those of GPU_RT_API_VERSION. */
+ * once and not a crash later. The rules are those of GPU_RT_API_VERSION.
+ *
+ * One addition kept the number, as one did there: the two functions of the
+ * largest storage buffer came in 0.2. While the major number is 0, a core
+ * with a copy asks for the minor number exactly, so 0.3 would have stopped
+ * the cores of every gem that copies this header (mruby-gpu-narray,
+ * mruby-gpu-camera, mruby-gpu-image and mruby-gpu-kernel) until each took
+ * the copy again, though the two functions change nothing for them. A core
+ * that calls them and is built with a runtime that lacks them does not
+ * link. */
 #define GPU_CORE_API_VERSION_MAJOR 0
-#define GPU_CORE_API_VERSION_MINOR 2   /* 0.2: GPU_CORE_MEMORY_GC_STRESS */
+#define GPU_CORE_API_VERSION_MINOR 2   /* 0.2: GPU_CORE_MEMORY_GC_STRESS,
+                                          gpu_core_max_storage_buffer_size(),
+                                          gpu_core_test_limit_storage_buffers() */
 #define GPU_CORE_API_VERSION \
   ((GPU_CORE_API_VERSION_MAJOR << 16) | GPU_CORE_API_VERSION_MINOR)
 
@@ -186,6 +197,21 @@ int64_t gpu_core_max_storage_buffers(void);
 int64_t gpu_core_max_uniform_buffers(void);
 int64_t gpu_core_max_push_constant_size(void);
 int64_t gpu_core_max_uniform_buffer_size(void);
+
+/* The most bytes one storage buffer may have: the device's
+ * maxStorageBufferRange, or less after gpu_core_test_limit_storage_buffers().
+ * Vulkan guarantees 2^27 (128 MiB). A dispatch binds a storage buffer whole,
+ * so gpu_core_buffer_create() refuses one whose memory, its size rounded up
+ * to whole 32-bit words, is more, with GPU_CORE_ARGUMENT. The largest size
+ * it creates is therefore this, rounded down to a multiple of 4. */
+int64_t gpu_core_max_storage_buffer_size(void);
+
+/* For tests only: make gpu_core_max_storage_buffer_size() `bytes`, so that
+ * the core refuses what a device with that maxStorageBufferRange would. A
+ * value above the device's own limit leaves that limit, and 0 or a negative
+ * number is the device's limit again. Buffers that exist stay. Does not
+ * start the context, and gpu_core_shutdown() forgets it. */
+void gpu_core_test_limit_storage_buffers(int64_t bytes);
 
 /* ---- Choosing the device ----
  *
