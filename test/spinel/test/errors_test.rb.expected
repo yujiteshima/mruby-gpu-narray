@@ -71,16 +71,16 @@ TypeError: an index must be an Integer, a Range or true, got NilClass
 TypeError: an index must be an Integer, a Range or true, got FalseClass
 TypeError: a Range index needs Integer ends, got a..b
 == complex arrays
-NoMethodError: GPU::SComplex#sum is not defined yet; use #real, #magnitude or #power_spectrum
-NoMethodError: GPU::SComplex#mean is not defined yet; use #real, #magnitude or #power_spectrum
+NoMethodError: GPU::SComplex#sum is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#mean is not defined yet; use #real, #imag or #abs
 NoMethodError: GPU::SComplex#reshape is not defined yet
 NoMethodError: GPU::SComplex#[] is not defined yet; use #real or #to_a
-NoMethodError: GPU::SComplex#cast_to is not defined; use #real, #magnitude or #power_spectrum
+NoMethodError: GPU::SComplex#cast_to is not defined; use #real, #imag or #abs
 NoMethodError: GPU::SComplex#seq is not defined
 NoMethodError: GPU::SComplex#fill is not defined
-TypeError: a GPU::SComplex cannot be cast; use #magnitude or #power_spectrum
-TypeError: a GPU::SComplex cannot be cast; use #magnitude or #power_spectrum
-TypeError: a complex array + a real array is not supported yet: complex arrays add and subtract each other, and multiply and divide by real arrays and numbers (mruby-gpu-narray#15 adds the rest)
+TypeError: a GPU::SComplex cannot be cast; use #real, #imag or #abs
+TypeError: a GPU::SComplex cannot be cast; use #real, #imag or #abs
+nothing raised
 == spectra
 GPU::ShapeError: rfft needs a power-of-two length >= 2, got shape [6]
 GPU::ShapeError: rfft works on one-dimensional arrays, got shape [4, 4]; use fft2 for a two-dimensional array
@@ -88,8 +88,8 @@ GPU::ShapeError: rfft needs a power-of-two length >= 2, got shape [0]
 GPU::ShapeError: fft2 works on two-dimensional arrays, got shape [8]
 GPU::ShapeError: fft2 needs power-of-two extents, got shape [3, 4]
 GPU::ShapeError: rfft works on one-dimensional arrays, got shape [4, 4]; use fft2 for a two-dimensional array
-GPU::ShapeError: magnitude works on a one-dimensional spectrum, got shape [4, 4] (mruby-gpu-narray#15 adds abs)
-GPU::ShapeError: power_spectrum works on a one-dimensional spectrum, got shape [4, 4] (mruby-gpu-narray#15 adds abs)
+GPU::ShapeError: magnitude works on a one-dimensional spectrum, got shape [4, 4]; abs works on any shape
+GPU::ShapeError: power_spectrum works on a one-dimensional spectrum, got shape [4, 4]; abs works on any shape
 ArgumentError: fftfreq needs n >= 1, got 0
 ArgumentError: fftfreq needs n >= 1, got -1
 ArgumentError: fftfreq needs n >= 1, got 0

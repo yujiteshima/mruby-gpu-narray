@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 1    # (0 << 16) | 1
+    ffi_const :GPU_NA_API_VERSION, 2    # (0 << 16) | 2
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -94,6 +94,9 @@ module GPU
     ffi_func :gpu_na_fft2,           [:ptr], :ptr
     ffi_func :gpu_na_ifft2,          [:ptr], :ptr
     ffi_func :gpu_na_real,           [:ptr], :ptr
+    ffi_func :gpu_na_imag,           [:ptr], :ptr
+    ffi_func :gpu_na_conj,           [:ptr], :ptr
+    ffi_func :gpu_na_abs,            [:ptr], :ptr
     ffi_func :gpu_na_magnitude,      [:ptr, :int64], :ptr
     ffi_func :gpu_na_power_spectrum, [:ptr, :int64], :ptr
     ffi_func :gpu_na_fftfreq,        [:int64, :double], :ptr
@@ -733,6 +736,21 @@ module GPU
     # #real: the real parts, as a GPU::SFloat of the complex array's shape.
     def real
       NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_real(checked_handle))
+    end
+
+    # #imag: the imaginary parts, as a GPU::SFloat of the complex array's shape.
+    def imag
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_imag(checked_handle))
+    end
+
+    # #conj: the complex conjugate, in the receiver's class.
+    def conj
+      NArray.wrap(self.class, GPU::NANative.gpu_na_conj(checked_handle))
+    end
+
+    # #abs: hypot(re, im) as a GPU::SFloat of the complex array's shape.
+    def abs
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_abs(checked_handle))
     end
 
     # #magnitude(count = size / 2): sqrt(re^2 + im^2) of the first count bins.
