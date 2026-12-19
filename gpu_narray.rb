@@ -401,27 +401,27 @@ module GPU
 
     # #sum, #mean, #max, #min, #argmax and #argmin, each with optional axis:.
     def sum(axis: nil)
-      NArray.reduce(self, GPU::NANative::GPU_NA_REDUCE_SUM, axis)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_SUM, axis)
     end
 
     def mean(axis: nil)
-      NArray.reduce(self, GPU::NANative::GPU_NA_REDUCE_MEAN, axis)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MEAN, axis)
     end
 
     def max(axis: nil)
-      NArray.reduce(self, GPU::NANative::GPU_NA_REDUCE_MAX, axis)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MAX, axis)
     end
 
     def min(axis: nil)
-      NArray.reduce(self, GPU::NANative::GPU_NA_REDUCE_MIN, axis)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MIN, axis)
     end
 
     def argmax(axis: nil)
-      NArray.reduce(self, GPU::NANative::GPU_NA_REDUCE_ARGMAX, axis)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMAX, axis)
     end
 
     def argmin(axis: nil)
-      NArray.reduce(self, GPU::NANative::GPU_NA_REDUCE_ARGMIN, axis)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMIN, axis)
     end
 
     # --- What the methods above share. Class methods, so that an array has
@@ -445,8 +445,7 @@ module GPU
       end
     end
 
-    def self.reduce(a, op, axis)
-      h = a.checked_handle
+    def self.reduce(a, h, op, axis)
       all = axis.nil?
       unless all
         ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
