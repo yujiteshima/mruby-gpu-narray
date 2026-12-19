@@ -29,6 +29,10 @@ rescue GPU::NpyError => e
   "#{e.class}: prefix=#{e.message.start_with?(prefix)} part=#{e.message.include?(part)}"
 end
 
+def write_bytes(path, data)
+  File.open(path, "wb") { |f| f.write(data) }
+end
+
 def roundtrip_int(label, src)
   same = src.save_npy(TMP_NPY).equal?(src)
   got = GPU::NArray.load_npy(TMP_NPY)
@@ -129,14 +133,14 @@ begin
   puts npy_error_check("#{NO_SUCH_DIR_NPY}: ", "cannot open the file for writing") {
     f1.save_npy(NO_SUCH_DIR_NPY)
   }
-  File.write(TMP_BAD_MAGIC, "not a numpy file")
+  write_bytes(TMP_BAD_MAGIC, "not a numpy file")
   puts error_of { GPU::NArray.load_npy(TMP_BAD_MAGIC) }
-  File.write(TMP_TRUNC_PREFIX, "\x93NUMPY\x01\x00")
+  write_bytes(TMP_TRUNC_PREFIX, "\x93NUMPY\x01\x00")
   puts error_of { GPU::NArray.load_npy(TMP_TRUNC_PREFIX) }
   GPU::Int32[[1, 2], [3, 4]].save_npy(TMP_NPY)
   bytes = File.read(TMP_NPY)
   show bytes.bytesize
-  File.write(TMP_TRUNC_DATA, bytes[0, bytes.bytesize - 5])
+  write_bytes(TMP_TRUNC_DATA, bytes[0, bytes.bytesize - 5])
   puts error_of { GPU::NArray.load_npy(TMP_TRUNC_DATA) }
 
   puts "== argument validation"

@@ -10,11 +10,11 @@
 
 /* Keep the core's dimension limit and dtype enum aligned with npy.h. */
 typedef char na_npy_max_dims_match[NPY_MAX_DIMS == GPU_CORE_MAX_DIMS ? 1 : -1];
-typedef char na_npy_f32_match[NPY_FLOAT32 == GPU_NA_NPY_FLOAT32 ? 1 : -1];
-typedef char na_npy_u8_match[NPY_UINT8 == GPU_NA_NPY_UINT8 ? 1 : -1];
-typedef char na_npy_u16_match[NPY_UINT16 == GPU_NA_NPY_UINT16 ? 1 : -1];
-typedef char na_npy_i32_match[NPY_INT32 == GPU_NA_NPY_INT32 ? 1 : -1];
-typedef char na_npy_c64_match[NPY_COMPLEX64 == GPU_NA_NPY_COMPLEX64 ? 1 : -1];
+typedef char na_npy_f32_match[(int)NPY_FLOAT32 == (int)GPU_NA_NPY_FLOAT32 ? 1 : -1];
+typedef char na_npy_u8_match[(int)NPY_UINT8 == (int)GPU_NA_NPY_UINT8 ? 1 : -1];
+typedef char na_npy_u16_match[(int)NPY_UINT16 == (int)GPU_NA_NPY_UINT16 ? 1 : -1];
+typedef char na_npy_i32_match[(int)NPY_INT32 == (int)GPU_NA_NPY_INT32 ? 1 : -1];
+typedef char na_npy_c64_match[(int)NPY_COMPLEX64 == (int)GPU_NA_NPY_COMPLEX64 ? 1 : -1];
 
 static const long npy_buffer_dtypes[NPY_DTYPE_COUNT] = {
   [NPY_FLOAT32]   = GPU_CORE_DTYPE_FLOAT32,
