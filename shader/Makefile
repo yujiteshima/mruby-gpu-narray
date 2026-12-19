@@ -18,7 +18,7 @@
 GLSLANG ?= glslangValidator
 OUT = ../src/core/shader
 
-PLAIN = sum fft_bitrev fft_stage fft_stage4 cmag complex reduce
+PLAIN = sum fft_bitrev fft_stage fft_stage4 fft_axis_bitrev fft_axis_stage fftshift cmag complex reduce
 ELEMENTWISE = f32 i32 u16 u8
 
 all: $(PLAIN:%=$(OUT)/%_spv.h) \

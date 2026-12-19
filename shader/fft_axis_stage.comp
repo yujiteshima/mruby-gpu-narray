@@ -1,0 +1,57 @@
+#version 450
+
+// One radix-2 Cooley-Tukey butterfly pass along one axis of an array shaped
+// [outer, len, inner] (len a power of two >= 2, outer and inner >= 1).
+// See gpu_narray_fft.c (fft_axis_dispatch) and fft_stage.comp for the twiddle
+// layout.
+//
+// Invocation t owns pair (o, p, j) with inner index j varying fastest so
+// adjacent invocations stay coalesced across memory when inner > 1.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer BufX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer BufTw { float tw[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  count;        // outer * (len / 2) * inner
+    uint  inner;        // product of extents after the axis (>= 1)
+    uint  log2n;        // log2(len) (>= 1)
+    uint  log2h;        // pass index: 0 .. log2n - 1
+    float sign;         // 1: forward, -1: inverse
+} pc;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.count) {
+        return;
+    }
+
+    uint j = t % pc.inner;
+    uint q = t / pc.inner;
+    uint half_mask = (1u << (pc.log2n - 1u)) - 1u;
+    uint p = q & half_mask;
+    uint o = q >> (pc.log2n - 1u);
+
+    uint hmask = (1u << pc.log2h) - 1u;
+    uint low   = p & hmask;
+    uint k0    = (((p >> pc.log2h) << 1u) << pc.log2h) + low;
+    uint h     = 1u << pc.log2h;
+
+    uint i0 = ((o << pc.log2n) + k0) * pc.inner + j;
+    uint i1 = i0 + h * pc.inner;
+
+    uint ti = hmask + low;
+    vec2 w  = vec2(tw[2u * ti], pc.sign * tw[2u * ti + 1u]);
+
+    vec2 a = vec2(x[2u * i0], x[2u * i0 + 1u]);
+    vec2 b = vec2(x[2u * i1], x[2u * i1 + 1u]);
+
+    vec2 v = vec2(b.x * w.x - b.y * w.y,
+                  b.x * w.y + b.y * w.x);
+
+    x[2u * i0]      = a.x + v.x;
+    x[2u * i0 + 1u] = a.y + v.y;
+    x[2u * i1]      = a.x - v.x;
+    x[2u * i1 + 1u] = a.y - v.y;
+}

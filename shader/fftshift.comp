@@ -1,0 +1,67 @@
+#version 450
+
+// Circular shift along selected axes (fftshift / ifftshift) for any dtype
+// (1, 2 or 4 bytes per element, packed into 32-bit words without requiring
+// 8-bit/16-bit storage extensions). Complex arrays are shifted as float32
+// buffers of shape S + [2] with shift[ndim] = 0.
+//
+// Each invocation writes one whole 32-bit word of dst[], so no two
+// invocations touch the same output word.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn  { uint src[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { uint dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;             // total element count (in units of elements, not words)
+    uint words;         // ceil(n / epw)
+    uint epw;           // elements per 32-bit word: 1 (f32/i32/complex), 2 (u16), 4 (u8)
+    uint ndim;          // 1..4
+    uint shape[4];
+    uint shift[4];      // read offset per axis: out[coord] = in[(coord + shift) % shape]
+} pc;
+
+uint src_index(uint idx) {
+    uint rem = idx;
+    uint out_i = 0u;
+    uint stride = 1u;
+    for (int d = int(pc.ndim) - 1; d >= 0; d--) {
+        uint s = pc.shape[d];
+        uint coord = rem % s;
+        rem /= s;
+        uint sh = pc.shift[d];
+        uint c = coord >= s - sh ? coord - (s - sh) : coord + sh;
+        out_i += c * stride;
+        stride *= s;
+    }
+    return out_i;
+}
+
+void main() {
+    uint w = gl_GlobalInvocationID.x;
+    if (w >= pc.words) {
+        return;
+    }
+
+    if (pc.epw == 1u) {
+        dst[w] = src[src_index(w)];
+        return;
+    }
+
+    uint bits = 32u / pc.epw;
+    uint mask = (1u << bits) - 1u;
+    uint base = w * pc.epw;
+    uint packed = 0u;
+    for (uint lane = 0u; lane < pc.epw; lane++) {
+        uint idx = base + lane;
+        if (idx >= pc.n) {
+            break;
+        }
+        uint si = src_index(idx);
+        uint sw = si / pc.epw;
+        uint sb = (si % pc.epw) * bits;
+        packed |= ((src[sw] >> sb) & mask) << (lane * bits);
+    }
+    dst[w] = packed;
+}

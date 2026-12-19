@@ -741,14 +741,147 @@ static mrb_value gpu_s_unravel_index(mrb_state *mrb, mrb_value self) {
  * buffer.
  * ========================================================================= */
 
-/* SFloat#rfft -> GPU::SComplex, the n-point DFT of this real array: all n
- * bins. 1 + ceil(log2(n) / 2) dispatches. */
+/* Helper for optional Integer `axis:` keyword argument. Returns -1 when
+ * `axis` is omitted or nil and `default_axis` is negative with *omitted set;
+ * otherwise validates and returns the axis value. */
+static mrb_int read_axis_kw(mrb_state *mrb, mrb_value axis, gpu_rt_buffer *a, mrb_bool *omitted) {
+  if (mrb_undef_p(axis) || mrb_nil_p(axis)) {
+    if (omitted) *omitted = TRUE;
+    return -1;
+  }
+  if (omitted) *omitted = FALSE;
+  const long ndim = gpu_core_buffer_ndim(a) - (gpu_na_is_complex(a) ? 1 : 0);
+  if (big_integer_p(mrb, axis)) {
+    mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+               axis, (mrb_int)ndim, ndim == 1 ? "" : "s");
+  }
+  if (!mrb_integer_p(axis)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "axis must be an Integer or nil, got %C", mrb_obj_class(mrb, axis));
+  }
+  return mrb_integer(axis);
+}
+
+/* SFloat#rfft(axis: nil) -> GPU::SComplex, the n-point DFT of this real
+ * array: all n bins. Without `axis`, keeps the 1D-only contract (>= 2); with
+ * an Integer `axis`, transforms along that axis on 1D to 3D arrays. */
 static mrb_value narray_rfft(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_bool omitted;
+  mrb_int axis = read_axis_kw(mrb, kw_values[0], a, &omitted);
   struct RClass *scomplex = gpu_class(mrb, "SComplex");
   gpu_mrb_collect_for(mrb);
-  return wrap(mrb, scomplex, gpu_na_rfft(a));
+  return wrap(mrb, scomplex, omitted ? gpu_na_rfft(a) : gpu_na_rfft_axis(a, (long)axis));
 }
+
+/* #fft(axis: -1) / #ifft(axis: -1) -> GPU::SComplex along one axis on real or
+ * complex arrays of 1 to 3 dimensions. */
+static mrb_value fft_axis_method(mrb_state *mrb, mrb_value self, int inverse) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_int axis = read_axis_kw(mrb, kw_values[0], a, NULL);
+  struct RClass *scomplex = gpu_class(mrb, "SComplex");
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, scomplex, inverse ? gpu_na_ifft_axis(a, (long)axis)
+                                     : gpu_na_fft_axis(a, (long)axis));
+}
+
+static mrb_value narray_fft(mrb_state *mrb, mrb_value self)  { return fft_axis_method(mrb, self, 0); }
+static mrb_value narray_ifft(mrb_state *mrb, mrb_value self) { return fft_axis_method(mrb, self, 1); }
+
+/* #irfft(axis: -1, n: nil) -> GPU::SFloat, the inverse of the full-spectrum
+ * #rfft along `axis`. */
+static mrb_value narray_irfft(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[2] = { mrb_intern_lit(mrb, "axis"), mrb_intern_lit(mrb, "n") };
+  mrb_value kw_values[2];
+  const mrb_kwargs kwargs = { 2, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_int axis = read_axis_kw(mrb, kw_values[0], a, NULL);
+  int64_t n = -1;
+  mrb_value nv = kw_values[1];
+  if (!mrb_undef_p(nv) && !mrb_nil_p(nv)) {
+    if (big_integer_p(mrb, nv)) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "irfft: n %v is outside 1 .. %i", nv, (mrb_int)UINT32_MAX);
+    }
+    if (!mrb_integer_p(nv)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "n must be an Integer or nil, got %C", mrb_obj_class(mrb, nv));
+    }
+    if (mrb_integer(nv) < 1) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "irfft needs n >= 1, got %v", nv);
+    }
+    n = (int64_t)mrb_integer(nv);
+  }
+  struct RClass *sfloat = gpu_class(mrb, "SFloat");
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, sfloat, gpu_na_irfft(a, (long)axis, n));
+}
+
+/* #fftshift(axes: nil) / #ifftshift(axes: nil) -> new array in receiver's
+ * class with the zero-frequency component shifted to the center (or back). */
+static mrb_value fftshift_method(mrb_state *mrb, mrb_value self, int inverse) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axes") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_value av = kw_values[0];
+  const long ndim = gpu_core_buffer_ndim(a) - (gpu_na_is_complex(a) ? 1 : 0);
+
+  int64_t one_axis = 0;
+  int64_t *axes = NULL;
+  long naxes = -1;
+  if (!mrb_undef_p(av) && !mrb_nil_p(av)) {
+    if (big_integer_p(mrb, av)) {
+      mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+                 av, (mrb_int)ndim, ndim == 1 ? "" : "s");
+    } else if (mrb_integer_p(av)) {
+      one_axis = (int64_t)mrb_integer(av);
+      naxes = 1;
+    } else if (mrb_array_p(av)) {
+      naxes = (long)RARRAY_LEN(av);
+      if (naxes > 0) {
+        axes = (int64_t *)malloc(sizeof(int64_t) * (size_t)naxes);
+        if (!axes) mrb_raise(mrb, E_RUNTIME_ERROR, "out of memory");
+        for (long k = 0; k < naxes; k++) {
+          mrb_value item = RARRAY_PTR(av)[k];
+          if (big_integer_p(mrb, item)) {
+            free(axes);
+            mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+                       item, (mrb_int)ndim, ndim == 1 ? "" : "s");
+          }
+          if (!mrb_integer_p(item)) {
+            free(axes);
+            mrb_raisef(mrb, E_TYPE_ERROR,
+                       "axes must be an Integer, an Array of Integers, or nil, got %C",
+                       mrb_obj_class(mrb, item));
+          }
+          axes[k] = (int64_t)mrb_integer(item);
+        }
+      }
+    } else {
+      mrb_raisef(mrb, E_TYPE_ERROR,
+                 "axes must be an Integer, an Array of Integers, or nil, got %C",
+                 mrb_obj_class(mrb, av));
+    }
+  }
+
+  const int64_t *ptr = naxes == 1 && !axes ? &one_axis : axes;
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer *out = inverse ? gpu_na_ifftshift(a, naxes, ptr)
+                                 : gpu_na_fftshift(a, naxes, ptr);
+  free(axes);
+  return wrap(mrb, mrb_obj_class(mrb, self), out);
+}
+
+static mrb_value narray_fftshift(mrb_state *mrb, mrb_value self)  { return fftshift_method(mrb, self, 0); }
+static mrb_value narray_ifftshift(mrb_state *mrb, mrb_value self) { return fftshift_method(mrb, self, 1); }
 
 /* #fft2 -> GPU::SComplex, the two-dimensional DFT of a real or complex
  * [rows, cols] array, like numpy.fft.fft2: the full spectrum, not scaled. */
@@ -814,6 +947,26 @@ static mrb_value gpu_s_fftfreq(mrb_state *mrb, mrb_value self) {
   gpu_mrb_collect_for(mrb);
   return wrap(mrb, klass, gpu_na_fftfreq((int64_t)n, (double)d));
 }
+
+static mrb_value gpu_s_rfftfreq(mrb_state *mrb, mrb_value self) {
+  struct RClass *klass = mrb_class_p(self) ? mrb_class_ptr(self) : gpu_class(mrb, "SFloat");
+  mrb_int n; mrb_float d = 1.0;
+  mrb_get_args(mrb, "i|f", &n, &d);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, klass, gpu_na_rfftfreq((int64_t)n, (double)d));
+}
+
+static mrb_value window_method(mrb_state *mrb, mrb_value self, long kind) {
+  struct RClass *klass = mrb_class_p(self) ? mrb_class_ptr(self) : gpu_class(mrb, "SFloat");
+  mrb_int m;
+  mrb_get_args(mrb, "i", &m);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, klass, gpu_na_window(kind, (int64_t)m));
+}
+
+static mrb_value gpu_s_hanning(mrb_state *mrb, mrb_value self)  { return window_method(mrb, self, GPU_NA_WINDOW_HANNING); }
+static mrb_value gpu_s_hamming(mrb_state *mrb, mrb_value self)  { return window_method(mrb, self, GPU_NA_WINDOW_HAMMING); }
+static mrb_value gpu_s_blackman(mrb_state *mrb, mrb_value self) { return window_method(mrb, self, GPU_NA_WINDOW_BLACKMAN); }
 
 /* Shared by GPU::SComplex#magnitude and #power_spectrum.
  * `count` defaults to half the spectrum -- the non-redundant bins of a
@@ -901,8 +1054,10 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "mean",    narray_mean,    MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "max",     narray_max,     MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "min",     narray_min,     MRB_ARGS_KEY(1, 0));
-  mrb_define_method(mrb, narray, "argmax",  narray_argmax,  MRB_ARGS_KEY(1, 0));
-  mrb_define_method(mrb, narray, "argmin",  narray_argmin,  MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "argmax",    narray_argmax,    MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "argmin",    narray_argmin,    MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "fftshift",  narray_fftshift,  MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "ifftshift", narray_ifftshift, MRB_ARGS_KEY(1, 0));
 
   /* One class per dtype of the runtime. */
   struct RClass *sfloat = NULL;
@@ -913,11 +1068,24 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   }
   /* rfft is on SFloat, not NArray: it reads its receiver as real samples,
    * which is not what an SComplex buffer or an integer array holds. */
-  mrb_define_method(mrb, sfloat, "rfft",  narray_rfft,  MRB_ARGS_NONE());
+  mrb_define_method(mrb, sfloat, "rfft",  narray_rfft,  MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, sfloat, "fft",   narray_fft,   MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, sfloat, "ifft",  narray_ifft,  MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, sfloat, "irfft", narray_irfft, MRB_ARGS_KEY(2, 0));
   mrb_define_method(mrb, sfloat, "fft2",  narray_fft2,  MRB_ARGS_NONE());
   mrb_define_method(mrb, sfloat, "ifft2", narray_ifft2, MRB_ARGS_NONE());
-  mrb_define_class_method(mrb, sfloat, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
-  mrb_define_module_function(mrb, gpu, "fftfreq", gpu_s_fftfreq, MRB_ARGS_ARG(1, 1));
+  mrb_define_class_method(mrb, sfloat, "fftfreq",  gpu_s_fftfreq,  MRB_ARGS_ARG(1, 1));
+  mrb_define_class_method(mrb, sfloat, "rfftfreq", gpu_s_rfftfreq, MRB_ARGS_ARG(1, 1));
+  mrb_define_class_method(mrb, sfloat, "hanning",  gpu_s_hanning,  MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, sfloat, "hann",     gpu_s_hanning,  MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, sfloat, "hamming",  gpu_s_hamming,  MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, sfloat, "blackman", gpu_s_blackman, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "fftfreq",  gpu_s_fftfreq,  MRB_ARGS_ARG(1, 1));
+  mrb_define_module_function(mrb, gpu, "rfftfreq", gpu_s_rfftfreq, MRB_ARGS_ARG(1, 1));
+  mrb_define_module_function(mrb, gpu, "hanning",  gpu_s_hanning,  MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "hann",     gpu_s_hanning,  MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "hamming",  gpu_s_hamming,  MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "blackman", gpu_s_blackman, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "unravel_index", gpu_s_unravel_index, MRB_ARGS_REQ(2));
 
   /* Complex float32: a float32 buffer whose last dimension is the two parts
@@ -925,6 +1093,9 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
    * host transfer to count complex elements. */
   struct RClass *scomplex = mrb_define_class_under(mrb, gpu, "SComplex", narray);
   MRB_SET_INSTANCE_TT(scomplex, MRB_TT_CDATA);
+  mrb_define_method(mrb, scomplex, "fft",   narray_fft,   MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, scomplex, "ifft",  narray_ifft,  MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, scomplex, "irfft", narray_irfft, MRB_ARGS_KEY(2, 0));
   mrb_define_method(mrb, scomplex, "fft2",  narray_fft2,  MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "ifft2", narray_ifft2, MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "real",  complex_real, MRB_ARGS_NONE());

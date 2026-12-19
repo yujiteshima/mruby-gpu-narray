@@ -84,3 +84,33 @@ show ints(GPU.fftfreq(5), 1000)
 show ints(GPU.fftfreq(1), 1000)
 show ints(GPU::SFloat.fftfreq(4, 2), 1000)
 show [GPU.fftfreq(4).class, GPU::SFloat.fftfreq(4).class, GPU.fftfreq(6).shape]
+
+puts "== axis FFT and irfft"
+m24 = GPU::Int32.new(2, 4).seq.cast_to(GPU::SFloat)
+show pairs(m24.rfft(axis: 0), 100)
+show pairs(m24.rfft(axis: 1), 100)
+show ints(m24.rfft(axis: 0).irfft(axis: 0), 100)
+show ints(m24.rfft(axis: 1).irfft(axis: 1, n: 4), 100)
+show ints(m24.fft(axis: 1).ifft(axis: 1).real, 100)
+show pairs(m24.fft(axis: 0).ifft(axis: 0), 100)
+
+puts "== fftshift and ifftshift"
+show GPU::Int32[0, 1, 2, 3, 4].fftshift.to_a
+show GPU::Int32[3, 4, 0, 1, 2].ifftshift.to_a
+show GPU::UInt8[[0, 1, 2], [3, 4, 5]].fftshift.to_a
+show GPU::UInt8[[0, 1, 2], [3, 4, 5]].fftshift(axes: 0).to_a
+show pairs(GPU::SComplex.cast([[1, 2], [3, 4], [5, 6]]).fftshift, 1)
+
+puts "== rfftfreq"
+show ints(GPU.rfftfreq(8), 1000)
+show ints(GPU.rfftfreq(8, 0.5), 1000)
+show ints(GPU::SFloat.rfftfreq(5), 1000)
+show ints(GPU.rfftfreq(1), 1000)
+
+puts "== windows"
+show ints(GPU.hanning(0), 100)
+show ints(GPU.hanning(1), 100)
+show ints(GPU.hanning(3), 100)
+show ints(GPU.hann(3), 100)
+show ints(GPU::SFloat.hamming(3), 100)
+show ints(GPU.blackman(5), 100)

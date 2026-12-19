@@ -53,6 +53,9 @@ typedef enum {
   PIPE_CMAG,                                   /* 2: complex -> magnitude / power */
   PIPE_FFT_STAGE,                              /* 2: in-place butterfly pass, and its twiddle table */
   PIPE_FFT_STAGE4,                             /* 2: two butterfly passes in one */
+  PIPE_FFT_AXIS_BITREV,                        /* 2: arbitrary-axis bit-reversed copy */
+  PIPE_FFT_AXIS_STAGE,                         /* 2: arbitrary-axis butterfly pass, and twiddle table */
+  PIPE_FFTSHIFT,                               /* 2: circular shift along selected axes */
   PIPE_COUNT
 } PipeId;
 

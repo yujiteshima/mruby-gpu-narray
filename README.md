@@ -63,7 +63,7 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
 | Shape | `#reshape(2, 3)`, `#[]` with a Range, an Integer or `true` per dimension |
 | Reduction | `#sum`, `#mean`, `#max`, `#min`, `#argmax`, `#argmin`, over every element or along an `axis:`; `GPU.unravel_index` |
-| Spectral | `#fft2`, `#ifft2` → `GPU::SComplex`; `SComplex#real`; `GPU.fftfreq(n, d)`; `SFloat#rfft`, `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
+| Spectral | `#fft(axis:)`, `#ifft(axis:)`, `#rfft(axis:)`, `#irfft(axis:, n:)`, `#fft2`, `#ifft2` → `GPU::SComplex` / `GPU::SFloat`; `SComplex#real`; `#fftshift(axes:)`, `#ifftshift(axes:)`; `GPU.fftfreq(n, d)`, `GPU.rfftfreq(n, d)`; `GPU.hanning(m)` / `hann(m)`, `hamming(m)`, `blackman(m)`; `#magnitude(k)`, `#power_spectrum(k)` |
 | Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs` |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
 | Files | `#save_npy(path)`, `GPU::NArray.load_npy(path)`: NumPy's `.npy` format, every dtype |
@@ -479,8 +479,38 @@ shape raises `GPU::ShapeError`. Integer arrays do not have them: cast first.
 computed on the host in double precision and stored as float32 (NumPy returns
 float64).
 
-**rfft** still works on a one-dimensional `SFloat` only, and raises `GPU::ShapeError`
-on a two-dimensional array, pointing to `fft2`.
+**rfft(axis:), fft(axis:), ifft(axis:), and irfft(axis:, n:).** `rfft` without
+`axis:` still works on a one-dimensional `SFloat` of power-of-two length `>= 2`
+and raises `GPU::ShapeError` on a two-dimensional array, pointing to `fft2`.
+With an explicit `axis:` (`rfft(axis: k)`), `fft(axis: -1)`, and
+`ifft(axis: -1)`, transforms run along any single axis of a 1D to 3D array
+whose extent along that axis is a power of two (`>= 1`); other dimensions may
+have any extent (4D raises `GPU::ShapeError` because `GPU::SComplex` holds 1 to
+3 dimensions, and an out-of-bounds axis raises `IndexError`). `rfft` is on
+`SFloat` and returns all `n` complex bins as a `GPU::SComplex` of the same
+shape. `fft` and `ifft` accept `SFloat` and `SComplex` and return a
+`GPU::SComplex` (`ifft` is scaled by `1 / len`). `irfft(axis: -1, n: nil)` is
+the inverse of the full `n`-bin `rfft`: it computes `ifft(axis:).real` and
+returns a `GPU::SFloat` of the same shape (if `n` is given, it must match the
+extent along `axis`).
+
+**fftshift and ifftshift.** `x.fftshift(axes: nil)` and `x.ifftshift(axes: nil)`
+run on the GPU for any dtype (`SFloat`, `UInt8`, `UInt16`, `Int32`) and
+`SComplex`, returning a new array of the same class and shape matching
+`numpy.fft.fftshift` / `ifftshift` for both even and odd extents. `axes` may be
+`nil` (all axes), an Integer (negative counts from the end), or an Array of
+Integers.
+
+**rfftfreq.** `GPU.rfftfreq(n, d = 1.0)` (and `GPU::SFloat.rfftfreq(n, d = 1.0)`)
+matches `numpy.fft.rfftfreq`, returning a `GPU::SFloat` of length `n / 2 + 1`
+computed in double precision on the host (`n < 1` raises `ArgumentError`).
+
+**Window functions.** `GPU.hanning(m)` (aliased as `GPU.hann(m)`),
+`GPU.hamming(m)`, and `GPU.blackman(m)` (and the same class methods on
+`GPU::SFloat`) match `numpy.hanning`, `numpy.hamming`, and `numpy.blackman`,
+computed in double precision on the host and returned as a `GPU::SFloat` of
+length `m`. `m == 0` returns an empty array, `m == 1` returns `[1.0]`, and
+`m < 0` raises `ArgumentError` (NumPy returns an empty array for negative `m`).
 
 **Tolerance.** The result is float32; NumPy 2 also returns complex64 for float32
 input. The reference is NumPy's transform in double precision of the same float32
