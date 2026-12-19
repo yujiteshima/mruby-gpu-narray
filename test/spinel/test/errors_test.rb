@@ -156,3 +156,27 @@ puts error_of { GPU.fftfreq(4, nil) }
 puts error_of { GPU::SFloat.fftfreq(4, nil) }
 puts error_of { GPU.fftfreq(4, "2") }
 puts error_of { GPU.fftfreq(4, false) }
+
+puts "== slice assign and frombuffer"
+puts error_of { a[0] = 1 }
+puts error_of { a[] = 1 }
+puts error_of { a[9, 0] = 1 }
+puts error_of { a[0..9, 0] = 1 }
+puts error_of { a[0..1, 0..1] = GPU::Int32.new(2, 3) }
+puts error_of { a[0..1, 0..1] = [[1, 2], [3]] }
+puts error_of { a[0..1, 0..1] = "bad" }
+puts error_of { a[0, 0] = [1] }
+puts error_of { a[0, 0] = GPU::Int32[1] }
+puts error_of { a[0..1, 0..1] = a.dup }
+puts error_of { c[0] = 1 }
+puts error_of { a[0..1, 0..1] = GPU::SComplex.cast([[[1, 2], [3, 4]], [[5, 6], [7, 8]]]) }
+puts error_of { GPU::NArray.frombuffer("a") }
+puts error_of { GPU::SFloat.frombuffer(123) }
+puts error_of { GPU::SFloat.frombuffer("abcd", count: nil) }
+puts error_of { GPU::SFloat.frombuffer("abcd", offset: nil) }
+puts error_of { GPU::UInt8.frombuffer("a", count: -2) }
+puts error_of { GPU::UInt8.frombuffer("a", offset: -1) }
+puts error_of { GPU::UInt8.frombuffer("ab", offset: 3) }
+puts error_of { GPU::SFloat.frombuffer("abc") }
+puts error_of { GPU::SComplex.frombuffer("abcd") }
+puts error_of { GPU::UInt16.frombuffer("abcd", count: 3) }

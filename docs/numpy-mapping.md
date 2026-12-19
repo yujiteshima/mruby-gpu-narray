@@ -27,6 +27,7 @@ Each issue that adds an API adds its rows here.
 | `np.array([[1, 2], [3, 4]], np.uint8)` | `cp.array([[1, 2], [3, 4]], cp.uint8)` | `GPU::UInt8.cast([[1, 2], [3, 4]])` or `GPU::UInt8[[1, 2], [3, 4]]` | An Integer that does not fit wraps around (NumPy 2 raises `OverflowError`). A Float in an integer array is truncated and saturated. |
 | `np.arange(n, dtype=np.float32)` | `cp.arange(n, dtype=cp.float32)` | `GPU::SFloat.new(n).seq` | `seq(start, step)`; on a shape of several dimensions it counts in row-major order. |
 | `np.full((2, 3), 7, np.uint8)` | `cp.full((2, 3), 7, cp.uint8)` | `GPU::UInt8.new(2, 3).fill(7)` | |
+| `np.frombuffer(b, np.float32, count=-1, offset=0)` | `cp.frombuffer(b, cp.float32, ...)` | `GPU::SFloat.frombuffer(b, count: -1, offset: 0)` | Copies bytes from a binary `String` in host byte order (not a view). Works on every dtype, including `GPU::SComplex` (8 bytes per element). Embedded NULs supported in both mruby and Spinel. `offset` is an arbitrary byte offset; with `count: -1` the remaining length must be divisible by the element size. |
 
 ## Converting
 
@@ -72,7 +73,8 @@ Each issue that adds an API adds its rows here.
 | `a[3, :]`, `a[3]` | the same | `a[3, true]` | One index per dimension is required. An Integer drops its dimension. |
 | `a[:, 3]` | the same | `a[true, 3]` | |
 | `a[::2]`, `a[[0, 2]]`, `a[mask]` | the same | not yet | |
-| `a[1:3] = x` | the same | not yet | |
+| `a[1:3] = x` | the same | `a[1...3] = x` | Works on 1D–4D real arrays with the same indices as `[]`. `x` may be a scalar (`Integer`/`Float`), a broadcast-compatible real `GPU::NArray`, or a nested `Array` (converted to `a`'s dtype: ints wrap, floats truncate and saturate, NaN → 0). Single-element `a[i, j] = v` requires a scalar. Writes through a host mapping (waits for the batch). Zero-element slices are no-ops; `a[true, true] = a` is safe. `GPU::SComplex` raises `NoMethodError` / `TypeError`. |
+| 3-D arrays `(d, h, w)` | the same | `GPU::SFloat.new(d, h, w)` (1D–4D real, 1D–3D complex) | Creation, `shape`/`ndim`/`size`, `to_a`, `reshape`, `[]`, `[]=`, arithmetic/broadcasting, reductions (`axis: 0, 1, 2, -1, ...`), `fft`/`ifft`/`rfft`/`irfft(axis:)`, `fftshift`/`ifftshift`, and `.npy` work on 3-D arrays. `GPU::SComplex` stops at 3-D because `GPU_CORE_MAX_DIMS` is 4 and `(re, im)` occupies the last buffer dimension. |
 
 ## Arithmetic
 

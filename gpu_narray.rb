@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 4    # (0 << 16) | 4
+    ffi_const :GPU_NA_API_VERSION, 5    # (0 << 16) | 5
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -48,6 +48,7 @@ module GPU
     ffi_func :gpu_na_count,          [:ptr], :int64
     ffi_func :gpu_na_create,         [:long, :long, :int_array], :ptr
     ffi_func :gpu_na_create_complex, [:long, :int_array], :ptr
+    ffi_func :gpu_na_frombuffer,     [:long, :long, :str, :size_t, :int64, :int64], :ptr
 
     # Elements on the host, through a mapping (GPU::Native.gpu_core_buffer_map)
     ffi_func :gpu_na_store_int,   [:ptr, :long, :int64, :int64], :void
@@ -84,6 +85,9 @@ module GPU
     ffi_func :gpu_na_check_index,       [:ptr, :long, :int64, :int64, :int64], :long
     ffi_func :gpu_na_element_index,     [:ptr, :long, :int_array], :int64
     ffi_func :gpu_na_slice,             [:ptr, :long, :int_array, :int_array, :int_array], :ptr
+    ffi_func :gpu_na_slice_assign_int,    [:ptr, :long, :int_array, :int_array, :int_array, :int64], :long
+    ffi_func :gpu_na_slice_assign_float,  [:ptr, :long, :int_array, :int_array, :int_array, :double], :long
+    ffi_func :gpu_na_slice_assign_buffer, [:ptr, :long, :int_array, :int_array, :int_array, :ptr], :long
 
     # Sums and reductions: scalar results are written to IO::Buffer pointers of 8 bytes.
     ffi_func :gpu_na_sum_float, [:ptr, :ptr], :long
@@ -214,6 +218,13 @@ module GPU
       else
         raise TypeError, "cast expects an Array or a GPU::NArray, got #{obj.class}"
       end
+    end
+
+    # GPU::SFloat.frombuffer(bytes, count: -1, offset: 0): a 1-D array copied
+    # from a binary String in host byte order (8 bytes per complex element for
+    # GPU::SComplex).
+    def self.frombuffer(bytes, count: -1, offset: 0)
+      NArray.from_buffer(self, bytes, count, offset)
     end
 
     # #size, #length: the number of elements, over every dimension.
@@ -349,54 +360,10 @@ module GPU
     def [](*index)
       h = checked_handle
       count = index.size
-      GPU.raise_last if GPU::NANative.gpu_na_check_index_count(h, count) != 0
       kinds = []
       begins = []
       ends = []
-      element = true
-      d = 0
-      while d < count
-        ix = index[d]
-        kind = GPU::NANative::GPU_NA_INDEX_INT
-        b = 0
-        e = 0
-        if NArray.big?(ix)
-          raise IndexError, "index #{ix} is out of range for dimension #{d} of shape #{NArray.shape_text(NArray.buffer_shape(h))}"
-        elsif ix.is_a?(Integer)
-          b = ix
-        elsif ix == true
-          kind = GPU::NANative::GPU_NA_INDEX_ALL
-          element = false
-        elsif ix.is_a?(Range)
-          # A Range has no end past 64 bits here: Spinel refuses to build one,
-          # so the RangeError of the binding for mruby for it has no twin.
-          rb = ix.begin
-          re = ix.end
-          if (!rb.nil? && !rb.is_a?(Integer)) || (!re.nil? && !re.is_a?(Integer))
-            raise TypeError, "a Range index needs Integer ends, got #{ix}"
-          end
-          kind = GPU::NANative::GPU_NA_INDEX_RANGE
-          kind |= GPU::NANative::GPU_NA_RANGE_EXCL if ix.exclude_end?
-          if rb.nil?
-            kind |= GPU::NANative::GPU_NA_RANGE_NO_BEGIN
-          else
-            b = rb
-          end
-          if re.nil?
-            kind |= GPU::NANative::GPU_NA_RANGE_NO_END
-          else
-            e = re
-          end
-          element = false
-        else
-          raise TypeError, "an index must be an Integer, a Range or true, got #{ix.class}"
-        end
-        GPU.raise_last if GPU::NANative.gpu_na_check_index(h, d, kind, b, e) != 0
-        kinds << kind
-        begins << b
-        ends << e
-        d += 1
-      end
+      element = NArray.parse_indices(h, index, count, kinds, begins, ends)
       if element
         at = GPU::NANative.gpu_na_element_index(h, count, begins)
         GPU.raise_last if at < 0
@@ -408,6 +375,49 @@ module GPU
         return value
       end
       NArray.wrap(self.class, GPU::NANative.gpu_na_slice(h, count, kinds, begins, ends))
+    end
+
+    # #[]=: assign a scalar, a broadcast-compatible real GPU::NArray, or a
+    # nested Array into an element or slice. Returns the assigned value.
+    def []=(*args)
+      raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if args.size < 1
+      h = checked_handle
+      nidx = args.size - 1
+      rhs = args[nidx]
+      kinds = []
+      begins = []
+      ends = []
+      element = NArray.parse_indices(h, args, nidx, kinds, begins, ends)
+      dtype = GPU::Native.gpu_core_buffer_dtype(h)
+      status = 0
+      if element
+        NArray.check_number(rhs)
+        v = NArray.element_value(dtype, rhs)
+        if v.is_a?(Integer)
+          status = GPU::NANative.gpu_na_slice_assign_int(h, nidx, kinds, begins, ends, v)
+        else
+          status = GPU::NANative.gpu_na_slice_assign_float(h, nidx, kinds, begins, ends, v.to_f)
+        end
+      elsif NArray.buffer?(rhs)
+        status = GPU::NANative.gpu_na_slice_assign_buffer(h, nidx, kinds, begins, ends, rhs.handle)
+      elsif rhs.is_a?(Array)
+        if GPU::NANative.gpu_na_is_complex(h) != 0
+          raise TypeError, "a GPU::SComplex cannot be assigned to a slice yet"
+        end
+        tmp = NArray.cast_from_array(self.class, rhs)
+        status = GPU::NANative.gpu_na_slice_assign_buffer(h, nidx, kinds, begins, ends, tmp.handle)
+      elsif rhs.is_a?(Integer) || rhs.is_a?(Float)
+        v = NArray.element_value(dtype, rhs)
+        if v.is_a?(Integer)
+          status = GPU::NANative.gpu_na_slice_assign_int(h, nidx, kinds, begins, ends, v)
+        else
+          status = GPU::NANative.gpu_na_slice_assign_float(h, nidx, kinds, begins, ends, v.to_f)
+        end
+      else
+        raise TypeError, "value must be a Numeric, an Array or a GPU::NArray, got #{rhs.class}"
+      end
+      GPU.raise_last if status != 0
+      rhs
     end
 
     # #sum, #mean, #max, #min, #argmax and #argmin, each with optional axis:.
@@ -464,6 +474,87 @@ module GPU
       else
         raise TypeError, "unknown dtype code #{dtype}"
       end
+    end
+
+    def self.parse_indices(h, index, count, kinds, begins, ends)
+      GPU.raise_last if GPU::NANative.gpu_na_check_index_count(h, count) != 0
+      element = true
+      d = 0
+      while d < count
+        ix = index[d]
+        kind = GPU::NANative::GPU_NA_INDEX_INT
+        b = 0
+        e = 0
+        if NArray.big?(ix)
+          raise IndexError, "index #{ix} is out of range for dimension #{d} of shape #{NArray.shape_text(NArray.buffer_shape(h))}"
+        elsif ix.is_a?(Integer)
+          b = ix
+        elsif ix == true
+          kind = GPU::NANative::GPU_NA_INDEX_ALL
+          element = false
+        elsif ix.is_a?(Range)
+          # A Range has no end past 64 bits here: Spinel refuses to build one,
+          # so the RangeError of the binding for mruby for it has no twin.
+          rb = ix.begin
+          re = ix.end
+          if (!rb.nil? && !rb.is_a?(Integer)) || (!re.nil? && !re.is_a?(Integer))
+            raise TypeError, "a Range index needs Integer ends, got #{ix}"
+          end
+          kind = GPU::NANative::GPU_NA_INDEX_RANGE
+          kind |= GPU::NANative::GPU_NA_RANGE_EXCL if ix.exclude_end?
+          if rb.nil?
+            kind |= GPU::NANative::GPU_NA_RANGE_NO_BEGIN
+          else
+            b = rb
+          end
+          if re.nil?
+            kind |= GPU::NANative::GPU_NA_RANGE_NO_END
+          else
+            e = re
+          end
+          element = false
+        else
+          raise TypeError, "an index must be an Integer, a Range or true, got #{ix.class}"
+        end
+        GPU.raise_last if GPU::NANative.gpu_na_check_index(h, d, kind, b, e) != 0
+        kinds << kind
+        begins << b
+        ends << e
+        d += 1
+      end
+      element
+    end
+
+    def self.from_buffer(klass, bytes, count, offset)
+      complex_out = klass == GPU::SComplex
+      dtype = complex_out ? GPU::Native::GPU_CORE_DTYPE_FLOAT32 : klass.dtype_code
+      raw = ""
+      if bytes.is_a?(String)
+        raw = bytes
+      else
+        raise TypeError, "frombuffer expects a String, got #{bytes.class}"
+      end
+      if NArray.big?(count)
+        raise ArgumentError, "frombuffer: count #{count} is outside -1 .. 4294967295"
+      end
+      c = -1
+      if count.is_a?(Integer)
+        c = count
+      else
+        raise TypeError, "count must be an Integer, got #{count.class}"
+      end
+      if NArray.big?(offset)
+        raise ArgumentError, "frombuffer: offset #{offset} exceeds buffer size #{raw.bytesize}"
+      end
+      off = 0
+      if offset.is_a?(Integer)
+        off = offset
+      else
+        raise TypeError, "offset must be an Integer, got #{offset.class}"
+      end
+      NArray.wrap(klass, GPU::NANative.gpu_na_frombuffer(dtype, complex_out ? 1 : 0,
+                                                         raw, raw.bytesize,
+                                                         c, off))
     end
 
     def self.reduce(a, h, op, axis)

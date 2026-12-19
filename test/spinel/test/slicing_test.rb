@@ -64,3 +64,30 @@ r = m.reshape(10, 2)
 show [r.class, r[9, 1], r.reshape(20).equal?(m)]
 show GPU::UInt8.new(0).reshape(0, 3).shape
 show GPU::UInt8.new(2, 0).reshape(-1, 5).shape
+
+puts "== slice assign"
+v2 = GPU::Int32.new(6).seq
+show (v2[1..3] = 99)
+show v2.to_a
+v2[-2] = -7
+v2[2...4] = GPU::Int32[10, 20]
+v2[..1] = [7, 8]
+v2[4..] = [30, 40]
+v2[2...2] = 999
+show v2.to_a
+m2 = GPU::Int32.zeros(3, 4)
+m2[0..1, 1..3] = [[1, 2, 3], [4, 5, 6]]
+m2[2, true] = 9
+m2[true, 0] = [10, 20, 30]
+m2[0..1, 2..3] = GPU::Int32[7, 8]
+show m2.to_a
+c2 = GPU::UInt8.zeros(2, 2, 3)
+c2[1, 0..1, 1..2] = [[1, 2], [3, 4]]
+c2[0, true, 0] = 5
+show c2.to_a
+u8a = GPU::UInt8.zeros(4)
+u8a[1..2] = GPU::SFloat[300.7, -5.2]
+show u8a.to_a
+sa = GPU::Int32.new(2, 2).seq(1)
+sa[true, true] = sa
+show sa.to_a

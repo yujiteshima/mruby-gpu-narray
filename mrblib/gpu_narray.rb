@@ -167,6 +167,10 @@ module GPU
       raise NoMethodError, "#{self.class}#[] is not defined yet; use #real or #to_a"
     end
 
+    def []=(*)
+      raise NoMethodError, "#{self.class}#[]= is not defined yet"
+    end
+
     def cast_to(*)
       raise NoMethodError,
             "#{self.class}#cast_to is not defined; use #real, #imag or #abs"

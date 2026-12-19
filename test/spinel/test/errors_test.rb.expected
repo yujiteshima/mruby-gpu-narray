@@ -127,3 +127,26 @@ TypeError: can't convert nil into Float
 TypeError: can't convert nil into Float
 TypeError: String cannot be converted to Float
 TypeError: false cannot be converted to Float
+== slice assign and frombuffer
+IndexError: an array of shape [2, 3] takes 2 indices, one per dimension, got 1
+IndexError: an array of shape [2, 3] takes 2 indices, one per dimension, got 0
+IndexError: index 9 is out of range for dimension 0 of shape [2, 3]
+RangeError: range 0..9 is out of range for dimension 0 of shape [2, 3]
+GPU::ShapeError: cannot broadcast shape [2, 3] into slice of shape [2, 2]
+GPU::ShapeError: the nested Array is not rectangular: expected shape [2, 2]
+TypeError: value must be a Numeric, an Array or a GPU::NArray, got String
+TypeError: an element must be an Integer or a Float, got Array
+TypeError: an element must be an Integer or a Float, got GPU::Int32
+TypeError: value must be a Numeric, an Array or a GPU::NArray, got GPU::Int32
+NoMethodError: GPU::SComplex#[]= is not defined yet
+TypeError: a GPU::SComplex cannot be assigned to a slice yet
+TypeError: GPU::NArray has no dtype: use GPU::SFloat, GPU::UInt8, GPU::UInt16 or GPU::Int32
+TypeError: frombuffer expects a String, got Integer
+TypeError: count must be an Integer, got NilClass
+TypeError: offset must be an Integer, got NilClass
+ArgumentError: frombuffer: count must be >= -1, got -2
+ArgumentError: frombuffer: offset must be >= 0, got -1
+ArgumentError: frombuffer: offset (3) exceeds buffer size (2)
+ArgumentError: frombuffer: buffer size (3) must be a multiple of element size (4)
+ArgumentError: frombuffer: buffer size (4) must be a multiple of element size (8)
+ArgumentError: frombuffer: buffer is smaller than requested size (6 bytes needed, 4 available)

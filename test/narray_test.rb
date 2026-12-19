@@ -2077,6 +2077,214 @@ end
 
 run_fft_axis_tests
 
+def run_3d_slice_assign_frombuffer_tests
+  puts
+  puts "== 3-D arrays, slice assignment, and frombuffer =="
+
+  # ---- 3-D creation, metadata, to_a, reshape, slicing ----
+  f3 = GPU::SFloat.new(2, 3, 4).seq
+  assert_eq("3D SFloat shape/ndim/size", [[2, 3, 4], 3, 24], [f3.shape, f3.ndim, f3.size])
+  assert_eq("3D SFloat.new([2, 3, 4])", [2, 3, 4], GPU::SFloat.new([2, 3, 4]).shape)
+  assert_eq("3D zeros", Array.new(2) { Array.new(3) { [0.0, 0.0, 0.0, 0.0] } }, GPU::SFloat.zeros(2, 3, 4).to_a)
+  assert_eq("3D ones", Array.new(2) { Array.new(2) { [1, 1] } }, GPU::UInt8.ones(2, 2, 2).to_a)
+  assert_eq("3D fill", Array.new(2) { Array.new(3) { [7, 7] } }, GPU::Int32.new(2, 3, 2).fill(7).to_a)
+  c3 = GPU::UInt16.cast([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
+  assert_eq("3D UInt16 cast/to_a", [[2, 2, 2], 3, 8, [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]],
+            [c3.shape, c3.ndim, c3.size, c3.to_a])
+  assert_eq("3D cast to SFloat", [GPU::SFloat, [2, 2, 2], [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]],
+            [c3.cast_to(GPU::SFloat).class, c3.cast_to(GPU::SFloat).shape, c3.cast_to(GPU::SFloat).to_a])
+  assert_eq("3D reshape roundtrip", [2, 3, 4], f3.reshape(4, 6).reshape(2, 3, 4).shape)
+  assert_eq("3D element index", 23.0, f3[1, 2, 3])
+  assert_eq("3D negative index", 20.0, f3[-1, -1, -4])
+  assert_eq("3D slice [0..1, 1..2, 1...3]", [[[5.0, 6.0], [9.0, 10.0]], [[17.0, 18.0], [21.0, 22.0]]],
+            f3[0..1, 1..2, 1...3].to_a)
+  assert_eq("3D slice drops int dim", [2, 4], f3[true, 1, true].shape)
+  assert_eq("3D slice to 1D", [12.0, 16.0, 20.0], f3[1, true, 0].to_a)
+
+  # ---- 3-D arithmetic, broadcasting (both pow2 and non-pow2), reductions ----
+  row = GPU::SFloat[100.0, 200.0, 300.0, 400.0]
+  b3 = f3 + row
+  assert_eq("3D + 1D broadcast shape", [2, 3, 4], b3.shape)
+  assert_eq("3D + 1D broadcast value", [100.0, 201.0, 302.0, 403.0], b3[0, 0, true].to_a)
+  assert_eq("3D + 1D broadcast last row", [120.0, 221.0, 322.0, 423.0], b3[1, 2, true].to_a)
+  plane = GPU::SFloat.new(2, 1, 1).seq(10, 10)
+  assert_eq("3D + [2, 1, 1] broadcast", 43.0, (f3 + plane)[1, 2, 3])
+  np3 = GPU::Int32.new(2, 3, 5).seq
+  assert_eq("3D non-pow2 broadcast", 29 + 20, (np3 + GPU::Int32[[[0], [10], [20]]])[1, 2, 4])
+  assert_eq("3D sum all", 276.0, f3.sum)
+  assert_eq("3D sum axis: 0", [[12.0, 14.0, 16.0, 18.0], [20.0, 22.0, 24.0, 26.0], [28.0, 30.0, 32.0, 34.0]],
+            f3.sum(axis: 0).to_a)
+  assert_eq("3D sum axis: 1", [[12.0, 15.0, 18.0, 21.0], [48.0, 51.0, 54.0, 57.0]],
+            f3.sum(axis: 1).to_a)
+  assert_eq("3D sum axis: -1", [[6.0, 22.0, 38.0], [54.0, 70.0, 86.0]],
+            f3.sum(axis: -1).to_a)
+  assert_eq("3D mean axis: 2", [[1.5, 5.5, 9.5], [13.5, 17.5, 21.5]], f3.mean(axis: 2).to_a)
+  assert_eq("3D max axis: 0", [[12.0, 13.0, 14.0, 15.0], [16.0, 17.0, 18.0, 19.0], [20.0, 21.0, 22.0, 23.0]],
+            f3.max(axis: 0).to_a)
+  assert_eq("3D min axis: 1", [[0.0, 1.0, 2.0, 3.0], [12.0, 13.0, 14.0, 15.0]], f3.min(axis: 1).to_a)
+  assert_eq("3D argmax axis: 2", [[3, 3, 3], [3, 3, 3]], f3.argmax(axis: 2).to_a)
+  assert_eq("3D argmin axis: 0", [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], f3.argmin(axis: 0).to_a)
+  assert_eq("3D empty reduction along axis 1", [2, 4], GPU::SFloat.new(2, 0, 4).sum(axis: 1).shape)
+  assert_eq("3D empty reduction along axis 2 (drops 0-axis)", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            GPU::SFloat.new(2, 3, 0).sum(axis: 2).to_a)
+  assert_eq("3D empty reduction along axis 1 (keeps 0-axis)", [2, 0],
+            GPU::SFloat.new(2, 3, 0).sum(axis: 1).shape)
+
+  # ---- 3-D SComplex (backed by 4-D float32 buffer) ----
+  z3 = GPU::SComplex.cast([[[[1, 2], [3, 4]], [[5, 6], [7, 8]]],
+                           [[[9, 10], [11, 12]], [[13, 14], [15, 16]]]])
+  assert_eq("3D SComplex shape/ndim/size", [[2, 2, 2], 3, 8], [z3.shape, z3.ndim, z3.size])
+  assert_eq("3D SComplex head(2)", [[1.0, 2.0], [3.0, 4.0]], z3.head(2))
+  assert_eq("3D SComplex real/imag", [1.0, 2.0], [z3.real[0, 0, 0], z3.imag[0, 0, 0]])
+  assert_eq("3D SComplex conj", [15.0, -16.0], z3.conj.to_a[1][1][1])
+  assert_eq("3D SComplex + 1D real broadcast", [11.0, 2.0], (z3 + GPU::SFloat[10, 20]).to_a[0][0][0])
+  assert_close("3D SComplex fft/ifft roundtrip", z3.fft(axis: 1).ifft(axis: 1).to_a, z3.to_a, 2)
+  assert_eq("3D SComplex fftshift/ifftshift", z3.to_a, z3.fftshift.ifftshift.to_a)
+  assert_raise("3D SComplex + 4D real -> GPU::ShapeError", GPU::ShapeError) { z3 + GPU::SFloat.new(1, 2, 2, 2) }
+  assert_raise("4D SComplex cast -> GPU::ShapeError", GPU::ShapeError) { GPU::SComplex.cast([[[[[1, 2]]]]]) }
+
+  # ---- Slice assignment: 1D / 2D / 3D / 4D, scalar / NArray / nested Array ----
+  v = GPU::Int32.new(6).seq
+  ret = (v[1..3] = 99)
+  assert_eq("1D slice assign scalar return and values", [99, [0, 99, 99, 99, 4, 5]], [ret, v.to_a])
+  v[-2] = -7
+  assert_eq("1D negative element assign", [0, 99, 99, 99, -7, 5], v.to_a)
+  v[2...4] = GPU::Int32[10, 20]
+  assert_eq("1D slice assign NArray", [0, 99, 10, 20, -7, 5], v.to_a)
+  v[..1] = [7, 8]
+  assert_eq("1D open-begin slice assign Array", [7, 8, 10, 20, -7, 5], v.to_a)
+  v[4..] = [30, 40]
+  assert_eq("1D open-end slice assign Array", [7, 8, 10, 20, 30, 40], v.to_a)
+  v[2...2] = 999
+  assert_eq("1D empty slice assign no-op", [7, 8, 10, 20, 30, 40], v.to_a)
+  v[true] = GPU::Int32[1, 2, 3, 4, 5, 6]
+  assert_eq("1D all slice assign NArray", [1, 2, 3, 4, 5, 6], v.to_a)
+
+  # Wait-for-batch interaction: GPU op before and after slice assign
+  g = GPU::SFloat.new(4).seq * 2
+  g[1..2] = 10.5
+  assert_eq("slice assign after and before GPU dispatch", [1.0, 11.5, 11.5, 7.0], (g + 1).to_a)
+
+  # 2D slice assignment
+  m = GPU::SFloat.zeros(4, 5)
+  m[1..2, 2..4] = GPU::SFloat[[1, 2, 3], [4, 5, 6]]
+  assert_eq("2D block assign NArray", [[0.0, 0.0, 0.0, 0.0, 0.0],
+                                       [0.0, 0.0, 1.0, 2.0, 3.0],
+                                       [0.0, 0.0, 4.0, 5.0, 6.0],
+                                       [0.0, 0.0, 0.0, 0.0, 0.0]], m.to_a)
+  m[0, true] = 9
+  assert_eq("2D row assign scalar", [9.0, 9.0, 9.0, 9.0, 9.0], m[0, true].to_a)
+  m[true, 0] = [10, 20, 30, 40]
+  assert_eq("2D col assign Array", [10.0, 20.0, 30.0, 40.0], m[true, 0].to_a)
+  m[2..3, 1..3] = GPU::SFloat[7, 8, 9]
+  assert_eq("2D block broadcast 1D NArray", [[20.0, 0.0, 1.0, 2.0, 3.0],
+                                             [30.0, 7.0, 8.0, 9.0, 6.0],
+                                             [40.0, 7.0, 8.0, 9.0, 0.0]], m[1..3, true].to_a)
+  m[3, 4] = 42.5
+  assert_eq("2D element assign float", 42.5, m[3, 4])
+
+  # 3D and 4D slice assignment
+  t3 = GPU::Int32.zeros(2, 3, 4)
+  t3[1, 0..1, 1..2] = [[11, 12], [13, 14]]
+  assert_eq("3D slice assign nested Array", [[[0, 11, 12, 0], [0, 13, 14, 0], [0, 0, 0, 0]]],
+            t3[1..1, true, true].to_a)
+  t3[0..1, 2, true] = 5
+  assert_eq("3D slice assign scalar across outer dim", [[5, 5, 5, 5], [5, 5, 5, 5]],
+            t3[true, 2, true].to_a)
+  t4 = GPU::UInt8.zeros(2, 2, 2, 2)
+  t4[1, true, 0, true] = [[1, 2], [3, 4]]
+  assert_eq("4D slice assign nested Array", [[1, 2], [3, 4]], t4[1, true, 0, true].to_a)
+
+  # Packed UInt8 / UInt16 + cross-dtype conversion + big integers + self-aliasing
+  u8 = GPU::UInt8.zeros(5)
+  u8[1..3] = GPU::SFloat[300.7, -5.2, Float::NAN]
+  assert_eq("UInt8 slice assign from SFloat truncates/saturates/NaN->0", [0, 255, 0, 0, 0], u8.to_a)
+  u8[0..2] = GPU::Int32[-1, 256, 42]
+  assert_eq("UInt8 slice assign from Int32 wraps", [255, 0, 42, 0, 0], u8.to_a)
+  u8[3..4] = 2**64 + 9
+  assert_eq("UInt8 slice assign big integer wraps", [255, 0, 42, 9, 9], u8.to_a)
+  u16 = GPU::UInt16.zeros(4)
+  u16[1..2] = [70000, -2]
+  assert_eq("UInt16 slice assign wraps", [0, 4464, 65534, 0], u16.to_a)
+  sf = GPU::SFloat.zeros(3)
+  sf[true] = GPU::UInt8[1, 2, 3]
+  assert_eq("SFloat slice assign from UInt8", [1.0, 2.0, 3.0], sf.to_a)
+  sa = GPU::Int32.new(2, 2).seq(1)
+  sa[true, true] = sa
+  assert_eq("slice assign self-aliasing", [[1, 2], [3, 4]], sa.to_a)
+
+  # Slice assign zero-element destination
+  e2 = GPU::SFloat.new(0, 3)
+  e2[true, true] = GPU::SFloat.new(1, 3)
+  assert_eq("empty slice assign broadcast no-op", [0, 3], e2.shape)
+  e2[true, true] = 5.0
+  assert_eq("empty slice assign scalar no-op", [], e2.to_a)
+
+  # Slice assign errors
+  assert_raise("[]= wrong index count -> IndexError", IndexError) { m[0] = 1 }
+  assert_raise("[]= 0 indices -> IndexError", IndexError) { m[] = 1 }
+  assert_raise("[]= out of range int -> IndexError", IndexError) { m[9, 0] = 1 }
+  assert_raise("[]= out of range range -> RangeError", RangeError) { m[0..9, 0] = 1 }
+  assert_raise("[]= bad shape NArray -> GPU::ShapeError", GPU::ShapeError) { m[0..1, 0..1] = GPU::SFloat.ones(2, 3) }
+  assert_raise("[]= extra leading dim -> GPU::ShapeError", GPU::ShapeError) { v[0..1] = GPU::Int32[[1, 2]] }
+  assert_raise("[]= ragged nested Array -> GPU::ShapeError", GPU::ShapeError) { m[0..1, 0..1] = [[1, 2], [3]] }
+  assert_raise("[]= bad RHS type -> TypeError", TypeError) { m[0..1, 0..1] = "bad" }
+  assert_raise("[]= Array to single element -> TypeError", TypeError) { m[0, 0] = [1] }
+  assert_raise("[]= NArray to single element -> TypeError", TypeError) { m[0, 0] = GPU::SFloat[1] }
+  assert_raise("[]= SComplex receiver -> NoMethodError", NoMethodError) { z3[0] = 1 }
+  assert_raise("[]= SComplex RHS -> TypeError", TypeError) { m[0..1, 0..1] = GPU::SComplex.cast([[[1, 2], [3, 4]], [[5, 6], [7, 8]]]) }
+  assert_raise("[]= empty RHS into non-empty slice -> GPU::ShapeError", GPU::ShapeError) { v[0..1] = [] }
+
+  # ---- frombuffer (all dtypes + SComplex, embedded NULs, count/offset, errors) ----
+  fb_u8 = GPU::UInt8.frombuffer("\x00\x01\x02\xff")
+  assert_eq("UInt8.frombuffer", [GPU::UInt8, [4], [0, 1, 2, 255]], [fb_u8.class, fb_u8.shape, fb_u8.to_a])
+  fb_u16 = GPU::UInt16.frombuffer("\x01\x00\x02\x01\x00\x00")
+  assert_eq("UInt16.frombuffer", [GPU::UInt16, [3], [1, 258, 0]], [fb_u16.class, fb_u16.shape, fb_u16.to_a])
+  fb_i32 = GPU::Int32.frombuffer("\x01\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x80")
+  assert_eq("Int32.frombuffer", [GPU::Int32, [3], [1, -1, -2147483648]], [fb_i32.class, fb_i32.shape, fb_i32.to_a])
+  # IEEE 754 little-endian: 1.0, -2.0, 0.5, 0.0
+  fbytes = "\x00\x00\x80\x3f\x00\x00\x00\xc0\x00\x00\x00\x3f\x00\x00\x00\x00"
+  fb_f32 = GPU::SFloat.frombuffer(fbytes)
+  assert_eq("SFloat.frombuffer with embedded NULs", [GPU::SFloat, [4], [1.0, -2.0, 0.5, 0.0]],
+            [fb_f32.class, fb_f32.shape, fb_f32.to_a])
+  fb_c = GPU::SComplex.frombuffer(fbytes)
+  assert_eq("SComplex.frombuffer", [GPU::SComplex, [2], [[1.0, -2.0], [0.5, 0.0]]],
+            [fb_c.class, fb_c.shape, fb_c.to_a])
+  # count and offset (including unaligned byte offset)
+  assert_eq("frombuffer count", [1.0, -2.0], GPU::SFloat.frombuffer(fbytes, count: 2).to_a)
+  assert_eq("frombuffer offset", [0.5, 0.0], GPU::SFloat.frombuffer(fbytes, offset: 8).to_a)
+  assert_eq("frombuffer count + offset", [-2.0, 0.5], GPU::SFloat.frombuffer(fbytes, count: 2, offset: 4).to_a)
+  assert_eq("frombuffer unaligned offset", [1.0], GPU::SFloat.frombuffer("\x99\x00\x00\x80\x3f", offset: 1).to_a)
+  assert_eq("frombuffer count: 0", [0], GPU::SFloat.frombuffer("", count: 0).shape)
+  assert_eq("frombuffer empty string", [], GPU::SFloat.frombuffer("").to_a)
+  assert_eq("SComplex.frombuffer empty", [GPU::SComplex, [0], []],
+            [GPU::SComplex.frombuffer("").class, GPU::SComplex.frombuffer("").shape, GPU::SComplex.frombuffer("").to_a])
+  assert_eq("frombuffer offset == bytesize", [], GPU::UInt8.frombuffer("\x01\x02", offset: 2).to_a)
+  assert_eq("frombuffer reshape to 3D", [2, 1, 2], fb_f32.reshape(2, 1, 2).shape)
+  # Copy semantics: mutating source String does not affect GPU array
+  mutable = "\x01\x02\x03\x04".dup
+  fb_copy = GPU::UInt8.frombuffer(mutable)
+  mutable.setbyte(0, 99) if mutable.respond_to?(:setbyte)
+  assert_eq("frombuffer copies bytes", [1, 2, 3, 4], fb_copy.to_a)
+
+  # frombuffer errors
+  assert_raise("NArray.frombuffer -> TypeError", TypeError) { GPU::NArray.frombuffer("\x01") }
+  assert_raise("frombuffer non-String -> TypeError", TypeError) { GPU::SFloat.frombuffer(123) }
+  assert_raise("frombuffer non-Integer count -> TypeError", TypeError) { GPU::SFloat.frombuffer(fbytes, count: nil) }
+  assert_raise("frombuffer non-Integer offset -> TypeError", TypeError) { GPU::SFloat.frombuffer(fbytes, offset: nil) }
+  assert_raise("frombuffer count < -1 -> ArgumentError", ArgumentError) { GPU::UInt8.frombuffer("\x01", count: -2) }
+  assert_raise("frombuffer offset < 0 -> ArgumentError", ArgumentError) { GPU::UInt8.frombuffer("\x01", offset: -1) }
+  assert_raise("frombuffer offset > bytesize -> ArgumentError", ArgumentError) { GPU::UInt8.frombuffer("\x01\x02", offset: 3) }
+  assert_raise("frombuffer size not multiple of 4 -> ArgumentError", ArgumentError) { GPU::SFloat.frombuffer("\x01\x02\x03") }
+  assert_raise("frombuffer complex size not multiple of 8 -> ArgumentError", ArgumentError) { GPU::SComplex.frombuffer("\x00\x00\x80\x3f") }
+  assert_raise("frombuffer unaligned offset leaves remainder -> ArgumentError", ArgumentError) { GPU::SFloat.frombuffer("\x00\x00\x80\x3f", offset: 1) }
+  assert_raise("frombuffer count exceeds bytes -> ArgumentError", ArgumentError) { GPU::UInt16.frombuffer("\x01\x00\x02\x00", count: 3) }
+  assert_raise("frombuffer big integer count -> ArgumentError", ArgumentError) { GPU::UInt8.frombuffer("\x01", count: 2**64) }
+  assert_raise("frombuffer big integer offset -> ArgumentError", ArgumentError) { GPU::UInt8.frombuffer("\x01", offset: 2**64) }
+end
+
+run_3d_slice_assign_frombuffer_tests
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"
