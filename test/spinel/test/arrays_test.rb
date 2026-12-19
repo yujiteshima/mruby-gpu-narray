@@ -113,3 +113,19 @@ show (GPU::UInt8.new(2, 2).fill(1) + px).class
 show (px + GPU::UInt8.new(2, 2).fill(1)).class
 show (px + GPU::Int32.new(2, 2).fill(1)).class
 show (px + 0.5).class
+
+puts "== frombuffer"
+show GPU::UInt8.frombuffer("\x00\x01\x02\xff").to_a
+show GPU::UInt16.frombuffer("\x01\x00\x02\x01\x00\x00").to_a
+show GPU::Int32.frombuffer("\x01\x00\x00\x00\xff\xff\xff\xff").to_a
+fbytes = "\x00\x00\x80\x3f\x00\x00\x00\xc0\x00\x00\x00\x3f\x00\x00\x00\x00"
+fbuf = GPU::SFloat.frombuffer(fbytes)
+show [fbuf.class, fbuf.shape, fbuf.to_a == [1.0, -2.0, 0.5, 0.0]]
+cbuf = GPU::SComplex.frombuffer(fbytes)
+show [cbuf.class, cbuf.shape, cbuf.to_a == [[1.0, -2.0], [0.5, 0.0]]]
+show GPU::SFloat.frombuffer(fbytes, count: 2, offset: 4).to_a == [-2.0, 0.5]
+show GPU::SFloat.frombuffer("\x99\x00\x00\x80\x3f", offset: 1).to_a == [1.0]
+show GPU::SFloat.frombuffer("").to_a
+show GPU::SComplex.frombuffer("").shape
+show GPU::UInt8.frombuffer("\x01\x02", offset: 2).to_a
+show Pixels.frombuffer("\x05\x06").class

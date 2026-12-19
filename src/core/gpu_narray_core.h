@@ -60,9 +60,12 @@ extern "C" {
  *   0.4  FFT along an axis, inverse FFT, fftshift/ifftshift, rfftfreq,
  *        window functions: gpu_na_rfft_axis, gpu_na_fft_axis,
  *        gpu_na_ifft_axis, gpu_na_irfft, gpu_na_fftshift, gpu_na_ifftshift,
- *        gpu_na_rfftfreq, gpu_na_window */
+ *        gpu_na_rfftfreq, gpu_na_window
+ *   0.5  slice assignment and frombuffer: gpu_na_slice_assign_int,
+ *        gpu_na_slice_assign_float, gpu_na_slice_assign_buffer,
+ *        gpu_na_frombuffer */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 4
+#define GPU_NA_API_VERSION_MINOR 5
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -116,6 +119,17 @@ gpu_core_buffer *gpu_na_create(long dtype, long ndim, const int64_t *shape);
 /* A new complex array of shape S, `ndim` 1 to GPU_CORE_MAX_DIMS - 1: a
  * float32 buffer of shape S + [2], with GPU_NA_TAG_COMPLEX. */
 gpu_core_buffer *gpu_na_create_complex(long ndim, const int64_t *shape);
+
+/* A new 1-D array of `dtype` (or complex float32 when `is_complex` is
+ * non-zero; `dtype` must then be GPU_CORE_DTYPE_FLOAT32) copied from `data`
+ * (`size` bytes, host byte order) starting at byte `offset`. When `count` is
+ * -1, all remaining bytes are read and `size - offset` must be divisible by
+ * the element size (8 for complex). When `count` >= 0, `count` elements must
+ * fit in `size - offset`. `data` may be NULL when the resulting array has 0
+ * elements. GPU_CORE_ARGUMENT on invalid count, offset, or length. */
+gpu_core_buffer *gpu_na_frombuffer(long dtype, long is_complex,
+                                   const char *data, size_t size,
+                                   int64_t count, int64_t offset);
 
 /* ---- Elements on the host ----
  *
@@ -254,6 +268,23 @@ int64_t gpu_na_element_index(const gpu_core_buffer *a, long n, const int64_t *in
  * in gpu_na_reshape(). */
 gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
                               const int64_t *begin, const int64_t *end);
+
+/* Assign a scalar or a broadcast-compatible real array into an element or
+ * slice of `dst`, writing through a host mapping (waits for the batch).
+ * Follows the conversion rules of "Elements on the host" when storing a
+ * scalar or converting between real dtypes. Zero-element slices are no-ops
+ * after all checks pass. `gpu_na_slice_assign_int` and `_float` accept both
+ * all-integer (single-element) and slice indices; `_buffer` requires a slice
+ * (at least one non-integer index) and broadcasts `src` into the slice shape
+ * (GPU_CORE_SHAPE otherwise). Self-aliasing (`src == dst`) is handled via a
+ * temporary host copy. GPU_CORE_TYPE for a complex `dst` or `src`. 0 or -1. */
+long gpu_na_slice_assign_int(gpu_core_buffer *dst, long n, const int64_t *kind,
+                             const int64_t *begin, const int64_t *end, int64_t value);
+long gpu_na_slice_assign_float(gpu_core_buffer *dst, long n, const int64_t *kind,
+                               const int64_t *begin, const int64_t *end, double value);
+long gpu_na_slice_assign_buffer(gpu_core_buffer *dst, long n, const int64_t *kind,
+                                const int64_t *begin, const int64_t *end,
+                                gpu_core_buffer *src);
 
 /* ---- Reductions ---- */
 

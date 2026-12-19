@@ -312,6 +312,14 @@ static mrb_value cast_from_narray(mrb_state *mrb, struct RClass *klass, mrb_valu
  * Array of Integers and Floats.
  * GPU::SFloat.cast(narray) -> a new array of this dtype with the elements of
  * another array, converted on the GPU. */
+static mrb_bool scomplex_class_p(mrb_state *mrb, struct RClass *klass) {
+  struct RClass *sc = gpu_class(mrb, "SComplex");
+  for (struct RClass *c = klass; c; c = c->super) {
+    if (c == sc) return TRUE;
+  }
+  return FALSE;
+}
+
 static mrb_value narray_s_cast(mrb_state *mrb, mrb_value self) {
   mrb_value obj;
   mrb_get_args(mrb, "o", &obj);
@@ -320,6 +328,59 @@ static mrb_value narray_s_cast(mrb_state *mrb, mrb_value self) {
   mrb_raisef(mrb, E_TYPE_ERROR, "cast expects an Array or a GPU::NArray, got %C",
              mrb_obj_class(mrb, obj));
   return mrb_nil_value(); /* unreachable */
+}
+
+/* GPU::SFloat.frombuffer(bytes, count: -1, offset: 0) -> 1-D array copied
+ * from a binary String in host byte order. Works on every dtype class and
+ * GPU::SComplex (8 bytes per complex element). */
+static mrb_value narray_s_frombuffer(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[2] = { mrb_intern_lit(mrb, "count"), mrb_intern_lit(mrb, "offset") };
+  mrb_value kw_values[2];
+  const mrb_kwargs kwargs = { 2, 0, kw_names, kw_values, NULL };
+  mrb_value bytes;
+  mrb_get_args(mrb, "o:", &bytes, &kwargs);
+
+  struct RClass *klass = mrb_class_ptr(self);
+  mrb_bool complex_out = scomplex_class_p(mrb, klass);
+  long dtype = complex_out ? GPU_CORE_DTYPE_FLOAT32 : class_dtype(mrb, klass);
+  if (!mrb_string_p(bytes)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "frombuffer expects a String, got %C",
+               mrb_obj_class(mrb, bytes));
+  }
+
+  int64_t count = -1;
+  if (!mrb_undef_p(kw_values[0])) {
+    mrb_value cv = kw_values[0];
+    if (big_integer_p(mrb, cv)) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "frombuffer: count %v is outside -1 .. %i",
+                 cv, (mrb_int)UINT32_MAX);
+    }
+    if (!mrb_integer_p(cv)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "count must be an Integer, got %C",
+                 mrb_obj_class(mrb, cv));
+    }
+    count = (int64_t)mrb_integer(cv);
+  }
+
+  int64_t offset = 0;
+  if (!mrb_undef_p(kw_values[1])) {
+    mrb_value ov = kw_values[1];
+    if (big_integer_p(mrb, ov)) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "frombuffer: offset %v exceeds buffer size %i",
+                 ov, (mrb_int)RSTRING_LEN(bytes));
+    }
+    if (!mrb_integer_p(ov)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "offset must be an Integer, got %C",
+                 mrb_obj_class(mrb, ov));
+    }
+    offset = (int64_t)mrb_integer(ov);
+  }
+
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, klass,
+              gpu_na_frombuffer(dtype, complex_out ? 1 : 0,
+                                RSTRING_PTR(bytes), (size_t)RSTRING_LEN(bytes),
+                                count, offset));
 }
 
 /* =========================================================================
@@ -544,13 +605,14 @@ static mrb_value narray_reshape(mrb_state *mrb, mrb_value self) {
  * the whole dimension also when it is empty. The indices are checked in
  * order, the core checking each after it is read, so that the first wrong
  * one is the one reported. */
-static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
-  const mrb_value *argv; mrb_int argc;
-  mrb_get_args(mrb, "*", &argv, &argc);
-  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+static void read_slice_indices(mrb_state *mrb, gpu_rt_buffer *a,
+                               const mrb_value *argv, mrb_int argc,
+                               int64_t kind[GPU_CORE_MAX_DIMS],
+                               int64_t begin[GPU_CORE_MAX_DIMS],
+                               int64_t end[GPU_CORE_MAX_DIMS],
+                               mrb_bool *element_out) {
   if (gpu_na_check_index_count(a, (long)argc) != 0) gpu_mrb_raise_last(mrb);
 
-  int64_t kind[GPU_CORE_MAX_DIMS], begin[GPU_CORE_MAX_DIMS], end[GPU_CORE_MAX_DIMS];
   mrb_bool element = TRUE;   /* every index is an Integer */
   for (mrb_int d = 0; d < argc; d++) {
     mrb_value ix = argv[d];
@@ -582,10 +644,20 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
     } else {
       mrb_raisef(mrb, E_TYPE_ERROR, "an index must be an Integer, a Range or true, got %C",
                  mrb_obj_class(mrb, ix));
-      return mrb_nil_value(); /* unreachable */
     }
     if (gpu_na_check_index(a, (long)d, kind[d], begin[d], end[d]) != 0) gpu_mrb_raise_last(mrb);
   }
+  *element_out = element;
+}
+
+static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
+  const mrb_value *argv; mrb_int argc;
+  mrb_get_args(mrb, "*", &argv, &argc);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+
+  int64_t kind[GPU_CORE_MAX_DIMS], begin[GPU_CORE_MAX_DIMS], end[GPU_CORE_MAX_DIMS];
+  mrb_bool element = TRUE;
+  read_slice_indices(mrb, a, argv, argc, kind, begin, end, &element);
 
   if (element) {                                  /* one element, read on the host */
     int64_t at = gpu_na_element_index(a, (long)argc, begin);
@@ -597,6 +669,53 @@ static mrb_value narray_aref(mrb_state *mrb, mrb_value self) {
   }
   gpu_mrb_collect_for(mrb);
   return wrap(mrb, mrb_obj_class(mrb, self), gpu_na_slice(a, (long)argc, kind, begin, end));
+}
+
+/* #[]= assigns a scalar (Numeric), a broadcast-compatible real GPU::NArray,
+ * or a nested Array into an element or slice selected by the same indices as
+ * #[]. Returns the assigned value. */
+static mrb_value narray_aset(mrb_state *mrb, mrb_value self) {
+  const mrb_value *argv; mrb_int argc;
+  mrb_get_args(mrb, "*", &argv, &argc);
+  if (argc < 1) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "wrong number of arguments (given 0, expected 1+)");
+  }
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_int nidx = argc - 1;
+  mrb_value rhs = argv[nidx];
+
+  int64_t kind[GPU_CORE_MAX_DIMS], begin[GPU_CORE_MAX_DIMS], end[GPU_CORE_MAX_DIMS];
+  mrb_bool element = TRUE;
+  read_slice_indices(mrb, a, argv, nidx, kind, begin, end, &element);
+
+  long dtype = gpu_core_buffer_dtype(a);
+  long st = 0;
+  if (element) {
+    check_number(mrb, rhs);
+    mrb_value v = element_value(mrb, dtype, rhs);
+    st = mrb_integer_p(v)
+      ? gpu_na_slice_assign_int(a, (long)nidx, kind, begin, end, (int64_t)mrb_integer(v))
+      : gpu_na_slice_assign_float(a, (long)nidx, kind, begin, end, (double)mrb_float(v));
+  } else if (gpu_rt_buffer_check(mrb, rhs)) {
+    st = gpu_na_slice_assign_buffer(a, (long)nidx, kind, begin, end, gpu_rt_buffer_get(mrb, rhs));
+  } else if (mrb_array_p(rhs)) {
+    if (gpu_na_is_complex(a)) {
+      mrb_raise(mrb, E_TYPE_ERROR, "a GPU::SComplex cannot be assigned to a slice yet");
+    }
+    mrb_value tmp = cast_from_array(mrb, mrb_obj_class(mrb, self), rhs);
+    st = gpu_na_slice_assign_buffer(a, (long)nidx, kind, begin, end, gpu_rt_buffer_get(mrb, tmp));
+  } else if (mrb_integer_p(rhs) || mrb_float_p(rhs) || big_integer_p(mrb, rhs)) {
+    mrb_value v = element_value(mrb, dtype, rhs);
+    st = mrb_integer_p(v)
+      ? gpu_na_slice_assign_int(a, (long)nidx, kind, begin, end, (int64_t)mrb_integer(v))
+      : gpu_na_slice_assign_float(a, (long)nidx, kind, begin, end, (double)mrb_float(v));
+  } else {
+    mrb_raisef(mrb, E_TYPE_ERROR,
+               "value must be a Numeric, an Array or a GPU::NArray, got %C",
+               mrb_obj_class(mrb, rhs));
+  }
+  if (st != 0) gpu_mrb_raise_last(mrb);
+  return rhs;
 }
 
 /* #sum, #mean, #max, #min, #argmax and #argmin, each with the keyword
@@ -1033,8 +1152,9 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   MRB_SET_INSTANCE_TT(narray, MRB_TT_CDATA);
   /* The constructors are GPU::NArray's class methods, and the dtype classes
    * inherit them: each reads its dtype from the class it is called on. */
-  mrb_define_class_method(mrb, narray, "new",  narray_s_new,  MRB_ARGS_ANY());
-  mrb_define_class_method(mrb, narray, "cast", narray_s_cast, MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, narray, "new",        narray_s_new,        MRB_ARGS_ANY());
+  mrb_define_class_method(mrb, narray, "cast",       narray_s_cast,       MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, narray, "frombuffer", narray_s_frombuffer, MRB_ARGS_REQ(1) | MRB_ARGS_KEY(2, 0));
   mrb_define_method(mrb, narray, "to_a",    narray_to_a,    MRB_ARGS_NONE());
   mrb_define_method(mrb, narray, "head",    narray_head,    MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "size",    narray_size,    MRB_ARGS_NONE());
@@ -1045,6 +1165,7 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "fill",    narray_fill,    MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "reshape", narray_reshape, MRB_ARGS_ANY());
   mrb_define_method(mrb, narray, "[]",      narray_aref,    MRB_ARGS_ANY());
+  mrb_define_method(mrb, narray, "[]=",     narray_aset,    MRB_ARGS_ANY());
   mrb_define_method(mrb, narray, "+",       narray_add,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "-",       narray_sub,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "*",       narray_mul,     MRB_ARGS_REQ(1));

@@ -80,3 +80,15 @@ GPU::UInt8
 Pixels
 GPU::Int32
 GPU::SFloat
+== frombuffer
+[0, 1, 2, 255]
+[1, 258, 0]
+[1, -1]
+[GPU::SFloat, [4], true]
+[GPU::SComplex, [2], true]
+true
+true
+[]
+[0]
+[]
+Pixels

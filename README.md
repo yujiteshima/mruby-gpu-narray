@@ -56,22 +56,23 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Area | API |
 |---|---|
 | Dtypes | `GPU::SFloat` (float32), `GPU::UInt8`, `GPU::UInt16`, `GPU::Int32` |
-| Construct | `.new(480, 640)`, `.zeros(…)`, `.ones(…)`, `.cast(nested_array)`, `GPU::UInt8[[1, 2], [3, 4]]` |
+| Construct | `.new(480, 640)`, `.zeros(…)`, `.ones(…)`, `.cast(nested_array)`, `GPU::UInt8[[1, 2], [3, 4]]`, `.frombuffer(bytes, count: -1, offset: 0)` |
 | Convert | `GPU::SFloat.cast(narray)`, `#cast_to(GPU::SFloat)` |
 | Initialize | `#seq(start=0, step=1)`, `#fill(v)` |
 | Element-wise (array ⊗ array) | `+  -  *  /`, broadcast by NumPy's rules |
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
-| Shape | `#reshape(2, 3)`, `#[]` with a Range, an Integer or `true` per dimension |
+| Shape | `#reshape(2, 3)`, `#[]` and `#[]=` with a Range, an Integer or `true` per dimension (1D–4D real; 1D–3D complex) |
 | Reduction | `#sum`, `#mean`, `#max`, `#min`, `#argmax`, `#argmin`, over every element or along an `axis:`; `GPU.unravel_index` |
 | Spectral | `#fft(axis:)`, `#ifft(axis:)`, `#rfft(axis:)`, `#irfft(axis:, n:)`, `#fft2`, `#ifft2` → `GPU::SComplex` / `GPU::SFloat`; `SComplex#real`; `#fftshift(axes:)`, `#ifftshift(axes:)`; `GPU.fftfreq(n, d)`, `GPU.rfftfreq(n, d)`; `GPU.hanning(m)` / `hann(m)`, `hamming(m)`, `blackman(m)`; `#magnitude(k)`, `#power_spectrum(k)` |
 | Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs` |
-| Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
+| Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]`, `a[i..j, true] = v` |
 | Files | `#save_npy(path)`, `GPU::NArray.load_npy(path)`: NumPy's `.npy` format, every dtype |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
 | Device | `GPU.info` (device, API version, backend, `:max_workgroups`) and `GPU.device_name`, from [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime); `GPU.init` (optional) |
 
 Data lives in a `VkBuffer` the whole time; the only host copies happen in `#to_a`,
-`#head`, `#inspect`, an element read `a[i, j]`, and `#save_npy` / `load_npy`, which
+`#head`, `#inspect`, an element read `a[i, j]`, slice assignment `#[]=`,
+`.frombuffer`, and `#save_npy` / `load_npy`, which
 copy between the buffer and a file. Arithmetic, cast, reshape, slicing,
 reduction and the FFT are Vulkan compute dispatches.
 
@@ -132,11 +133,24 @@ GPU::Int32.zeros(3, 4)                # and .ones
 GPU::UInt8.cast([[1, 2], [3, 4]])     # from nested Arrays: shape [2, 2]
 GPU::UInt8[[1, 2], [3, 4]]            # the same
 GPU::SFloat.cast(frame)               # from another array, on the GPU
+GPU::SFloat.frombuffer(bytes)         # 1-D copy from a binary String (host byte order)
 ```
 
 A nested Array must be rectangular (`GPU::ShapeError` otherwise; Numo fills the gaps
 with 0) and hold Integers and Floats. `GPU::NArray` cannot be constructed, and a
-`GPU::SComplex` only by `cast` from nested pairs (see [Complex arrays and FFT](#complex-arrays-and-fft)).
+`GPU::SComplex` only by `cast` from nested pairs or `frombuffer` (see
+[Complex arrays and FFT](#complex-arrays-and-fft)).
+
+`frombuffer(bytes, count: -1, offset: 0)` copies bytes from a binary `String` in
+host byte order into a new 1-D array on the GPU (mutating the `String` afterwards
+does not change the array), for every dtype including `GPU::SComplex` (8 bytes per
+complex element). `offset` is a byte offset (`0 <= offset <= bytes.bytesize`; it
+need not be aligned to the element size). When `count` is `-1`, all remaining bytes
+are read and `bytes.bytesize - offset` must be a multiple of the element size. When
+`count >= 0`, `count` elements must fit in the remaining bytes. Invalid types raise
+`TypeError`; negative `offset`, `count < -1`, out-of-range offsets, insufficient
+bytes, or non-divisible remaining length raise `ArgumentError`. Both mruby and Spinel
+support embedded NUL bytes.
 
 ### Host transfer
 
@@ -305,8 +319,23 @@ or one that starts at the extent) and gives an extent of 0, as in NumPy; Numo ra
 dimension is empty, like `0..`: an inclusive end may be one position before the
 dimension (`0..-6` on five elements), which is an empty range, and anything further
 out raises. When every index is an Integer the result is the element, and
-reading it waits for the batch like `to_a`. Ranges with a step, index arrays and
-assignment to a slice are not supported yet.
+reading it waits for the batch like `to_a`. Ranges with a step and index arrays are
+not supported yet.
+
+`a[...] = rhs` writes into an element or slice on 1D to 4D real arrays, using the
+same index rules and errors as `a[...]`. It currently runs through a host mapping
+(waits for the batch, like `fill`, `seq`, and element reads) and returns `rhs`:
+
+- If every index is an Integer, `rhs` must be a number (`Integer` or `Float`).
+- For a slice (at least one `Range` or `true`), `rhs` may be a number, a real
+  `GPU::NArray`, or a nested `Array` of numbers. An array broadcasts into the slice
+  shape by NumPy's rules (`rhs.ndim <= slice.ndim`, and each aligned extent is equal
+  or `1`; `GPU::ShapeError` otherwise).
+- Values convert into `a`'s dtype using the same rules as `fill`, `seq`, and `cast`
+  (Integers wrap around; Floats truncate toward zero and saturate, with NaN as `0`).
+- Zero-element slices are no-ops after all checks pass. Self-aliasing (`a[true, true] = a`)
+  is handled safely via a temporary host copy.
+- `GPU::SComplex` is refused (`NoMethodError` on the receiver; `TypeError` as `rhs`).
 
 One index per dimension is stricter than both libraries: Numo reads `a[i]` on a
 two-dimensional array as an index into the flattened array, and NumPy as row `i`.
@@ -463,8 +492,11 @@ Where it differs from NumPy:
   1e-6, about 8 · 2⁻²³ (`test/fixtures/complex_numpy.txt`, written by
   `tools/complex_reference.py`).
 
-`sum`, `mean`, `max`, `min`, `argmax`, `argmin`, `reshape`, `[]`, `fill` and `seq` are
-not defined on a complex array yet (`NoMethodError`). `magnitude` and `power_spectrum` work on a one-dimensional spectrum,
+`sum`, `mean`, `max`, `min`, `argmax`, `argmin`, `reshape`, `[]`, `[]=`, `fill` and `seq` are
+not defined on a complex array yet (`NoMethodError`). `GPU::SComplex` is limited to
+1 to 3 dimensions because `GPU_CORE_MAX_DIMS` is 4 and the buffer stores `(re, im)`
+as the last dimension; 4-D real arrays cannot be combined with complex arrays or
+transformed with axis FFTs. `magnitude` and `power_spectrum` work on a one-dimensional spectrum,
 as before; `abs` works on any shape.
 
 **fft2 and ifft2** take a real (`SFloat`) or complex array of shape `[rows, cols]`

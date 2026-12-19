@@ -184,6 +184,89 @@ gpu_core_buffer *gpu_na_create_complex(long ndim, const int64_t *shape) {
   return buf;
 }
 
+gpu_core_buffer *gpu_na_frombuffer(long dtype, long is_complex,
+                                   const char *data, size_t size,
+                                   int64_t count, int64_t offset) {
+  size_t es;
+  if (is_complex) {
+    if (dtype != GPU_CORE_DTYPE_FLOAT32) {
+      gpu_core_fail(GPU_CORE_ARGUMENT,
+                    "frombuffer: complex buffer requires float32 dtype, got %ld", dtype);
+      return NULL;
+    }
+    es = 2 * sizeof(float);
+  } else {
+    if (dtype < 0 || dtype >= GPU_CORE_DTYPE_COUNT) {
+      gpu_core_fail(GPU_CORE_TYPE, "mruby-gpu-narray: an array of dtype %ld", dtype);
+      return NULL;
+    }
+    es = gpu_core_dtype_size(dtype);
+  }
+  if (offset < 0) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "frombuffer: offset must be >= 0, got %lld",
+                  (long long)offset);
+    return NULL;
+  }
+  if ((uint64_t)offset > (uint64_t)size) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "frombuffer: offset (%lld) exceeds buffer size (%llu)",
+                  (long long)offset, (unsigned long long)size);
+    return NULL;
+  }
+  const size_t rem = size - (size_t)offset;
+  int64_t elem_count;
+  if (count < -1) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "frombuffer: count must be >= -1, got %lld",
+                  (long long)count);
+    return NULL;
+  } else if (count == -1) {
+    if (rem % es != 0) {
+      gpu_core_fail(GPU_CORE_ARGUMENT,
+                    "frombuffer: buffer size (%llu) must be a multiple of element size (%llu)",
+                    (unsigned long long)rem, (unsigned long long)es);
+      return NULL;
+    }
+    const uint64_t n = (uint64_t)(rem / es);
+    if (n > (uint64_t)UINT32_MAX) {
+      gpu_core_fail(GPU_CORE_ARGUMENT, "array size %llu exceeds the maximum of %lld",
+                    (unsigned long long)n, (long long)UINT32_MAX);
+      return NULL;
+    }
+    elem_count = (int64_t)n;
+  } else {
+    if ((uint64_t)count > (uint64_t)UINT32_MAX) {
+      gpu_core_fail(GPU_CORE_ARGUMENT, "array size %lld exceeds the maximum of %lld",
+                    (long long)count, (long long)UINT32_MAX);
+      return NULL;
+    }
+    if ((uint64_t)count > (uint64_t)(rem / es)) {
+      gpu_core_fail(GPU_CORE_ARGUMENT,
+                    "frombuffer: buffer is smaller than requested size (%llu bytes needed, %llu available)",
+                    (unsigned long long)((uint64_t)count * (uint64_t)es),
+                    (unsigned long long)rem);
+      return NULL;
+    }
+    elem_count = count;
+  }
+  if (elem_count > 0 && !data) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "frombuffer: null data pointer with non-zero length");
+    return NULL;
+  }
+  gpu_core_buffer *buf = is_complex
+    ? gpu_na_create_complex(1, &elem_count)
+    : gpu_na_create(dtype, 1, &elem_count);
+  if (!buf) return NULL;
+  if (elem_count > 0) {
+    void *m = gpu_core_buffer_map(buf);
+    if (!m) {
+      gpu_core_buffer_release(buf);
+      return NULL;
+    }
+    memcpy(m, data + (size_t)offset, (size_t)elem_count * es);
+    gpu_core_buffer_unmap(buf);
+  }
+  return buf;
+}
+
 /* =========================================================================
  * Elements on the host
  *
@@ -770,23 +853,23 @@ int64_t gpu_na_element_index(const gpu_core_buffer *a, long n, const int64_t *in
   return (int64_t)offset;
 }
 
-gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
-                              const int64_t *begin, const int64_t *end) {
-  if (gpu_na_is_complex(a)) {                     /* see gpu_na_reshape */
-    gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be sliced yet; use #real or #to_a");
-    return NULL;
-  }
-  if (check_dtype(a) != 0 || gpu_na_check_index_count(a, n) != 0) return NULL;
+static long resolve_slice(const gpu_core_buffer *a, long n, const int64_t *kind,
+                          const int64_t *begin, const int64_t *end,
+                          uint32_t out_shape[GPU_CORE_MAX_DIMS],
+                          uint32_t out_stride[GPU_CORE_MAX_DIMS],
+                          uint32_t *out_ndim_ptr, uint64_t *offset_ptr, const char *fn) {
+  *out_ndim_ptr = 0;
+  *offset_ptr = 0;
+  if (gpu_na_check_index_count(a, n) != 0) return -1;
   uint32_t shape[GPU_CORE_MAX_DIMS], stride[GPU_CORE_MAX_DIMS];
   const uint32_t ndim = strides(a, shape, stride);
-
-  uint32_t out_shape[GPU_CORE_MAX_DIMS], out_stride[GPU_CORE_MAX_DIMS], out_ndim = 0;
+  uint32_t out_ndim = 0;
   uint64_t offset = 0;
   for (uint32_t d = 0; d < ndim; d++) {
     int64_t beg, e;
     switch (kind[d] & 0xf) {
       case GPU_NA_INDEX_INT:
-        if (resolve_integer(begin[d], d, ndim, shape, &beg) != 0) return NULL;
+        if (resolve_integer(begin[d], d, ndim, shape, &beg) != 0) return -1;
         offset += (uint64_t)beg * stride[d];
         continue;                                 /* the dimension is dropped */
       case GPU_NA_INDEX_ALL:
@@ -794,17 +877,34 @@ gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
         e = (int64_t)shape[d];
         break;
       case GPU_NA_INDEX_RANGE:
-        if (resolve_range(kind[d], begin[d], end[d], d, ndim, shape, &beg, &e) != 0) return NULL;
+        if (resolve_range(kind[d], begin[d], end[d], d, ndim, shape, &beg, &e) != 0) return -1;
         break;
       default:
-        gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_na_slice: index %lu has the unknown kind %lld",
-                      (unsigned long)d, (long long)kind[d]);
-        return NULL;
+        return gpu_core_fail(GPU_CORE_ARGUMENT, "%s: index %lu has the unknown kind %lld",
+                             fn, (unsigned long)d, (long long)kind[d]);
     }
     offset += (uint64_t)beg * stride[d];
     out_shape[out_ndim] = (uint32_t)(e - beg);
     out_stride[out_ndim] = stride[d];
     out_ndim++;
+  }
+  *out_ndim_ptr = out_ndim;
+  *offset_ptr = offset;
+  return 0;
+}
+
+gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
+                              const int64_t *begin, const int64_t *end) {
+  if (gpu_na_is_complex(a)) {                     /* see gpu_na_reshape */
+    gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be sliced yet; use #real or #to_a");
+    return NULL;
+  }
+  uint32_t out_shape[GPU_CORE_MAX_DIMS], out_stride[GPU_CORE_MAX_DIMS], out_ndim;
+  uint64_t offset;
+  if (check_dtype(a) != 0 ||
+      resolve_slice(a, n, kind, begin, end, out_shape, out_stride, &out_ndim, &offset,
+                    "gpu_na_slice") != 0) {
+    return NULL;
   }
   if (out_ndim == 0) {
     gpu_core_fail(GPU_CORE_ARGUMENT,
@@ -813,6 +913,160 @@ gpu_core_buffer *gpu_na_slice(gpu_core_buffer *a, long n, const int64_t *kind,
   }
   return na_copy(a, gpu_core_buffer_dtype(a), out_ndim, out_shape, (uint32_t)offset, out_stride,
                  "slice");
+}
+
+static void odometer_step(uint32_t out_ndim, const uint32_t *out_shape,
+                          const uint32_t *out_stride, const uint32_t *src_bstr,
+                          uint32_t coord[GPU_CORE_MAX_DIMS],
+                          uint64_t *dst_off, uint64_t *src_off) {
+  for (uint32_t d = out_ndim; d-- > 0;) {
+    coord[d]++;
+    *dst_off += out_stride[d];
+    if (src_bstr) *src_off += src_bstr[d];
+    if (coord[d] < out_shape[d]) break;
+    *dst_off -= (uint64_t)coord[d] * out_stride[d];
+    if (src_bstr) *src_off -= (uint64_t)coord[d] * src_bstr[d];
+    coord[d] = 0;
+  }
+}
+
+static long slice_assign_scalar(gpu_core_buffer *dst, long n, const int64_t *kind,
+                                const int64_t *begin, const int64_t *end,
+                                int is_int, int64_t iv, double fv) {
+  if (gpu_na_is_complex(dst)) {
+    return gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be assigned to a slice yet");
+  }
+  uint32_t out_shape[GPU_CORE_MAX_DIMS], out_stride[GPU_CORE_MAX_DIMS], out_ndim;
+  uint64_t offset;
+  if (check_dtype(dst) != 0 ||
+      resolve_slice(dst, n, kind, begin, end, out_shape, out_stride, &out_ndim, &offset,
+                    "gpu_na_slice_assign") != 0) {
+    return -1;
+  }
+  uint32_t dst_n;
+  if (na_len(dst, &dst_n) != 0) return -1;
+  const uint64_t out_n = shape_count(out_ndim, out_shape, -1);
+  if (out_n == 0) return 0;
+
+  const long dtype = gpu_core_buffer_dtype(dst);
+  const size_t es = gpu_core_dtype_size(dtype);
+  uint8_t val[4];
+  if (is_int) gpu_na_store_int(val, dtype, 0, iv);
+  else gpu_na_store_float(val, dtype, 0, fv);
+
+  char *dm = (char *)gpu_core_buffer_map(dst);
+  if (!dm) return -1;
+  if (out_ndim == 0) {
+    memcpy(dm + offset * es, val, es);
+  } else {
+    uint64_t dst_off = offset, dummy = 0;
+    uint32_t coord[GPU_CORE_MAX_DIMS] = {0};
+    for (uint64_t k = 0; k < out_n; k++) {
+      memcpy(dm + dst_off * es, val, es);
+      odometer_step(out_ndim, out_shape, out_stride, NULL, coord, &dst_off, &dummy);
+    }
+  }
+  gpu_core_buffer_unmap(dst);
+  return 0;
+}
+
+long gpu_na_slice_assign_int(gpu_core_buffer *dst, long n, const int64_t *kind,
+                             const int64_t *begin, const int64_t *end, int64_t value) {
+  return slice_assign_scalar(dst, n, kind, begin, end, 1, value, 0.0);
+}
+
+long gpu_na_slice_assign_float(gpu_core_buffer *dst, long n, const int64_t *kind,
+                               const int64_t *begin, const int64_t *end, double value) {
+  return slice_assign_scalar(dst, n, kind, begin, end, 0, 0, value);
+}
+
+long gpu_na_slice_assign_buffer(gpu_core_buffer *dst, long n, const int64_t *kind,
+                                const int64_t *begin, const int64_t *end,
+                                gpu_core_buffer *src) {
+  if (gpu_na_is_complex(dst) || gpu_na_is_complex(src)) {
+    return gpu_core_fail(GPU_CORE_TYPE, "a GPU::SComplex cannot be assigned to a slice yet");
+  }
+  uint32_t out_shape[GPU_CORE_MAX_DIMS], out_stride[GPU_CORE_MAX_DIMS], out_ndim;
+  uint64_t offset;
+  if (check_dtype(dst) != 0 || check_dtype(src) != 0 ||
+      resolve_slice(dst, n, kind, begin, end, out_shape, out_stride, &out_ndim, &offset,
+                    "gpu_na_slice_assign") != 0) {
+    return -1;
+  }
+  if (out_ndim == 0) {
+    return gpu_core_fail(GPU_CORE_TYPE,
+                         "cannot assign a GPU::NArray to a single element; assign a scalar");
+  }
+  uint32_t dst_n, src_n;
+  if (na_len(dst, &dst_n) != 0 || na_len(src, &src_n) != 0) return -1;
+
+  uint32_t ss[GPU_CORE_MAX_DIMS];
+  const uint32_t sn = na_shape(src, ss);
+  int fits = sn <= out_ndim;
+  for (uint32_t k = 1; fits && k <= sn; k++) {
+    if (ss[sn - k] != out_shape[out_ndim - k] && ss[sn - k] != 1) fits = 0;
+  }
+  if (!fits) {
+    char st[NA_SHAPE_TEXT], dt[NA_SHAPE_TEXT];
+    return gpu_core_fail(GPU_CORE_SHAPE, "cannot broadcast shape %s into slice of shape %s",
+                         na_shape_text(st, sn, ss), na_shape_text(dt, out_ndim, out_shape));
+  }
+
+  const uint64_t out_n = shape_count(out_ndim, out_shape, -1);
+  if (out_n == 0) return 0;
+
+  uint32_t src_bstr[GPU_CORE_MAX_DIMS];
+  na_broadcast_strides(out_ndim, sn, ss, src_bstr);
+
+  const long dst_dtype = gpu_core_buffer_dtype(dst);
+  const long src_dtype = gpu_core_buffer_dtype(src);
+  const size_t des = gpu_core_dtype_size(dst_dtype);
+  const size_t ses = gpu_core_dtype_size(src_dtype);
+
+  char *dm = (char *)gpu_core_buffer_map(dst);
+  if (!dm) return -1;
+  void *tmp = NULL;
+  const void *sm = NULL;
+  if (src == dst) {
+    if ((uint64_t)src_n > (uint64_t)(SIZE_MAX / ses)) {
+      gpu_core_buffer_unmap(dst);
+      return gpu_core_fail(GPU_CORE_NO_MEMORY, "slice assign: out of host memory");
+    }
+    const size_t bytes = (size_t)src_n * ses;
+    tmp = malloc(bytes ? bytes : 1);
+    if (!tmp) {
+      gpu_core_buffer_unmap(dst);
+      return gpu_core_fail(GPU_CORE_NO_MEMORY, "slice assign: out of host memory");
+    }
+    if (bytes) memcpy(tmp, dm, bytes);
+    sm = tmp;
+  } else {
+    sm = gpu_core_buffer_map(src);
+    if (!sm) {
+      gpu_core_buffer_unmap(dst);
+      return -1;
+    }
+  }
+
+  uint64_t dst_off = offset, src_off = 0;
+  uint32_t coord[GPU_CORE_MAX_DIMS] = {0};
+  for (uint64_t k = 0; k < out_n; k++) {
+    if (src_dtype == dst_dtype) {
+      memcpy(dm + dst_off * des, (const char *)sm + src_off * ses, des);
+    } else if (src_dtype == GPU_CORE_DTYPE_FLOAT32) {
+      gpu_na_store_float(dm, dst_dtype, (int64_t)dst_off,
+                         gpu_na_load_float(sm, src_dtype, (int64_t)src_off));
+    } else {
+      gpu_na_store_int(dm, dst_dtype, (int64_t)dst_off,
+                       gpu_na_load_int(sm, src_dtype, (int64_t)src_off));
+    }
+    odometer_step(out_ndim, out_shape, out_stride, src_bstr, coord, &dst_off, &src_off);
+  }
+
+  if (tmp) free(tmp);
+  else gpu_core_buffer_unmap(src);
+  gpu_core_buffer_unmap(dst);
+  return 0;
 }
 
 /* =========================================================================
