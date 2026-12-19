@@ -5,9 +5,11 @@
 > **Numo-like N-dimensional array for mruby, computed on the GPU via Vulkan Compute.**
 > The code you prototype with is the code you deploy to the edge — no Python→C++ rewrite.
 
-🚧 **Work in progress** — an early but working GPU array library for mruby
-(float32 and three integer dtypes, one to four dimensions). Built on the Vulkan compute core of
-[mruby-gpu](https://github.com/yujiteshima/mruby-gpu).
+🚧 **Work in progress** — version `0.3.0` (pending tag `v0.3.0`, see
+[CHANGELOG.md](CHANGELOG.md)): float32, three integer dtypes, complex float32,
+and one- to four-dimensional arrays (1D–3D for `GPU::SComplex`). Built on
+[mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime), extracted
+from the Vulkan compute core of [mruby-gpu](https://github.com/yujiteshima/mruby-gpu).
 
 ```ruby
 a = GPU::SFloat.new(1024).seq   # like Numo::SFloat.new(1024).seq
@@ -82,27 +84,52 @@ bins = sig.power_spectrum          # rfft + |X|^2 on the GPU -> n/2 bins
 bins.to_a                          # only now does anything reach the host
 ```
 
-### Verified on
+### Supported devices
 
-- **Raspberry Pi 5** — VideoCore VII, Mesa V3DV (`V3D 7.1.10.2`, Vulkan 1.3): the 28
-  array tests pass.
-- **macOS** — Apple M-series GPU via MoltenVK: the 28 array tests pass (development host).
+Device feature probes and raw `vulkaninfo` outputs are recorded in
+[docs/devices/README.md](docs/devices/README.md):
 
-The same source runs on both; the only difference is the Homebrew include/lib paths in
-`build_config.rb` on macOS.
+| Device | Driver | Vulkan | Runtime notes |
+|---|---|---|---|
+| **Raspberry Pi 5** (V3D 7.1.10.2) | V3DV Mesa 25.2.8 (`Ubuntu 24.04.4 LTS`, aarch64) | 1.3.318 | Recorded 2026-12-12. Subgroups lack `arithmetic`/`clustered` (no `subgroupAdd`); `VK_EXT_memory_budget` reports the whole 987 MiB heap. Element-wise and FFT timings below. |
+| **Apple M6** | MoltenVK 1.4.2 (`macOS 27.2.1`, arm64) | 1.4.357 (runtime reports `1.1.357`) | Recorded 2026-12-12. Reports a memory budget smaller than its heap (24.96 GiB). Element-wise, FFT, reduction, and `.npy` timings in this README. |
+| **lavapipe (x86_64)** | llvmpipe Mesa 25.2.8, LLVM 20.1.2 (256-bit) | 1.4.318 | Recorded 2026-12-12 on CI's `ubuntu-24.04` runner. CI runs the mruby suite (3.4.0 and 4.0.0), twin tests, and `spin test` (with and without `GPU_CORE_GC_STRESS=1`). |
+| **lavapipe (aarch64)** | llvmpipe Mesa 25.2.8, LLVM 20.1.2 (128-bit) | 1.4.318 | Recorded 2026-12-12 on CI's `ubuntu-24.04-arm` runner. Same CI coverage as x86_64. |
+| **Jetson AGX Orin** | — | — | **Not recorded yet** (Vulkan features and `glslangValidator` not checked yet). |
+| **GeForce GTX 1080 Ti** | — | — | **Not recorded yet** (Vulkan features and `glslangValidator` not checked yet). |
 
-[docs/devices](docs/devices/README.md) records which optional Vulkan features each
-device offers (timestamp queries, 8-bit storage, subgroups, `VK_EXT_memory_budget`),
-what the runtime reports for them, and what the gems do where one is missing.
-
-The FFT (`#rfft` and the spectral helpers) is newer. The full 44-test suite passes on
-**Mesa lavapipe** (software Vulkan), and the transform is checked against a reference DFT,
-but it has **not yet been run on Pi 5 / V3D or on a discrete GPU**. Reports from real
-hardware are welcome (see
-[#1](https://github.com/yujiteshima/mruby-gpu-narray/issues/1)).
+Every recorded device reports `storage_8bit`, `timestamp_query`, `subgroups`,
+and `memory_budget` as usable; see [docs/devices/README.md](docs/devices/README.md)
+for the details and what happens when a feature is missing. The same source runs
+on Linux and macOS; on macOS, `build_config.rb` points at Homebrew's Vulkan
+include/lib paths.
 
 Scalar arithmetic is supported with the **array on the left** (`a * 2`). The reverse
 (`2 * a`) raises `TypeError` — full numeric coercion is future work (see Roadmap).
+
+## Examples
+
+End-to-end applications combining the mruby GPU gems live in
+[mruby-gpu-examples](https://github.com/yujiteshima/mruby-gpu-examples):
+
+- **Example 1 — low-pass filter on camera frames with a 2-D FFT**
+  ([mruby-gpu-examples#7](https://github.com/yujiteshima/mruby-gpu-examples/pull/7),
+  `example1/lowpass.rb`): captures a `640 × 480` grayscale frame (`mruby-gpu-camera`),
+  builds a frequency mask with a fused kernel (`mruby-gpu-kernel`), filters it in
+  frequency space, and writes a viridis PNG (`mruby-gpu-image`). From
+  `mruby-gpu-narray`, it uses:
+  - `GPU::SFloat.cast` (`UInt8` → `SFloat` cast on the GPU)
+  - 2-D slicing (`[112...368, 192...448]` to crop the central `256 × 256` region)
+  - `GPU.fftfreq(256)`
+  - `#reshape` (`f.reshape(1, 256)`, `f.reshape(256, 1)` passed to `GPU.fuse`)
+  - `#fft2` and `#ifft2`
+  - complex-by-real element-wise multiply (`*`)
+  - `SComplex#real`
+- **Example 2 — aligning two images with phase-only correlation**
+  ([mruby-gpu-examples#15](https://github.com/yujiteshima/mruby-gpu-examples/pull/15),
+  `example2/poc.rb`): uses `GPU::NArray.load_npy`, `GPU::SFloat.cast`, 2-D
+  slicing, `#fft2`, `#conj`, complex `*` and `/`, `#abs`, scalar `+`, `#ifft2`,
+  `#real`, `#argmax`, `GPU.unravel_index`, element reads, and optional `#save_npy`.
 
 ## Dtypes and shapes
 
@@ -589,7 +616,7 @@ packing assumes a little-endian host, which every target is.
 - A Vulkan 1.1+ loader and a compute-capable device.
   - **Target:** Raspberry Pi 5 / VideoCore VII (Mesa V3DV).
   - **Dev:** also runs on macOS via MoltenVK (portability is auto-detected).
-- mruby 3.x, or [Spinel](https://github.com/matz/spinel) for [the Spinel form](#the-spinel-form).
+- mruby 3.4 or 4.0 (tested in CI), or [Spinel](https://github.com/matz/spinel) for [the Spinel form](#the-spinel-form).
 - [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime), the Vulkan
   core this gem is built on (device, buffers, pipelines, the deferred batch). The build
   fetches it from GitHub unless `build_config.rb` already lists it. This gem uses only
@@ -992,13 +1019,46 @@ Add-on gems can put their own pipelines into the same batch through
 `gpu_rt_dispatch()` in mruby-gpu-runtime's `include/gpu_runtime.h`, and read a
 `GPU::NArray` passed in from Ruby with `gpu_rt_buffer_get()`.
 
-### Limits and failures
+### Known limits and failures
 
-One operation is one dispatch, covering 256 elements per workgroup up to the
-device's `maxComputeWorkGroupCount` — `GPU.info[:max_workgroups] * 256`
-elements, about 16.7M where that limit is 65535. (A dispatch that writes `UInt8`
-or `UInt16` covers 256 words per workgroup, four or two times as many elements.) Larger arrays raise rather
-than leaving the answer up to the driver.
+- **Power-of-two FFT sizes:** `#rfft` without `axis:` requires a 1-D `SFloat` of
+  power-of-two length `>= 2`; `#fft2` and `#ifft2` require 2-D `[rows, cols]` with
+  power-of-two extents (`>= 1`); axis transforms (`#fft(axis:)`, `#ifft(axis:)`,
+  `#rfft(axis:)`, `#irfft(axis:, n:)`) require a power-of-two extent (`>= 1`)
+  along `axis` (other axes may be any size). Non-power-of-two lengths raise
+  `GPU::ShapeError`.
+- **`GPU::SComplex` limited to 1D–3D:** `mruby-gpu-runtime` sets
+  `GPU_CORE_MAX_DIMS = 4`, and `GPU::SComplex` stores `(re, im)` in the final
+  buffer dimension, so complex arrays (and axis FFTs producing them) support 1 to
+  3 dimensions only. `sum`, `mean`, `max`, `min`, `argmax`, `argmin`, `reshape`,
+  `[]`, `[]=`, `fill`, and `seq` are not defined on `GPU::SComplex`.
+- **Integer division and wrap rules:** `+`, `-`, `*`, unary `-`, and integer
+  conversions wrap around (low bits / two's complement). `/` is floor integer
+  division (rounds toward negative infinity), division by zero returns `0`,
+  `-2147483648 / -1` wraps to `-2147483648`, and integer scalars outside 32 bits
+  raise `RangeError`. Float-to-integer writes and casts truncate toward zero,
+  saturate, and map NaN to `0`. Integer `#sum(axis:)` returns `Int32` (wraps at
+  32 bits); whole-array `#sum` returns an exact Integer.
+- **Storage buffer size (`maxStorageBufferRange`) and dispatch limits:**
+  `gpu_core_buffer_create()` in `mruby-gpu-runtime` enforces the device's
+  `maxStorageBufferRange` (Vulkan guarantees at least 128 MiB; largest buffer is
+  rounded down to a multiple of 4 bytes) and rejects larger allocations with
+  `GPU_CORE_ARGUMENT` (`ArgumentError`). One operation is one dispatch, covering
+  256 elements per workgroup up to the device's `maxComputeWorkGroupCount` —
+  `GPU.info[:max_workgroups] * 256` elements (about 16.7M where that limit is
+  65535), or four / two times as many elements for `UInt8` / `UInt16` outputs.
+  Larger arrays raise rather than leaving the answer up to the driver.
+- **Single-threaded context:** both `mruby-gpu-runtime`'s core (`gpu_core.h`) and
+  this gem's core (`gpu_narray_core.h`) assume everything runs on one thread.
+- **Float32 precision:** `GPU::SFloat` and `GPU::SComplex` are IEEE 754 float32
+  (no `float64` / `complex128`). `fftfreq`, `rfftfreq`, window functions, and FFT
+  twiddle factors are computed in double precision on the host and stored as
+  float32. Axis `#sum` accumulates in float32; whole-array `#sum` and `#mean`
+  accumulate in double precision. Documented tolerance is `1e-5` relative to
+  reference RMS for `fft2` 256 × 256 and `1e-6` for complex arithmetic.
+- **API gaps:** scalar must be on the right (`a * 2`, not `2 * a`); no
+  `keepdims`, multi-axis tuple reductions, stepped slices, fancy/boolean
+  indexing, `.npz`, or `mmap`.
 
 Failed Vulkan calls raise `GPU::Error` or one of its subclasses
 (`GPU::DeviceError`, `GPU::OutOfMemoryError`, `GPU::UnsupportedError`,
@@ -1011,8 +1071,8 @@ driver limitation: the shaders are built into mruby, so there is nothing to buil
 
 ## Roadmap
 
-- **FFT growth**: the radix-2 transform above is in place, in one and two dimensions,
-  forward and inverse (two dimensions). Next: a one-dimensional inverse, a real-input
+- **FFT growth**: the radix-2 transform above is in place, in one, two, and
+  along any axis of 1D–3D arrays, forward and inverse. Next: a real-input
   packing that halves the work, and non-power-of-two lengths.
   [VkFFT](https://github.com/DTolm/VkFFT) was considered instead of writing this by hand
   and rejected for now: its Vulkan backend generates kernels at run time and so needs
@@ -1020,9 +1080,9 @@ driver limitation: the shaders are built into mruby, so there is nothing to buil
   Vulkan loader" rule. It stays an option if the hand-written transform runs out of road.
 - **L2 — kernel DSL**: turn a Ruby block into a compute shader by tracing operator
   overloads → GLSL → SPIR-V, so `na.map { |x| x * 2 + sin(x) }` runs on the GPU.
-- **L1 growth**: assignment to slices, more element-wise ops (`sqrt`/`exp`/`sin`,
-  `angle`), reductions over several axes at once and `keepdims`, scalar-on-left
-  coercion.
+- **L1 growth**: more element-wise ops (`sqrt`/`exp`/`sin`, `angle`), complex
+  reductions/slicing/`reshape`, reductions over several axes at once and
+  `keepdims`, scalar-on-left coercion.
 - **Backends**: a CUDA backend for Jetson behind the same mruby API.
 
 Out of scope for now: dense linear algebra (GEMM/SVD/eigen) — Vulkan has no cuBLAS-class
