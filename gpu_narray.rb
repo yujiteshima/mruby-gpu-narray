@@ -224,7 +224,7 @@ module GPU
     # from a binary String in host byte order (8 bytes per complex element for
     # GPU::SComplex).
     def self.frombuffer(bytes, count: -1, offset: 0)
-      NArray.frombuffer(self, bytes, count, offset)
+      NArray.from_buffer(self, bytes, count, offset)
     end
 
     # #size, #length: the number of elements, over every dimension.
@@ -525,27 +525,36 @@ module GPU
       element
     end
 
-    def self.frombuffer(klass, bytes, count, offset)
+    def self.from_buffer(klass, bytes, count, offset)
       complex_out = klass == GPU::SComplex
       dtype = complex_out ? GPU::Native::GPU_CORE_DTYPE_FLOAT32 : klass.dtype_code
-      unless bytes.is_a?(String)
+      raw = ""
+      if bytes.is_a?(String)
+        raw = bytes
+      else
         raise TypeError, "frombuffer expects a String, got #{bytes.class}"
       end
       if NArray.big?(count)
         raise ArgumentError, "frombuffer: count #{count} is outside -1 .. 4294967295"
       end
-      unless count.is_a?(Integer)
+      c = -1
+      if count.is_a?(Integer)
+        c = count
+      else
         raise TypeError, "count must be an Integer, got #{count.class}"
       end
       if NArray.big?(offset)
-        raise ArgumentError, "frombuffer: offset #{offset} exceeds buffer size #{bytes.bytesize}"
+        raise ArgumentError, "frombuffer: offset #{offset} exceeds buffer size #{raw.bytesize}"
       end
-      unless offset.is_a?(Integer)
+      off = 0
+      if offset.is_a?(Integer)
+        off = offset
+      else
         raise TypeError, "offset must be an Integer, got #{offset.class}"
       end
       NArray.wrap(klass, GPU::NANative.gpu_na_frombuffer(dtype, complex_out ? 1 : 0,
-                                                         bytes, bytes.bytesize,
-                                                         count, offset))
+                                                         raw, raw.bytesize,
+                                                         c, off))
     end
 
     def self.reduce(a, h, op, axis)
