@@ -56,9 +56,13 @@ extern "C" {
  *   0.2  complex arithmetic: every operation between complex arrays, real
  *        arrays and numbers; gpu_na_conj, gpu_na_imag, gpu_na_abs
  *   0.3  reductions along an axis and argmax, argmin: gpu_na_reduce,
- *        gpu_na_reduce_all; gpu_na_unravel_index */
+ *        gpu_na_reduce_all; gpu_na_unravel_index
+ *   0.4  FFT along an axis, inverse FFT, fftshift/ifftshift, rfftfreq,
+ *        window functions: gpu_na_rfft_axis, gpu_na_fft_axis,
+ *        gpu_na_ifft_axis, gpu_na_irfft, gpu_na_fftshift, gpu_na_ifftshift,
+ *        gpu_na_rfftfreq, gpu_na_window */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 3
+#define GPU_NA_API_VERSION_MINOR 4
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -324,6 +328,31 @@ long gpu_na_unravel_index(int64_t index, long n, const int64_t *shape, int64_t *
  * bins. */
 gpu_core_buffer *gpu_na_rfft(gpu_core_buffer *a);
 
+/* The DFT along `axis` (negative counts from the end) of a real (float32)
+ * array of 1 to 3 dimensions, with a power-of-two extent >= 1 along `axis`:
+ * all n bins as a new complex array of the same shape. */
+gpu_core_buffer *gpu_na_rfft_axis(gpu_core_buffer *a, long axis);
+
+/* The forward or inverse DFT along `axis` of a real (float32) or complex
+ * array of 1 to 3 dimensions, with a power-of-two extent >= 1 along `axis`.
+ * gpu_na_ifft_axis() scales by 1 / len. Returns a new complex array. */
+gpu_core_buffer *gpu_na_fft_axis(gpu_core_buffer *a, long axis);
+gpu_core_buffer *gpu_na_ifft_axis(gpu_core_buffer *a, long axis);
+
+/* The inverse of the full-spectrum rfft along `axis`: computes the real part
+ * of gpu_na_ifft_axis(), returning a float32 array of the same shape. When
+ * `n` is -1 it defaults to the extent along `axis`; otherwise `n` must be >= 1
+ * and equal that extent (GPU_CORE_SHAPE if it does not). */
+gpu_core_buffer *gpu_na_irfft(gpu_core_buffer *a, long axis, int64_t n);
+
+/* Circular shift of the zero-frequency component to the center (or back),
+ * matching numpy.fft.fftshift / ifftshift on any dtype (and complex arrays,
+ * leaving the part dimension unshifted). When `naxes` is -1 all axes are
+ * shifted (`axes` is ignored); when 0 a copy is returned; otherwise each
+ * listed axis is shifted in order (negative counts from the end). */
+gpu_core_buffer *gpu_na_fftshift(gpu_core_buffer *a, long naxes, const int64_t *axes);
+gpu_core_buffer *gpu_na_ifftshift(gpu_core_buffer *a, long naxes, const int64_t *axes);
+
 /* The two-dimensional DFT of a [rows, cols] array with power-of-two
  * extents, like numpy.fft.fft2: not scaled. */
 gpu_core_buffer *gpu_na_fft2(gpu_core_buffer *a);
@@ -348,6 +377,22 @@ gpu_core_buffer *gpu_na_power_spectrum(gpu_core_buffer *a, int64_t count);
  * like numpy.fft.fftfreq: [0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] /
  * (d * n), computed in double precision, as a float32 array. */
 gpu_core_buffer *gpu_na_fftfreq(int64_t n, double d);
+
+/* The sample frequencies for a real-input DFT, like numpy.fft.rfftfreq:
+ * [0, 1, ..., n / 2] / (d * n) of length n / 2 + 1, computed in double
+ * precision, as a float32 array. */
+gpu_core_buffer *gpu_na_rfftfreq(int64_t n, double d);
+
+/* Window functions matching numpy.hanning, numpy.hamming and numpy.blackman,
+ * computed in double precision, as a float32 array of length `m`. `m == 0`
+ * gives an empty array, `m == 1` gives [1.0], and `m < 0` is
+ * GPU_CORE_ARGUMENT. */
+enum {
+  GPU_NA_WINDOW_HANNING = 0,
+  GPU_NA_WINDOW_HAMMING,
+  GPU_NA_WINDOW_BLACKMAN
+};
+gpu_core_buffer *gpu_na_window(long kind, int64_t m);
 
 #ifdef __cplusplus
 }

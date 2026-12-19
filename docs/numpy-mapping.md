@@ -118,7 +118,17 @@ Each issue that adds an API adds its rows here.
 | `np.fft.ifft2(np.fft.fft2(img) * mask).real` | the same with `cp` | `(img.fft2 * mask).ifft2.real` | Example 1. 20 dispatches in one batch for 256 × 256. |
 | `np.fft.fftfreq(n, d)` | `cp.fft.fftfreq(n, d)` | `GPU.fftfreq(n, d)` or `GPU::SFloat.fftfreq(n, d)` | A `GPU::SFloat`: float32, where NumPy gives float64. `d` defaults to 1.0. |
 | `np.fft.fftfreq(256).reshape(256, 1)` | the same with `cp` | `GPU.fftfreq(256).reshape(256, 1)` | |
-| `np.fft.fft`, `np.fft.ifft` on complex input, `np.fft.rfft2`, `np.fft.fftshift` | the same with `cp` | not yet | |
+| `np.fft.fft(x, axis=k)` for real `x` | `cp.fft.fft(x, axis=k)` | `x.rfft(axis: k)` | 1D to 3D `SFloat`, power-of-two extent `>= 1` along `axis` (other extents may be any size). Returns all `n` bins as a `GPU::SComplex` of the same shape. Negative `axis` counts from the end; out of bounds raises `IndexError`. |
+| `np.fft.fft(x, axis=-1)` | `cp.fft.fft(x, axis=-1)` | `x.fft(axis: -1)` | 1D to 3D `SFloat` or `SComplex`, power-of-two extent `>= 1` along `axis`. Unscaled `GPU::SComplex` of the same shape. |
+| `np.fft.ifft(x, axis=-1)` | `cp.fft.ifft(x, axis=-1)` | `x.ifft(axis: -1)` | 1D to 3D `SFloat` or `SComplex`, power-of-two extent `>= 1` along `axis`. Scaled by `1 / len`, returning `GPU::SComplex`. |
+| `np.fft.ifft(spec, axis=-1).real` | `cp.fft.ifft(spec, axis=-1).real` | `spec.irfft(axis: -1, n: nil)` | Inverse of the full `n`-bin `rfft` (returns `GPU::SFloat` of the same shape). When `n` is given, it must match the extent along `axis` (`GPU::ShapeError` otherwise); `n < 1` raises `ArgumentError`. |
+| `np.fft.fftshift(x, axes=...)` | `cp.fft.fftshift(x, axes=...)` | `x.fftshift(axes: nil)` | Any dtype (`SFloat`, `UInt8`, `UInt16`, `Int32`) and `SComplex`, 1D to 4D (1D to 3D for `SComplex`). Even and odd lengths match NumPy. `axes` may be `nil`, an Integer, or an Array of Integers. |
+| `np.fft.ifftshift(x, axes=...)` | `cp.fft.ifftshift(x, axes=...)` | `x.ifftshift(axes: nil)` | Inverse of `fftshift`, matching NumPy for even and odd lengths. |
+| `np.fft.rfftfreq(n, d)` | `cp.fft.rfftfreq(n, d)` | `GPU.rfftfreq(n, d)` or `GPU::SFloat.rfftfreq(n, d)` | A `GPU::SFloat` of length `n / 2 + 1` (float32; NumPy gives float64). `d` defaults to `1.0`. |
+| `np.hanning(m)` | `cp.hanning(m)` | `GPU.hanning(m)`, `GPU.hann(m)` (or on `GPU::SFloat`) | A `GPU::SFloat` of length `m` (float32; NumPy gives float64). `m == 0` is empty, `m == 1` is `[1.0]`, `m < 0` raises `ArgumentError` (NumPy returns empty). |
+| `np.hamming(m)` | `cp.hamming(m)` | `GPU.hamming(m)` or `GPU::SFloat.hamming(m)` | Same shape, dtype, and `m` rules as `hanning`. |
+| `np.blackman(m)` | `cp.blackman(m)` | `GPU.blackman(m)` or `GPU::SFloat.blackman(m)` | Same shape, dtype, and `m` rules as `hanning`. |
+| `np.fft.rfft2` | `cp.fft.rfft2` | not yet | |
 
 ## Complex arrays
 

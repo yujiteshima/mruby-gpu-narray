@@ -28,6 +28,9 @@
 #include "shader/cmag_spv.h"
 #include "shader/fft_stage_spv.h"
 #include "shader/fft_stage4_spv.h"
+#include "shader/fft_axis_bitrev_spv.h"
+#include "shader/fft_axis_stage_spv.h"
+#include "shader/fftshift_spv.h"
 
 /* Why a pipeline cannot be used: what the runtime's core said when the
  * driver rejected it. `kind` is the kind that the binding raises, as
@@ -64,6 +67,9 @@ static const struct {
   [PIPE_CMAG]            = { 2, 8 },    /* { uint out_n, square; } */
   [PIPE_FFT_STAGE]       = { 2, 28 },   /* FftStagePush (gpu_narray_fft.c) */
   [PIPE_FFT_STAGE4]      = { 2, 28 },
+  [PIPE_FFT_AXIS_BITREV] = { 2, 20 },   /* FftAxisBitrevPush (gpu_narray_fft.c) */
+  [PIPE_FFT_AXIS_STAGE]  = { 2, 20 },   /* FftAxisStagePush (gpu_narray_fft.c) */
+  [PIPE_FFTSHIFT]        = { 2, 48 },   /* FftshiftPush (gpu_narray_fft.c) */
 };
 
 /* The name and the SPIR-V of each pipeline. The name is the header's
@@ -86,6 +92,9 @@ static const struct {
   [PIPE_CMAG]            = { "cmag",            narray_cmag_spv,            sizeof(narray_cmag_spv) },
   [PIPE_FFT_STAGE]       = { "fft_stage",       narray_fft_stage_spv,       sizeof(narray_fft_stage_spv) },
   [PIPE_FFT_STAGE4]      = { "fft_stage4",      narray_fft_stage4_spv,      sizeof(narray_fft_stage4_spv) },
+  [PIPE_FFT_AXIS_BITREV] = { "fft_axis_bitrev", narray_fft_axis_bitrev_spv, sizeof(narray_fft_axis_bitrev_spv) },
+  [PIPE_FFT_AXIS_STAGE]  = { "fft_axis_stage",  narray_fft_axis_stage_spv,  sizeof(narray_fft_axis_stage_spv) },
+  [PIPE_FFTSHIFT]        = { "fftshift",        narray_fftshift_spv,        sizeof(narray_fftshift_spv) },
 };
 
 /* The kind to report a rejected pipeline with later, from the kind that the

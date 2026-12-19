@@ -1,0 +1,49 @@
+#version 450
+
+// Pass 0 of a radix-2 Cooley-Tukey FFT along one axis of an array shaped
+// [outer, len, inner], where len is a power of two >= 1 and outer, inner >= 1
+// may be any positive extents. See gpu_narray_fft.c (fft_axis_dispatch).
+//
+// Invocation i writes complex element i and reads the element with the index
+// along the axis bit-reversed, so the writes stay contiguous in memory.
+// Real inputs are expanded to (re, 0) using a branchless select (mix), matching
+// fft_bitrev.comp; pc.scale is 1 for a forward transform and 1 / len for an
+// inverse transform.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn  { float a[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { float x[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  points;       // outer * len * inner
+    uint  inner;        // product of extents after the axis (>= 1)
+    uint  log2n;        // log2(len) (>= 0)
+    uint  complex_in;   // 1: a[] is interleaved (re, im)
+    float scale;        // 1: forward, 1 / len: inverse
+} pc;
+
+// Lowest `bits` bits of i, reversed; two shifts avoid shifting by 32 when bits == 0.
+uint reversed(uint i, uint bits) {
+    return (bitfieldReverse(i) >> 1u) >> (31u - bits);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.points) {
+        return;
+    }
+
+    uint j = i % pc.inner;
+    uint q = i / pc.inner;
+    uint k = q & ((1u << pc.log2n) - 1u);
+    uint o = q >> pc.log2n;
+    uint r = ((o << pc.log2n) + reversed(k, pc.log2n)) * pc.inner + j;
+
+    uint  c  = pc.complex_in;
+    uint  at = r << c;
+    float re = a[at];
+    float im = a[at + c];
+    x[2u * i]      = re * pc.scale;
+    x[2u * i + 1u] = mix(0.0, im * pc.scale, c != 0u);
+}

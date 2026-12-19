@@ -1889,6 +1889,194 @@ else
   puts "SKIP the .npy tests: #{NPY_DIR} cannot be read (run from the gem's root, with mruby-io)"
 end
 
+# ---- FFT along an axis, inverse FFT, fftshift, rfftfreq, window functions ----
+def parse_axes_spec(spec)
+  return nil if spec == "all"
+  return [] if spec == "empty"
+  return spec.to_i unless spec.include?(",")
+  spec.split(",").map { |v| v.to_i }
+end
+
+def read_fft_axis_fixture(path)
+  cases = []
+  cur = nil
+  File.read(path).each_line do |l|
+    w = l.split(" ")
+    next if w.empty? || w[0] == "#"
+    if w[0] == "case"
+      cur = { "name" => w[1], "args" => w[2..-1] }
+      cases << cur
+    else
+      cur[w[0]] = [w[1], w[2].split("x").map { |d| d.to_i }, w[3..-1].map { |v| fixture_number(v) }]
+    end
+  end
+  cases
+end
+
+def run_fft_axis_tests
+  fafix = "test/fixtures/fft_axis_numpy.txt"
+  if Object.const_defined?(:File) && File.exist?(fafix)
+  read_fft_axis_fixture(fafix).each do |c|
+    name = c["name"]
+    if name.start_with?("fft_real_")
+      axis = c["args"][0].to_i
+      x = fixture_operand(c["in"])
+      shape = c["in"][1]
+      rf = x.rfft(axis: axis)
+      ff = x.fft(axis: axis)
+      iff = x.ifft(axis: axis)
+      assert_true("#{name}: rfft/fft/ifft classes and shapes",
+                  rf.class == GPU::SComplex && rf.shape == shape &&
+                  ff.class == GPU::SComplex && ff.shape == shape &&
+                  iff.class == GPU::SComplex && iff.shape == shape,
+                  [rf.class, rf.shape, ff.class, ff.shape, iff.class, iff.shape].inspect)
+      assert_close("#{name}: rfft(axis: #{axis}) matches NumPy", rf.to_a, c["fft"][2], 2)
+      assert_close("#{name}: fft(axis: #{axis}) matches NumPy", ff.to_a, c["fft"][2], 2)
+      assert_close("#{name}: ifft(axis: #{axis}) matches NumPy", iff.to_a, c["ifft"][2], 2)
+      assert_close("#{name}: ifft(fft(x)).real round-trips", ff.ifft(axis: axis).real.to_a, c["in"][2], 1)
+      assert_close("#{name}: rfft(axis: #{axis}).irfft(axis: #{axis}) round-trips", rf.irfft(axis: axis).to_a, c["in"][2], 1)
+      assert_close("#{name}: rfft(axis: #{axis}).irfft(axis: #{axis}, n: #{shape[axis]}) round-trips",
+                   rf.irfft(axis: axis, n: shape[axis]).to_a, c["in"][2], 1)
+    elsif name.start_with?("fft_complex_")
+      axis = c["args"][0].to_i
+      z = fixture_operand(c["in"])
+      shape = c["in"][1]
+      ff = z.fft(axis: axis)
+      iff = z.ifft(axis: axis)
+      assert_true("#{name}: fft/ifft classes and shapes",
+                  ff.class == GPU::SComplex && ff.shape == shape &&
+                  iff.class == GPU::SComplex && iff.shape == shape,
+                  [ff.class, ff.shape, iff.class, iff.shape].inspect)
+      assert_close("#{name}: fft(axis: #{axis}) matches NumPy", ff.to_a, c["fft"][2], 2)
+      assert_close("#{name}: ifft(axis: #{axis}) matches NumPy", iff.to_a, c["ifft"][2], 2)
+      assert_close("#{name}: ifft(fft(z)) round-trips", ff.ifft(axis: axis).to_a, c["in"][2], 2)
+      assert_close("#{name}: fft(ifft(z)) round-trips", iff.fft(axis: axis).to_a, c["in"][2], 2)
+    elsif name.start_with?("shift_real_") || name.start_with?("shift_complex_")
+      axes = parse_axes_spec(c["args"][0])
+      x = fixture_operand(c["in"])
+      is_c = name.start_with?("shift_complex_")
+      got_f = axes.nil? ? x.fftshift : x.fftshift(axes: axes)
+      got_i = axes.nil? ? x.ifftshift : x.ifftshift(axes: axes)
+      assert_eq("#{name}: fftshift keeps class and shape", [x.class, x.shape], [got_f.class, got_f.shape])
+      assert_eq("#{name}: ifftshift keeps class and shape", [x.class, x.shape], [got_i.class, got_i.shape])
+      assert_eq("#{name}: fftshift matches NumPy", c["fftshift"][2], got_f.to_a.flatten)
+      assert_eq("#{name}: ifftshift matches NumPy", c["ifftshift"][2], got_i.to_a.flatten)
+      assert_eq("#{name}: ifftshift(fftshift(x)) == x",
+                c["in"][2], (axes.nil? ? got_f.ifftshift : got_f.ifftshift(axes: axes)).to_a.flatten) if axes != [0, 0]
+      if !is_c && axes == [0, 0]
+        assert_eq("#{name}: ifftshift(fftshift(x)) == x (duplicate axis)",
+                  c["in"][2], got_f.ifftshift(axes: axes).to_a.flatten)
+      end
+    elsif name.start_with?("rfftfreq_")
+      n = c["args"][0].to_i
+      d = c["args"][1].to_f
+      want = c["want"][2]
+      f1 = d == 1.0 ? GPU.rfftfreq(n) : GPU.rfftfreq(n, d)
+      f2 = d == 1.0 ? GPU::SFloat.rfftfreq(n) : GPU::SFloat.rfftfreq(n, d)
+      assert_eq("#{name}: class and shape", [GPU::SFloat, [n / 2 + 1]], [f1.class, f1.shape])
+      assert_eq("#{name}: GPU.rfftfreq == GPU::SFloat.rfftfreq", f2.to_a, f1.to_a)
+      worst = (0...want.size).map { |i| (f1.to_a[i] - want[i]).abs / [want[i].abs, 1e-30].max }.max
+      assert_true("#{name}: matches numpy.fft.rfftfreq", n == 1 ? f1.to_a == [0.0] : worst <= 1e-7, "relative error #{worst}")
+    elsif name.start_with?("window_")
+      wname = c["args"][0]
+      m = c["args"][1].to_i
+      want = c["want"][2]
+      w1 = GPU.send(wname, m)
+      w2 = GPU::SFloat.send(wname, m)
+      assert_eq("#{name}: class and shape", [GPU::SFloat, [m]], [w1.class, w1.shape])
+      assert_eq("#{name}: GPU.#{wname} == GPU::SFloat.#{wname}", w2.to_a, w1.to_a)
+      assert_eq("#{name}: hann alias matches hanning", GPU.hann(m).to_a, w1.to_a) if wname == "hanning"
+      assert_eq("#{name}: SFloat.hann alias matches hanning", GPU::SFloat.hann(m).to_a, w1.to_a) if wname == "hanning"
+      if m == 0
+        assert_eq("#{name}: empty array", [], w1.to_a)
+      else
+        worst = (0...m).map { |i| (w1.to_a[i] - want[i]).abs }.max
+        assert_true("#{name}: matches numpy.#{wname}", worst <= 1e-6, "max abs error #{worst}")
+      end
+    else
+      ng(name, "the test has no branch for this case")
+    end
+  end
+else
+  puts "SKIP the NumPy comparison of axis FFT / shift / windows: #{fafix} cannot be read (run from the gem's root, with mruby-io)"
+end
+
+# Negative axes, default axis: -1, fftshift on integer dtypes, and empty arrays
+x2d = GPU::SFloat.new(4, 8).seq
+assert_close("rfft(axis: -1) matches rfft(axis: 1)", x2d.rfft(axis: -1).to_a, x2d.rfft(axis: 1).to_a, 2)
+assert_close("rfft(axis: -2) matches rfft(axis: 0)", x2d.rfft(axis: -2).to_a, x2d.rfft(axis: 0).to_a, 2)
+assert_close("fft default axis is -1", x2d.fft.to_a, x2d.fft(axis: 1).to_a, 2)
+assert_close("ifft default axis is -1", x2d.ifft.to_a, x2d.ifft(axis: 1).to_a, 2)
+assert_close("rfft(axis: 0).irfft(axis: 0) == x", x2d.rfft(axis: 0).irfft(axis: 0).to_a, x2d.to_a, 1)
+assert_close("SFloat#irfft works on real input", x2d.irfft(axis: 1).to_a, x2d.ifft(axis: 1).real.to_a, 1)
+assert_close("rfft(axis: 0) followed by rfft along axis 1 matches fft2",
+             x2d.rfft(axis: 0).fft(axis: 1).to_a, x2d.fft2.to_a, 2)
+assert_close("fft(axis: 1) followed by fft(axis: 0) matches fft2",
+             x2d.fft(axis: 1).fft(axis: 0).to_a, x2d.fft2.to_a, 2)
+
+# fftshift / ifftshift on UInt8, UInt16, Int32 (packed storage paths)
+u8s = GPU::UInt8[[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]
+assert_eq("UInt8 fftshift keeps class and shifts", [GPU::UInt8, [[8, 9, 5, 6, 7], [3, 4, 0, 1, 2]]],
+          [u8s.fftshift.class, u8s.fftshift.to_a])
+assert_ints("UInt8 ifftshift(fftshift(x)) == x", u8s.to_a.flatten, u8s.fftshift.ifftshift.to_a.flatten)
+u16s = GPU::UInt16[[10, 20, 30], [40, 50, 60], [70, 80, 90]]
+assert_eq("UInt16 fftshift keeps class and shifts", [GPU::UInt16, [[90, 70, 80], [30, 10, 20], [60, 40, 50]]],
+          [u16s.fftshift.class, u16s.fftshift.to_a])
+assert_ints("UInt16 ifftshift(fftshift(x)) == x", u16s.to_a.flatten, u16s.fftshift.ifftshift.to_a.flatten)
+i32s = GPU::Int32[-3, -2, -1, 0, 1, 2]
+assert_eq("Int32 fftshift keeps class and shifts", [GPU::Int32, [0, 1, 2, -3, -2, -1]],
+          [i32s.fftshift.class, i32s.fftshift.to_a])
+assert_ints("Int32 ifftshift(fftshift(x)) == x", i32s.to_a, i32s.fftshift.ifftshift.to_a)
+assert_eq("fftshift of empty array", [GPU::SFloat, [0, 4], []],
+          [GPU::SFloat.new(0, 4).fftshift.class, GPU::SFloat.new(0, 4).fftshift.shape, GPU::SFloat.new(0, 4).fftshift.to_a])
+assert_eq("rfft(axis: 1) of [0, 4] empty array", [GPU::SComplex, [0, 4], []],
+          [GPU::SFloat.new(0, 4).rfft(axis: 1).class, GPU::SFloat.new(0, 4).rfft(axis: 1).shape, GPU::SFloat.new(0, 4).rfft(axis: 1).to_a])
+assert_eq("irfft(axis: 1) of [0, 4] empty array", [GPU::SFloat, [0, 4], []],
+          [GPU::SFloat.new(0, 4).irfft(axis: 1).class, GPU::SFloat.new(0, 4).irfft(axis: 1).shape, GPU::SFloat.new(0, 4).irfft(axis: 1).to_a])
+
+if GPU.respond_to?(:profile)
+  prof3 = GPU.profile do
+    GPU::SFloat.new(3, 4).seq.fft(axis: 1).ifft(axis: 1).to_a
+    GPU::SFloat.new(4, 4).seq.rfft(axis: 1).irfft(axis: 1).to_a
+    GPU::SFloat.new(4, 4).seq.fftshift.ifftshift.to_a
+  end
+  assert_eq("axis FFT and shift dispatches are labelled",
+            ["fft"] * 3 + ["ifft"] * 3 + ["rfft"] * 3 + ["irfft"] * 4 + ["fftshift", "ifftshift"],
+            prof3.dispatches.map { |d| d[:label] })
+end
+
+# Errors for axis FFT, irfft, fftshift, rfftfreq, and windows
+assert_raise("fft(axis: 2) on 2D -> IndexError", IndexError) { x2d.fft(axis: 2) }
+assert_raise("ifft(axis: -3) on 2D -> IndexError", IndexError) { x2d.ifft(axis: -3) }
+assert_raise("rfft(axis: 2) on 2D -> IndexError", IndexError) { x2d.rfft(axis: 2) }
+assert_raise("irfft(axis: 2) on 2D -> IndexError", IndexError) { x2d.irfft(axis: 2) }
+assert_raise("rfft on 2D without axis still raises GPU::ShapeError", GPU::ShapeError) { x2d.rfft }
+assert_raise("fft on non-power-of-two axis -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(3, 4).fft(axis: 0) }
+assert_raise("ifft on non-power-of-two axis -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(3, 4).ifft(axis: 0) }
+assert_raise("rfft(axis: 0) on non-power-of-two axis -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(3, 4).rfft(axis: 0) }
+assert_raise("fft on 0-length axis -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(0, 4).fft(axis: 0) }
+assert_raise("fft on 4D SFloat -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(2, 2, 2, 2).fft }
+assert_raise("irfft with mismatched n -> GPU::ShapeError", GPU::ShapeError) { x2d.rfft(axis: 1).irfft(axis: 1, n: 16) }
+assert_raise("irfft with n: 0 -> ArgumentError", ArgumentError) { x2d.rfft(axis: 1).irfft(axis: 1, n: 0) }
+assert_raise("irfft with n: -2 -> ArgumentError", ArgumentError) { x2d.rfft(axis: 1).irfft(axis: 1, n: -2) }
+assert_raise("irfft with non-Integer n -> TypeError", TypeError) { x2d.rfft(axis: 1).irfft(axis: 1, n: "8") }
+assert_raise("fft with non-Integer axis -> TypeError", TypeError) { x2d.fft(axis: "0") }
+assert_raise("fftshift(axes: 2) on 2D -> IndexError", IndexError) { x2d.fftshift(axes: 2) }
+assert_raise("ifftshift(axes: [-3]) on 2D -> IndexError", IndexError) { x2d.ifftshift(axes: [-3]) }
+assert_raise("fftshift(axes: 'bad') -> TypeError", TypeError) { x2d.fftshift(axes: "bad") }
+assert_raise("fftshift(axes: ['bad']) -> TypeError", TypeError) { x2d.fftshift(axes: ["bad"]) }
+assert_raise("rfftfreq(0) -> ArgumentError", ArgumentError) { GPU.rfftfreq(0) }
+assert_raise("GPU::SFloat.rfftfreq(-1) -> ArgumentError", ArgumentError) { GPU::SFloat.rfftfreq(-1) }
+assert_raise("hanning(-1) -> ArgumentError", ArgumentError) { GPU.hanning(-1) }
+assert_raise("hann(-1) -> ArgumentError", ArgumentError) { GPU::SFloat.hann(-1) }
+assert_raise("hamming(-1) -> ArgumentError", ArgumentError) { GPU.hamming(-1) }
+assert_raise("blackman(-1) -> ArgumentError", ArgumentError) { GPU.blackman(-1) }
+assert_raise("UInt8#fft -> NoMethodError", NoMethodError) { GPU::UInt8.new(4).fft }
+assert_raise("SComplex#rfft(axis: 0) -> NoMethodError", NoMethodError) { x2d.fft2.rfft(axis: 0) }
+end
+
+run_fft_axis_tests
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

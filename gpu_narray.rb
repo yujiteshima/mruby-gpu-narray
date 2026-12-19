@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 3    # (0 << 16) | 3
+    ffi_const :GPU_NA_API_VERSION, 4    # (0 << 16) | 4
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -100,7 +100,16 @@ module GPU
     ffi_func :gpu_na_unravel_index, [:int64, :long, :int_array, :ptr], :long
 
     # Spectra
+    ffi_const :GPU_NA_WINDOW_HANNING,  0
+    ffi_const :GPU_NA_WINDOW_HAMMING,  1
+    ffi_const :GPU_NA_WINDOW_BLACKMAN, 2
     ffi_func :gpu_na_rfft,           [:ptr], :ptr
+    ffi_func :gpu_na_rfft_axis,      [:ptr, :long], :ptr
+    ffi_func :gpu_na_fft_axis,       [:ptr, :long], :ptr
+    ffi_func :gpu_na_ifft_axis,      [:ptr, :long], :ptr
+    ffi_func :gpu_na_irfft,          [:ptr, :long, :int64], :ptr
+    ffi_func :gpu_na_fftshift,       [:ptr, :long, :int_array], :ptr
+    ffi_func :gpu_na_ifftshift,      [:ptr, :long, :int_array], :ptr
     ffi_func :gpu_na_fft2,           [:ptr], :ptr
     ffi_func :gpu_na_ifft2,          [:ptr], :ptr
     ffi_func :gpu_na_real,           [:ptr], :ptr
@@ -110,6 +119,8 @@ module GPU
     ffi_func :gpu_na_magnitude,      [:ptr, :int64], :ptr
     ffi_func :gpu_na_power_spectrum, [:ptr, :int64], :ptr
     ffi_func :gpu_na_fftfreq,        [:int64, :double], :ptr
+    ffi_func :gpu_na_rfftfreq,       [:int64, :double], :ptr
+    ffi_func :gpu_na_window,         [:long, :int64], :ptr
   end
 
   # The core checks that the runtime's core is the version of its copy of
@@ -424,6 +435,16 @@ module GPU
       NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMIN, axis)
     end
 
+    # #fftshift(axes: nil) / #ifftshift(axes: nil): circular shift of the
+    # zero-frequency component to the center (or back).
+    def fftshift(axes: nil)
+      NArray.fftshift(self, checked_handle, axes, false)
+    end
+
+    def ifftshift(axes: nil)
+      NArray.fftshift(self, checked_handle, axes, true)
+    end
+
     # --- What the methods above share. Class methods, so that an array has
     # --- no public instance methods that the binding for mruby does not give
     # --- it but #handle and #adopt, which the bindings of the other gems use.
@@ -471,6 +492,65 @@ module GPU
       GPU.raise_last if kind < 0
       return fout.get_value(:f64, 0) if kind == 0
       iout.get_value(:s64, 0)
+    end
+
+    def self.axis_arg(h, axis)
+      return -1 if axis.nil?
+      ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
+      if NArray.big?(axis)
+        suffix = ndim == 1 ? "" : "s"
+        raise IndexError, "axis #{axis} is out of bounds for an array of #{ndim} dimension#{suffix}"
+      end
+      unless axis.is_a?(Integer)
+        raise TypeError, "axis must be an Integer or nil, got #{axis.class}"
+      end
+      axis
+    end
+
+    def self.irfft_n_arg(n)
+      return -1 if n.nil?
+      if NArray.big?(n)
+        raise ArgumentError, "irfft: n #{n} is outside 1 .. 4294967295"
+      end
+      unless n.is_a?(Integer)
+        raise TypeError, "n must be an Integer or nil, got #{n.class}"
+      end
+      raise ArgumentError, "irfft needs n >= 1, got #{n}" if n < 1
+      n
+    end
+
+    def self.fftshift(a, h, axes, inverse)
+      ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
+      suffix = ndim == 1 ? "" : "s"
+      naxes = -1
+      list = []
+      unless axes.nil?
+        if NArray.big?(axes)
+          raise IndexError, "axis #{axes} is out of bounds for an array of #{ndim} dimension#{suffix}"
+        elsif axes.is_a?(Integer)
+          naxes = 1
+          list = [axes]
+        elsif axes.is_a?(Array)
+          naxes = axes.length
+          k = 0
+          while k < naxes
+            item = axes[k]
+            if NArray.big?(item)
+              raise IndexError, "axis #{item} is out of bounds for an array of #{ndim} dimension#{suffix}"
+            end
+            unless item.is_a?(Integer)
+              raise TypeError, "axes must be an Integer, an Array of Integers, or nil, got #{item.class}"
+            end
+            list << item
+            k += 1
+          end
+        else
+          raise TypeError, "axes must be an Integer, an Array of Integers, or nil, got #{axes.class}"
+        end
+      end
+      out = inverse ? GPU::NANative.gpu_na_ifftshift(h, naxes, list)
+                    : GPU::NANative.gpu_na_fftshift(h, naxes, list)
+      NArray.wrap(a.class, out)
     end
 
     def self.unravel_one(index, n, shape, dims)
@@ -784,9 +864,37 @@ module GPU
       GPU::Native::GPU_CORE_DTYPE_FLOAT32
     end
 
-    # #rfft: the n-point DFT of this real array, all n bins, as a GPU::SComplex.
-    def rfft
-      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_rfft(checked_handle))
+    # #rfft(axis: nil): the n-point DFT of this real array, all n bins, as a
+    # GPU::SComplex. Without axis, keeps the 1D-only contract; with an Integer
+    # axis, transforms along that axis on 1D to 3D arrays.
+    def rfft(axis: nil)
+      h = checked_handle
+      if axis.nil?
+        return NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_rfft(h))
+      end
+      ax = NArray.axis_arg(h, axis)
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_rfft_axis(h, ax))
+    end
+
+    # #fft(axis: -1) / #ifft(axis: -1): forward or inverse DFT along one axis.
+    def fft(axis: -1)
+      h = checked_handle
+      ax = NArray.axis_arg(h, axis)
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_fft_axis(h, ax))
+    end
+
+    def ifft(axis: -1)
+      h = checked_handle
+      ax = NArray.axis_arg(h, axis)
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_ifft_axis(h, ax))
+    end
+
+    # #irfft(axis: -1, n: nil): inverse of full-spectrum #rfft along axis.
+    def irfft(axis: -1, n: nil)
+      h = checked_handle
+      ax = NArray.axis_arg(h, axis)
+      len = NArray.irfft_n_arg(n)
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_irfft(h, ax, len))
     end
 
     # #fft2: the two-dimensional DFT of a [rows, cols] array, like
@@ -806,6 +914,33 @@ module GPU
       count = NArray.integer_arg(n)
       spacing = NArray.float_arg(d)
       NArray.wrap(self, GPU::NANative.gpu_na_fftfreq(count, spacing))
+    end
+
+    # GPU::SFloat.rfftfreq(n, d = 1.0): like numpy.fft.rfftfreq.
+    def self.rfftfreq(n, d = 1.0)
+      count = NArray.integer_arg(n)
+      spacing = NArray.float_arg(d)
+      NArray.wrap(self, GPU::NANative.gpu_na_rfftfreq(count, spacing))
+    end
+
+    # Window functions matching numpy.hanning / hamming / blackman.
+    def self.hanning(m)
+      len = NArray.integer_arg(m)
+      NArray.wrap(self, GPU::NANative.gpu_na_window(GPU::NANative::GPU_NA_WINDOW_HANNING, len))
+    end
+
+    def self.hann(m)
+      hanning(m)
+    end
+
+    def self.hamming(m)
+      len = NArray.integer_arg(m)
+      NArray.wrap(self, GPU::NANative.gpu_na_window(GPU::NANative::GPU_NA_WINDOW_HAMMING, len))
+    end
+
+    def self.blackman(m)
+      len = NArray.integer_arg(m)
+      NArray.wrap(self, GPU::NANative.gpu_na_window(GPU::NANative::GPU_NA_WINDOW_BLACKMAN, len))
     end
   end
 
@@ -831,6 +966,25 @@ module GPU
   # (re, im), tagged complex. mrblib adjusts the inherited shape, size and
   # host transfer to count complex elements.
   class SComplex < NArray
+    def fft(axis: -1)
+      h = checked_handle
+      ax = NArray.axis_arg(h, axis)
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_fft_axis(h, ax))
+    end
+
+    def ifft(axis: -1)
+      h = checked_handle
+      ax = NArray.axis_arg(h, axis)
+      NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_ifft_axis(h, ax))
+    end
+
+    def irfft(axis: -1, n: nil)
+      h = checked_handle
+      ax = NArray.axis_arg(h, axis)
+      len = NArray.irfft_n_arg(n)
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_irfft(h, ax, len))
+    end
+
     def fft2
       NArray.wrap(GPU::SComplex, GPU::NANative.gpu_na_fft2(checked_handle))
     end
@@ -896,6 +1050,26 @@ module GPU
   # mruby the two are one function.
   def self.fftfreq(n, d = 1.0)
     GPU::SFloat.fftfreq(n, d)
+  end
+
+  def self.rfftfreq(n, d = 1.0)
+    GPU::SFloat.rfftfreq(n, d)
+  end
+
+  def self.hanning(m)
+    GPU::SFloat.hanning(m)
+  end
+
+  def self.hann(m)
+    GPU::SFloat.hanning(m)
+  end
+
+  def self.hamming(m)
+    GPU::SFloat.hamming(m)
+  end
+
+  def self.blackman(m)
+    GPU::SFloat.blackman(m)
   end
 
   # GPU.init: start the device and make the built-in pipelines now, instead
