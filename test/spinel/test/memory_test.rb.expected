@@ -1,0 +1,7 @@
+== 2000 rounds of three temporaries, a collection every 64 arrays
+wrong sums: 0
+most arrays alive, beyond those before: under 100: true
+== chains of temporaries through the transforms
+wrong results: 0
+== what is left
+arrays alive, beyond those before: under 8: true
