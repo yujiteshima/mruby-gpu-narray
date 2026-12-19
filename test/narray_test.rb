@@ -1913,8 +1913,9 @@ def read_fft_axis_fixture(path)
   cases
 end
 
-fafix = "test/fixtures/fft_axis_numpy.txt"
-if Object.const_defined?(:File) && File.exist?(fafix)
+def run_fft_axis_tests
+  fafix = "test/fixtures/fft_axis_numpy.txt"
+  if Object.const_defined?(:File) && File.exist?(fafix)
   read_fft_axis_fixture(fafix).each do |c|
     name = c["name"]
     if name.start_with?("fft_real_")
@@ -2072,6 +2073,9 @@ assert_raise("hamming(-1) -> ArgumentError", ArgumentError) { GPU.hamming(-1) }
 assert_raise("blackman(-1) -> ArgumentError", ArgumentError) { GPU.blackman(-1) }
 assert_raise("UInt8#fft -> NoMethodError", NoMethodError) { GPU::UInt8.new(4).fft }
 assert_raise("SComplex#rfft(axis: 0) -> NoMethodError", NoMethodError) { x2d.fft2.rfft(axis: 0) }
+end
+
+run_fft_axis_tests
 
 # ---- summary ----
 puts
