@@ -1,0 +1,257 @@
+#version 450
+
+// Reductions along an axis: sum, mean, max, min, argmax and argmin, with
+// NumPy's results (src/core/gpu_narray_core.h, "Reductions").
+//
+// The host sees the input as [outer, len, inner]: the axis has len elements,
+// one every `inner` elements, and there are M = outer * inner outputs. A pass
+// reduces it to [nchunks, M]: invocation g = chunk * M + m reduces up to
+// `chunk` consecutive elements along the axis, in order, for output m, and
+// writes element g. With one chunk that is the result. Otherwise the host
+// runs another pass on those partials, whose axis is their first dimension
+// (outer 1, inner M), until one chunk is left. src/core/gpu_narray_reduce.c
+// plans the passes.
+//
+// What a pipeline does is fixed when it is created, by the specialization
+// constants below, as in elementwise.comp (whose top comment says why): V3D
+// runs both sides of an `if` that is not removed at compile time, and has no
+// instruction for an integer division. So the operation, the dtype and the
+// way an invocation finds its elements are constants, and the divisions that
+// a shape does not need are left out or become shifts.
+//
+// Results:
+//  - max and min: NaN if a NaN is among the elements (the first NaN's
+//    bits); max of -0.0 and +0.0 is +0.0 and min is -0.0, in either order,
+//    as IEEE 754-2019's maximum and minimum, and NumPy on arm64.
+//  - argmax and argmin: the index of the first NaN, if there is one, and
+//    otherwise of the first largest (smallest) element; -0.0 and +0.0 are
+//    equal there, as NumPy compares them.
+//  - Values are compared as integer keys made from their words, not as
+//    floats: a compiler may assume that a float is never NaN, and may treat
+//    the signs of zero as it likes (Vulkan does not promise either without
+//    SignedZeroInfNanPreserve). NaN is found by testing the word.
+//  - sum of float32: float32 additions, in order within a chunk, then the
+//    partials in order. Integers: 32-bit sums that wrap around, so an Int32
+//    result is the low 32 bits of NumPy's int64.
+//  - mean: the sum times the reciprocal of the axis's length, which the host
+//    rounds to a float (pc.rcp). A multiplication is correctly rounded on
+//    every device, so equal sums give equal means everywhere. For integers
+//    the sum is exact, in 64 bits, and converted to a float at the end.
+//
+// The words of a partial element:
+//  - sum (both kinds), max and min, mean of float32: one word, a float32 or
+//    a 32-bit integer (UInt8 and UInt16 values zero-extended).
+//  - mean of integers: two, the low and high words of the exact sum.
+//  - argmax and argmin: two, the value's word and its index along the axis.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { uint a[]; };
+layout(set = 0, binding = 1) writeonly buffer BufC { uint c[]; };
+
+// The values of gpu_rt_dtype. Partials are DT_F32 or DT_I32.
+const uint DT_F32 = 0u;
+const uint DT_U8  = 1u;
+const uint DT_U16 = 2u;
+const uint DT_I32 = 3u;
+
+// The values of GPU_NA_REDUCE_* (src/core/gpu_narray_core.h).
+const uint OP_SUM    = 0u;
+const uint OP_MEAN   = 1u;
+const uint OP_MAX    = 2u;
+const uint OP_MIN    = 3u;
+const uint OP_ARGMAX = 4u;
+const uint OP_ARGMIN = 5u;
+
+const uint ST_PAIRS = 1u;   // the input holds partials of two words each
+const uint ST_LAST  = 2u;   // the output is the result
+
+const uint SPLIT_ONE_CHUNK = 0u;   // nchunks is 1: g is m
+const uint SPLIT_ONE_ROW   = 1u;   // M is 1: g is the chunk
+const uint SPLIT_GENERAL   = 2u;   // g = chunk * M + m
+
+const uint AXIS_LAST   = 0u;   // inner is 1: output m's elements are at m * len + j
+const uint AXIS_FIRST  = 1u;   // outer is 1: at m + j * inner
+const uint AXIS_MIDDLE = 2u;   // at (m / inner) * len * inner + m % inner + j * inner
+
+// Fixed per pipeline. The constant_id numbers are the indices of
+// ElementwiseVariant's spec (src/core/gpu_narray_core_internal.h); the
+// values here are only what the module holds before
+// src/core/gpu_narray_pipelines.c writes its own.
+layout(constant_id = 0) const uint OP     = OP_SUM;
+layout(constant_id = 1) const uint IN     = DT_F32;   // the dtype of the values read
+layout(constant_id = 2) const uint STAGE  = 0u;       // ST_PAIRS | ST_LAST
+layout(constant_id = 3) const uint SPLIT  = SPLIT_GENERAL;
+layout(constant_id = 4) const uint AXIS   = AXIS_MIDDLE;
+// Bit 0: M is a power of two, so SPLIT_GENERAL shifts. Bit 1: inner is a
+// power of two, so AXIS_MIDDLE shifts.
+layout(constant_id = 5) const uint POW2   = 0u;
+
+layout(push_constant) uniform PushConstants {
+    uint m_count;   // M
+    uint len;       // elements along the axis, in this pass's input
+    uint inner;     // the axis's step, in elements
+    uint chunk;     // elements an invocation reduces, at most
+    uint total;     // invocations: nchunks * M
+    uint rcp;       // OP_MEAN: the bits of the float 1 / (the axis's length in the array)
+    uint pad0;
+    uint pad1;
+} pc;
+
+const bool ARG = OP == OP_ARGMAX || OP == OP_ARGMIN;
+const bool PAIRS = (STAGE & ST_PAIRS) != 0u;
+const bool LAST = (STAGE & ST_LAST) != 0u;
+
+// Element e of the input: a float's bits or an integer, UInt8 and UInt16
+// zero-extended. In a partial of two words, the first word.
+uint value_word(uint e) {
+    if (IN == DT_U8)  return (a[e >> 2u] >> ((e & 3u) * 8u)) & 0xffu;
+    if (IN == DT_U16) return (a[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu;
+    if (PAIRS) return a[2u * e];
+    return a[e];
+}
+
+// The second word of partial e: an index, or the high word of a sum.
+uint second_word(uint e) {
+    return a[2u * e + 1u];
+}
+
+bool nan_word(uint w) {
+    return IN == DT_F32 && (w & 0x7fffffffu) > 0x7f800000u;
+}
+
+// A key whose signed integer order is the order of the values: a float's
+// bits with the magnitude bits of a negative one flipped, so that -0.0 comes
+// just before +0.0; an integer as itself. The argmax and argmin keys make
+// -0.0 equal to +0.0.
+int key(uint w) {
+    if (IN != DT_F32) return int(w);
+    if (ARG && w == 0x80000000u) w = 0u;
+    int s = int(w);
+    return s >= 0 ? s : (s ^ 0x7fffffff);
+}
+
+// Whether value v takes the place of the best so far, b. A NaN takes the
+// place of any other value and keeps it, so the first NaN is the result.
+// Otherwise only a larger (smaller) value does, so of equal values the first
+// is kept.
+bool replaces(uint v, uint b) {
+    if (nan_word(b)) return false;
+    if (nan_word(v)) return true;
+    if (OP == OP_MAX || OP == OP_ARGMAX) return key(v) > key(b);
+    return key(v) < key(b);
+}
+
+// A 64-bit integer (two's complement, in two words) as a float: the
+// magnitude's two words are converted and added, which never cancels.
+float int64_to_float(uint lo, uint hi) {
+    bool negative = int(hi) < 0;
+    if (negative) {
+        lo = ~lo + 1u;
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+    }
+    precise float f = float(hi) * 4294967296.0 + float(lo);
+    return negative ? -f : f;
+}
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.total) return;
+
+    uint ci, m;
+    if (SPLIT == SPLIT_ONE_CHUNK) {
+        ci = 0u;
+        m = g;
+    } else if (SPLIT == SPLIT_ONE_ROW) {
+        ci = g;
+        m = 0u;
+    } else if ((POW2 & 1u) != 0u) {
+        ci = g >> uint(findMSB(pc.m_count));
+        m = g & (pc.m_count - 1u);
+    } else {
+        ci = g / pc.m_count;
+        m = g - ci * pc.m_count;
+    }
+
+    uint e, step;
+    if (AXIS == AXIS_LAST) {
+        e = m * pc.len;
+        step = 1u;
+    } else if (AXIS == AXIS_FIRST) {
+        e = m;
+        step = pc.inner;
+    } else {
+        uint o, i;
+        if ((POW2 & 2u) != 0u) {
+            o = m >> uint(findMSB(pc.inner));
+            i = m & (pc.inner - 1u);
+        } else {
+            o = m / pc.inner;
+            i = m - o * pc.inner;
+        }
+        e = o * pc.len * pc.inner + i;
+        step = pc.inner;
+    }
+
+    // The host makes every chunk hold at least one element.
+    uint j0 = ci * pc.chunk;
+    uint j1 = min(j0 + pc.chunk, pc.len);
+    e += j0 * step;
+
+    if (OP == OP_SUM && IN == DT_F32 || OP == OP_MEAN && IN == DT_F32) {
+        precise float s = 0.0;
+        for (uint j = j0; j < j1; j++) {
+            s += uintBitsToFloat(value_word(e));
+            e += step;
+        }
+        if (OP == OP_MEAN && LAST) s = s * uintBitsToFloat(pc.rcp);
+        c[g] = floatBitsToUint(s);
+    } else if (OP == OP_SUM) {
+        uint s = 0u;   // an Int32 sum wraps around as a uint sum does
+        for (uint j = j0; j < j1; j++) {
+            s += value_word(e);
+            e += step;
+        }
+        c[g] = s;
+    } else if (OP == OP_MEAN) {
+        // The exact sum of integers, in 64 bits.
+        uint lo = 0u, hi = 0u;
+        for (uint j = j0; j < j1; j++) {
+            uint w = value_word(e);
+            uint h;
+            if (PAIRS) h = second_word(e);
+            else       h = (IN == DT_I32 && int(w) < 0) ? 0xffffffffu : 0u;
+            uint sum = lo + w;
+            hi += h + (sum < lo ? 1u : 0u);
+            lo = sum;
+            e += step;
+        }
+        if (LAST) {
+            precise float mean = int64_to_float(lo, hi) * uintBitsToFloat(pc.rcp);
+            c[g] = floatBitsToUint(mean);
+        } else {
+            c[2u * g] = lo;
+            c[2u * g + 1u] = hi;
+        }
+    } else {
+        uint best = value_word(e);
+        uint at = PAIRS ? second_word(e) : j0;
+        e += step;
+        for (uint j = j0 + 1u; j < j1; j++) {
+            uint v = value_word(e);
+            if (replaces(v, best)) {
+                best = v;
+                at = PAIRS ? second_word(e) : j;
+            }
+            e += step;
+        }
+        if (!ARG) {
+            c[g] = best;
+        } else if (LAST) {
+            c[g] = at;
+        } else {
+            c[2u * g] = best;
+            c[2u * g + 1u] = at;
+        }
+    }
+}

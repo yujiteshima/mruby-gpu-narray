@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 2    # (0 << 16) | 2
+    ffi_const :GPU_NA_API_VERSION, 3    # (0 << 16) | 3
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -85,9 +85,19 @@ module GPU
     ffi_func :gpu_na_element_index,     [:ptr, :long, :int_array], :int64
     ffi_func :gpu_na_slice,             [:ptr, :long, :int_array, :int_array, :int_array], :ptr
 
-    # Sums: the result is written to the pointer, an IO::Buffer of 8 bytes.
+    # Sums and reductions: scalar results are written to IO::Buffer pointers of 8 bytes.
     ffi_func :gpu_na_sum_float, [:ptr, :ptr], :long
     ffi_func :gpu_na_sum_int,   [:ptr, :ptr], :long
+    ffi_const :GPU_NA_REDUCE_SUM,    0
+    ffi_const :GPU_NA_REDUCE_MEAN,   1
+    ffi_const :GPU_NA_REDUCE_MAX,    2
+    ffi_const :GPU_NA_REDUCE_MIN,    3
+    ffi_const :GPU_NA_REDUCE_ARGMAX, 4
+    ffi_const :GPU_NA_REDUCE_ARGMIN, 5
+    ffi_const :GPU_NA_UNRAVEL_MAX_DIMS, 64
+    ffi_func :gpu_na_reduce,        [:ptr, :long, :long], :ptr
+    ffi_func :gpu_na_reduce_all,    [:ptr, :long, :ptr, :ptr], :long
+    ffi_func :gpu_na_unravel_index, [:int64, :long, :int_array, :ptr], :long
 
     # Spectra
     ffi_func :gpu_na_rfft,           [:ptr], :ptr
@@ -389,16 +399,29 @@ module GPU
       NArray.wrap(self.class, GPU::NANative.gpu_na_slice(h, count, kinds, begins, ends))
     end
 
-    # #sum: a Float for float32, an Integer for the integer dtypes (exact).
-    def sum
-      h = checked_handle
-      out = IO::Buffer.new(8)
-      if GPU::Native.gpu_core_buffer_dtype(h) == GPU::Native::GPU_CORE_DTYPE_FLOAT32
-        GPU.raise_last if GPU::NANative.gpu_na_sum_float(h, out) != 0
-        return out.get_value(:f64, 0)
-      end
-      GPU.raise_last if GPU::NANative.gpu_na_sum_int(h, out) != 0
-      out.get_value(:s64, 0)
+    # #sum, #mean, #max, #min, #argmax and #argmin, each with optional axis:.
+    def sum(axis: nil)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_SUM, axis)
+    end
+
+    def mean(axis: nil)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MEAN, axis)
+    end
+
+    def max(axis: nil)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MAX, axis)
+    end
+
+    def min(axis: nil)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MIN, axis)
+    end
+
+    def argmax(axis: nil)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMAX, axis)
+    end
+
+    def argmin(axis: nil)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMIN, axis)
     end
 
     # --- What the methods above share. Class methods, so that an array has
@@ -408,6 +431,89 @@ module GPU
     # The buffer's element count and shape. For a complex array these count
     # the part dimension too, as the binding for mruby does: mrblib adjusts
     # GPU::SComplex's own #size, #ndim and #shape.
+    def self.dtype_class(dtype)
+      if dtype == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+        GPU::SFloat
+      elsif dtype == GPU::Native::GPU_CORE_DTYPE_UINT8
+        GPU::UInt8
+      elsif dtype == GPU::Native::GPU_CORE_DTYPE_UINT16
+        GPU::UInt16
+      elsif dtype == GPU::Native::GPU_CORE_DTYPE_INT32
+        GPU::Int32
+      else
+        raise TypeError, "unknown dtype code #{dtype}"
+      end
+    end
+
+    def self.reduce(a, h, op, axis)
+      all = axis.nil?
+      unless all
+        ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
+        if NArray.big?(axis)
+          suffix = ndim == 1 ? "" : "s"
+          raise IndexError, "axis #{axis} is out of bounds for an array of #{ndim} dimension#{suffix}"
+        end
+        unless axis.is_a?(Integer)
+          raise TypeError, "axis must be an Integer or nil, got #{axis.class}"
+        end
+        all = (ndim == 1 && (axis == 0 || axis == -1))
+        unless all
+          r = GPU::NANative.gpu_na_reduce(h, op, axis)
+          GPU.raise_last if r == nil
+          out_dtype = GPU::Native.gpu_core_buffer_dtype(r)
+          klass = out_dtype == GPU::Native.gpu_core_buffer_dtype(h) ? a.class : NArray.dtype_class(out_dtype)
+          return NArray.wrap(klass, r)
+        end
+      end
+      fout = IO::Buffer.new(8)
+      iout = IO::Buffer.new(8)
+      kind = GPU::NANative.gpu_na_reduce_all(h, op, fout, iout)
+      GPU.raise_last if kind < 0
+      return fout.get_value(:f64, 0) if kind == 0
+      iout.get_value(:s64, 0)
+    end
+
+    def self.unravel_one(index, n, shape, dims)
+      if NArray.big?(index)
+        raise IndexError, "index #{index} is out of bounds for an array of shape #{dims.inspect}"
+      end
+      unless index.is_a?(Integer)
+        raise TypeError, "unravel_index needs Integer indices, got #{index.class}"
+      end
+      out = IO::Buffer.new(n > 0 ? n * 8 : 8)
+      GPU.raise_last if GPU::NANative.gpu_na_unravel_index(index, n, shape, out) != 0
+      coords = []
+      d = 0
+      while d < n
+        coords << out.get_value(:s64, d * 8)
+        d += 1
+      end
+      coords
+    end
+
+    def self.unravel_any(indices, n, shape, dims)
+      return NArray.unravel_one(indices, n, shape, dims) unless indices.is_a?(Array)
+      per_index = []
+      k = 0
+      while k < indices.length
+        per_index << NArray.unravel_any(indices[k], n, shape, dims)
+        k += 1
+      end
+      result = []
+      d = 0
+      while d < n
+        part = []
+        k = 0
+        while k < indices.length
+          part << per_index[k][d]
+          k += 1
+        end
+        result << part
+        d += 1
+      end
+      result
+    end
+
     def self.buffer_count(handle)
       n = GPU::NANative.gpu_na_count(handle)
       GPU.raise_last if n < 0
@@ -765,6 +871,25 @@ module GPU
       n = NArray.integer_arg(count)
       NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_power_spectrum(checked_handle, n))
     end
+  end
+
+  # GPU.unravel_index(indices, shape): row-major coordinates of flat indices.
+  def self.unravel_index(indices, shape)
+    dims = shape.is_a?(Array) ? shape : [shape]
+    n = dims.length
+    if n > GPU::NANative::GPU_NA_UNRAVEL_MAX_DIMS
+      raise ArgumentError, "unravel_index takes 0 to #{GPU::NANative::GPU_NA_UNRAVEL_MAX_DIMS} extents, got #{n}"
+    end
+    extents = []
+    d = 0
+    while d < n
+      e = dims[d]
+      raise ArgumentError, "unravel_index: extent #{e} is too large" if NArray.big?(e)
+      raise TypeError, "an extent must be an Integer, got #{e.class}" unless e.is_a?(Integer)
+      extents << e
+      d += 1
+    end
+    NArray.unravel_any(indices, n, extents, shape)
   end
 
   # GPU.fftfreq(n, d = 1.0): GPU::SFloat.fftfreq, called on the module. In
