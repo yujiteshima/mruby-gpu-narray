@@ -62,7 +62,7 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Shape | `#reshape(2, 3)`, `#[]` with a Range, an Integer or `true` per dimension |
 | Reduction | `#sum`, `#mean` |
 | Spectral | `#fft2`, `#ifft2` → `GPU::SComplex`; `SComplex#real`; `GPU.fftfreq(n, d)`; `SFloat#rfft`, `#magnitude(k)`, `#power_spectrum(k)` (one dimension) |
-| Complex | `GPU::SComplex` (complex float32): `+ -` with each other, `* /` by real arrays and numbers |
+| Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs` |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]` |
 | Files | `#save_npy(path)`, `GPU::NArray.load_npy(path)`: NumPy's `.npy` format, every dtype |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
@@ -348,23 +348,62 @@ float32 buffer whose last dimension is 2. The class shows S: `shape`, `ndim` and
 `GPU::SComplex.cast([[re, im], ...])` builds an array from such pairs. The spectrum
 of `rfft` has the same layout: `[n, 2]` in the buffer, shape `[n]`.
 
-**Arithmetic.** What works is what the layout gives for free:
+**Arithmetic.** Complex arrays, real arrays and numbers combine as in NumPy, which
+computes in complex64 here too. Each is one dispatch:
 
 | Operation | Result |
 |---|---|
-| `complex * real`, `real * complex`, `complex / real` (arrays, broadcast) | `SComplex` |
-| `complex * number`, `complex / number`, `-complex` | `SComplex` |
-| `complex + complex`, `complex - complex` (broadcast) | `SComplex` |
-| `complex.real` | `SFloat` of the same shape, one dispatch |
+| `z + w`, `z - w`, `z * w`, `z / w` (complex arrays, broadcast) | `SComplex` |
+| `z + x`, `x - z`, `z * x`, `x / z`, ... (`x` a real array of any dtype, broadcast) | `SComplex` |
+| `z + 1`, `z - 1.5`, `z * 2`, `z / 2.5`, `-z` | `SComplex` |
+| `z.conj` (or `conjugate`) | `SComplex`, the class of `z` |
+| `z.real`, `z.imag` | `SFloat` of the same shape |
+| `z.abs` | `SFloat` of the same shape: \|z\|, as `numpy.abs` |
 
-A real array next to a complex one broadcasts over S, as it would against a real
-array of shape S: `spec * mask` multiplies both parts of each element by the mask.
-Everything else raises `TypeError` until mruby-gpu-narray#15: complex times complex,
-division by a complex array, and a real number or array added to a complex array
-(adding it to both parts would be wrong). `imag`, `abs`, `conj`, `sum`, `mean`,
-`reshape`, `[]`, `fill` and `seq` are not defined on a complex array yet either
-(`NoMethodError`). `magnitude` and `power_spectrum` work on a one-dimensional
-spectrum, as before.
+A real operand is the complex number (x, 0), as NumPy converts it: `spec * mask`
+multiplies both parts of each element by the mask, and `z + 1` adds 1 to the real
+part only. A real array broadcasts over S, as it would against a real array of shape S.
+An integer array is converted to float32 first, so `z + GPU::Int32[...]` is an
+`SComplex` where NumPy gives complex128. Example 2's phase correlation is
+
+```ruby
+cross = f.fft2 * g.fft2.conj
+r     = (cross / cross.abs).ifft2.real   # peaks where g is f moved
+```
+
+The formulas are NumPy's for complex64:
+
+- `z * w` is (ar·br − ai·bi, ar·bi + ai·br), with no fused multiply-add, so the bits
+  do not depend on the device (but for subnormal numbers, which a device may flush to
+  zero), and `z * z.conj` is real to the last bit.
+- `z / w` is Smith's division with NumPy's choice of branch, so |w|² is never formed
+  and cannot overflow or underflow. A divisor of 0 + 0i, whatever the signs of its
+  zeros, gives what NumPy gives: each part divided by +0, so ±inf, or NaN for a part
+  that is 0 or NaN (`(1 + 0i) / 0` is inf + NaN·i).
+- `abs` is hypot: `abs` of 3e30 + 4e30i is 5e30, and an infinite part gives +inf even
+  next to a NaN.
+- The sign of a zero imaginary part next to a real operand is NumPy's: (1 − 0i) + 1 is
+  2 + 0i, and (1 − 0i) − 1 is 0 − 0i.
+
+Where it differs from NumPy:
+
+- `complex * real` and `real * complex` (arrays or numbers) scale both parts, as
+  before. NumPy computes the full product with (x, 0), which gives the same value but
+  for an infinite or NaN part, whose product with 0 NumPy adds in (`(inf + 0i) * 2` is
+  inf + NaN·i in NumPy and inf + 0i here), and the sign of a part that comes out 0.
+- An infinite or NaN operand of `*` or `/` (other than a zero divisor, above) gives
+  what the device computes: Vulkan lets a driver assume that a float is finite.
+- The last bits. The division and the square root are the device's (Vulkan allows a
+  few units in the last place), and NumPy fuses multiply-adds on CPUs that have them.
+  On the Apple M6 every result is within 1.1 · 2⁻²³ of NumPy's, relative to the size
+  of the exact result (|z|·|w| for a product, |z| / |w| for a quotient, |z| for
+  `abs`); NumPy itself is within 1.5 · 2⁻²³ of the exact result. The tests accept
+  1e-6, about 8 · 2⁻²³ (`test/fixtures/complex_numpy.txt`, written by
+  `tools/complex_reference.py`).
+
+`sum`, `mean`, `reshape`, `[]`, `fill` and `seq` are not defined on a complex array yet
+(`NoMethodError`). `magnitude` and `power_spectrum` work on a one-dimensional spectrum,
+as before; `abs` works on any shape.
 
 **fft2 and ifft2** take a real (`SFloat`) or complex array of shape `[rows, cols]`
 and return an `SComplex` of that shape, like `numpy.fft.fft2` and `ifft2`: a real
@@ -578,7 +617,7 @@ mruby-gpu-runtime   dispatch_pipeline(): descriptor set → recorded into one co
                     gpu_flush():         submit → fence, once per batch, when a result is read
    ▼
 shader/*.comp       elementwise (one build per output dtype, and one pipeline per
-                    operation and dtypes in use) / sum / sum_int
+                    operation and dtypes in use) / complex / sum / sum_int
                     fft_bitrev / fft_stage / cmag            (GLSL → SPIR-V,
                     built into the binary from src/core/shader/*_spv.h)
    ▼
@@ -602,7 +641,15 @@ It is built four times, once per output dtype (`-DOUT_F32`, `-DOUT_I32`, `-DOUT_
 `-DOUT_U8` in `shader/Makefile`), and each build gives one committed header. A mixed
 operation such as `UInt8 + SFloat` is still one dispatch. Each dispatch is labelled
 with its operation (`add`, `sub`, `mul`, `div`, `neg`, `cast`, `reshape`, `slice`,
-`sum`), which is what `GPU.profile` shows.
+`sum`, and `conj`, `real`, `imag`, `abs` for complex arrays), which is what
+`GPU.profile` shows.
+
+Complex arrays are float32 buffers, and `elementwise.comp` does on them what the
+layout gives as it is: two complex arrays added or subtracted, a complex array scaled
+by a real array or a number (`spec * mask`), and the copy behind `real` and `imag`.
+The rest is `shader/complex.comp`, with the same specialization constants and push
+constants, counted in complex elements: products and quotients of complex numbers,
+sums with real numbers, `conj` and `abs`.
 
 What a dispatch does is in two places:
 
@@ -837,10 +884,8 @@ driver limitation: the shaders are built into mruby, so there is nothing to buil
   Vulkan loader" rule. It stays an option if the hand-written transform runs out of road.
 - **L2 — kernel DSL**: turn a Ruby block into a compute shader by tracing operator
   overloads → GLSL → SPIR-V, so `na.map { |x| x * 2 + sin(x) }` runs on the GPU.
-- **L1 growth**: the rest of complex arithmetic (`conj`, `abs`, `imag`, complex times
-  complex), assignment to slices,
-  reductions along an axis, more element-wise ops (`sqrt`/`exp`/`sin`), `min`/`max`,
-  scalar-on-left coercion.
+- **L1 growth**: assignment to slices, reductions along an axis, more element-wise ops
+  (`sqrt`/`exp`/`sin`, `angle`), `min`/`max`, scalar-on-left coercion.
 - **Backends**: a CUDA backend for Jetson behind the same mruby API.
 
 Out of scope for now: dense linear algebra (GEMM/SVD/eigen) — Vulkan has no cuBLAS-class

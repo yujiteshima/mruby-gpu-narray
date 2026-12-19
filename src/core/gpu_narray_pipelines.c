@@ -8,9 +8,9 @@
  * file at run time, so the binary does not depend on where the source tree
  * was, and building it needs no glslang.
  *
- * The element-wise pipelines are made from those modules too, but there is
- * one for each ElementwiseVariant a program uses: see "Element-wise
- * pipelines" below.
+ * The element-wise pipelines are made from those modules too (the four of
+ * elementwise.comp and the one of complex.comp), but there is one for each
+ * ElementwiseVariant a program uses: see "Element-wise pipelines" below.
  */
 #include "gpu_narray_core_internal.h"
 
@@ -19,6 +19,7 @@
 #include "shader/elementwise_u8_spv.h"
 #include "shader/elementwise_u16_spv.h"
 #include "shader/elementwise_i32_spv.h"
+#include "shader/complex_spv.h"
 #include "shader/sum_spv.h"
 #include "shader/sum_int_spv.h"
 #include "shader/fft_bitrev_spv.h"
@@ -53,6 +54,7 @@ static const struct {
   [PIPE_ELEMENTWISE_U8]  = { 3, 64 },
   [PIPE_ELEMENTWISE_U16] = { 3, 64 },
   [PIPE_ELEMENTWISE_I32] = { 3, 64 },
+  [PIPE_COMPLEX]         = { 3, 64 },   /* ElementwisePush as well */
   [PIPE_SUM]             = { 2, 8 },    /* { uint n, dtype; } */
   [PIPE_SUM_INT]         = { 2, 8 },
   [PIPE_FFT_BITREV]      = { 2, 16 },   /* FftBitrevPush (gpu_narray_fft.c) */
@@ -73,6 +75,7 @@ static const struct {
   [PIPE_ELEMENTWISE_U8]  = { "elementwise_u8",  narray_elementwise_u8_spv,  sizeof(narray_elementwise_u8_spv) },
   [PIPE_ELEMENTWISE_U16] = { "elementwise_u16", narray_elementwise_u16_spv, sizeof(narray_elementwise_u16_spv) },
   [PIPE_ELEMENTWISE_I32] = { "elementwise_i32", narray_elementwise_i32_spv, sizeof(narray_elementwise_i32_spv) },
+  [PIPE_COMPLEX]         = { "complex",         narray_complex_spv,         sizeof(narray_complex_spv) },
   [PIPE_SUM]             = { "sum",             narray_sum_spv,             sizeof(narray_sum_spv) },
   [PIPE_SUM_INT]         = { "sum_int",         narray_sum_int_spv,         sizeof(narray_sum_int_spv) },
   [PIPE_FFT_BITREV]      = { "fft_bitrev",      narray_fft_bitrev_spv,      sizeof(narray_fft_bitrev_spv) },
@@ -121,16 +124,16 @@ long na_pipelines_init(void) {
   if (gpu_core_start() != 0) return -1;
   if (g_pipes.loaded) return 0;
 
-  /* The element-wise entries are made into pipelines by
-   * na_dispatch_elementwise. */
-  for (int p = PIPE_ELEMENTWISE_I32 + 1; p < PIPE_COUNT; p++) {
+  /* The modules (the element-wise entries and PIPE_COMPLEX) are made into
+   * pipelines by na_dispatch_elementwise. */
+  for (int p = PIPE_MODULE_COUNT; p < PIPE_COUNT; p++) {
     /* A rejected shader is not fatal: only the operations that need it fail,
      * and na_ensure_pipeline reports why at that point. */
     int fatal;
     g_pipes.pipelines[p] = create_pipeline(pipe_shaders[p].spirv, pipe_shaders[p].size, (PipeId)p,
                                            pipe_shaders[p].name, &g_pipes.failure[p], &fatal);
     if (fatal) {
-      for (int q = PIPE_ELEMENTWISE_I32 + 1; q < p; q++) {
+      for (int q = PIPE_MODULE_COUNT; q < p; q++) {
         gpu_core_pipeline_release(g_pipes.pipelines[q]);
         g_pipes.pipelines[q] = NULL;
       }
@@ -160,9 +163,10 @@ long na_ensure_pipeline(PipeId pipe) {
 
 /* ---- Element-wise pipelines ----
  *
- * elementwise.comp reads what it does from specialization constants, so that
- * its compiled code holds one operation on known dtypes and no test (the
- * shader's top comment says what the tests cost on V3D). The runtime's core
+ * elementwise.comp and complex.comp read what they do from specialization
+ * constants, so that their compiled code holds one operation on known dtypes
+ * and no test (elementwise.comp's top comment says what the tests cost on
+ * V3D). The runtime's core
  * takes SPIR-V and no specialization, so the values are written into a copy
  * of the module instead, as the constants' default values, and the copy is
  * made into a pipeline. The driver sees a module whose constants have those
@@ -293,8 +297,8 @@ static ElementwiseEntry *elementwise_entry(const ElementwiseVariant *v) {
     const ElementwiseVariant *e = &g_variants[i].variant;
     if (e->out == v->out && memcmp(e->spec, v->spec, sizeof(v->spec)) == 0) return &g_variants[i];
   }
-  if (v->out > PIPE_ELEMENTWISE_I32) {
-    gpu_core_fail(GPU_CORE_ARGUMENT, "mruby-gpu-narray: no element-wise shader writes dtype %u",
+  if (v->out >= PIPE_MODULE_COUNT - PIPE_ELEMENTWISE_F32) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "mruby-gpu-narray: no element-wise shader has output %u",
                   (unsigned)v->out);
     return NULL;
   }

@@ -117,9 +117,12 @@ Each issue that adds an API adds its rows here.
 | `np.array([[1+2j, 3-4j]], np.complex64)` | `cp.array(...)` | `GPU::SComplex.cast([[[1, 2], [3, -4]]])` | Each element as `[re, im]`. |
 | `z.tolist()` | `z.tolist()` | `z.to_a` | `[re, im]` pairs, nested like the shape. |
 | `z.shape`, `z.ndim`, `z.size` | the same | `z.shape`, `z.ndim`, `z.size` | Count complex elements. |
-| `z.real` | `z.real` | `z.real` | An `SFloat`; a copy on the GPU, where NumPy returns a view. |
-| `z * mask`, `mask * z` (real `mask`) | the same | `z * mask`, `mask * z` | Broadcast as against a real array of `z`'s shape. |
-| `z * 2.0`, `z / 2.0`, `z / mask`, `-z` | the same | the same | |
-| `z + w`, `z - w` (both complex) | the same | `z + w`, `z - w` | |
-| `z * w`, `z / w`, `z + 1`, `z + x` (real `x`) | the same | not yet | `TypeError` until mruby-gpu-narray#15. |
-| `z.imag`, `np.abs(z)`, `np.conj(z)`, `np.angle(z)` | the same | not yet | mruby-gpu-narray#15. For a one-dimensional spectrum, `magnitude` and `power_spectrum` exist. |
+| `z.real`, `z.imag` | `z.real`, `z.imag` | `z.real`, `z.imag` | An `SFloat`; a copy on the GPU, where NumPy returns a view. |
+| `z * mask`, `mask * z` (real `mask`) | the same | `z * mask`, `mask * z` | Broadcast as against a real array of `z`'s shape. Both parts are scaled: NumPy's value, but for an infinite or NaN part and the sign of a part that comes out 0 (README, "Complex arrays and FFT"). |
+| `z * 2.0`, `z / 2.0`, `-z` | the same | the same | |
+| `z + w`, `z - w`, `z * w`, `z / w` (both complex) | the same | the same | Broadcast. NumPy's algorithms: no fused multiply-add, Smith's division. A divisor of 0 + 0i gives NumPy's infinities and NaNs. |
+| `z + 1`, `z - 1.5`, `z + x`, `x - z`, `z / x`, `x / z` (real `x`) | the same | the same | `x` counts as (x, 0), as in NumPy. An integer array gives an `SComplex`, where NumPy gives complex128 for int32. A number goes on the right, as for real arrays. |
+| `np.conj(z)`, `z.conj()`, `z.conjugate()` | the same | `z.conj`, `z.conjugate` | An `SComplex` of `z`'s class. |
+| `np.abs(z)` | `cp.abs(z)` | `z.abs` | An `SFloat` of `z`'s shape: hypot, so no overflow or underflow on the way. For a one-dimensional spectrum, `magnitude(k)` and `power_spectrum(k)` give the first `k` bins. |
+| `np.angle(z)` | `cp.angle(z)` | not yet | |
+| `np.abs(x)`, `np.conj(x)`, `x.imag` (real `x`) | the same | not yet | `abs`, `conj` and `imag` are `SComplex`'s. |

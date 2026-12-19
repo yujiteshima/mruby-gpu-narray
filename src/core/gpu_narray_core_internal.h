@@ -3,7 +3,8 @@
  *
  *   gpu_narray_core.c        creating arrays, their elements on the host,
  *                            arithmetic, copies, sums
- *   gpu_narray_fft.c         the transforms, real, magnitude, fftfreq
+ *   gpu_narray_complex.c     complex arithmetic, conj and abs
+ *   gpu_narray_fft.c         the transforms, real, imag, magnitude, fftfreq
  *   gpu_narray_pipelines.c   the built-in pipelines and the element-wise ones
  */
 #ifndef GPU_NARRAY_CORE_INTERNAL_H
@@ -21,9 +22,12 @@
  * built once per output dtype. They come first and in the order of
  * gpu_core_dtype, so the one that writes `dtype` is PIPE_ELEMENTWISE_F32 +
  * dtype. Each binds three buffers (a, b, c) and does c = a (op) b,
- * a (op) scalar, or a copy (cast, reshape, slicing).
+ * a (op) scalar, or a copy (cast, reshape, slicing). PIPE_COMPLEX follows
+ * them (shader/complex.comp): the complex arithmetic that the float32
+ * buffers of complex arrays do not give as they are, and conj and abs, with
+ * the same three buffers, specialization constants and push constants.
  *
- * These four are not pipelines themselves but the modules that the
+ * These five are not pipelines themselves but the modules that the
  * element-wise pipelines are made from, one per ElementwiseVariant in use
  * (na_dispatch_elementwise). na_pipelines_init does not create them, and
  * na_dispatch does not take them.
@@ -37,6 +41,7 @@ typedef enum {
   PIPE_ELEMENTWISE_U8,                         /* 3: writes packed uint8  */
   PIPE_ELEMENTWISE_U16,                        /* 3: writes packed uint16 */
   PIPE_ELEMENTWISE_I32,                        /* 3: writes int32 */
+  PIPE_COMPLEX,                                /* 3: complex arithmetic, conj, abs */
   PIPE_SUM,                                    /* 2: float partial sums   */
   PIPE_SUM_INT,                                /* 2: 64-bit integer partial sums */
   PIPE_FFT_BITREV,                             /* 2: real or complex -> bit-reversed complex */
@@ -46,17 +51,32 @@ typedef enum {
   PIPE_COUNT
 } PipeId;
 
+/* The modules come first: PIPE_ELEMENTWISE_F32 to PIPE_COMPLEX. */
+enum { PIPE_MODULE_COUNT = PIPE_COMPLEX + 1 };
+
 /* What one element-wise pipeline does. Each field but `out` is a
- * specialization constant of elementwise.comp, with its index here as its
- * constant_id; `out` (a dtype) chooses the module. The shader tests none of
- * this while it runs: see the comment at its top. */
+ * specialization constant of elementwise.comp and complex.comp, with its
+ * index here as its constant_id; `out` chooses the module: the element-wise
+ * build that writes that dtype, or ELEMENTWISE_OUT_COMPLEX for complex.comp.
+ * The shaders test none of this while they run: see the comment at the top
+ * of elementwise.comp. */
 enum { ELEMENTWISE_OP_COPY = 4 };   /* after GPU_NA_ADD .. GPU_NA_DIV */
+enum { ELEMENTWISE_OP_CONJ = 5, ELEMENTWISE_OP_ABS = 6 };   /* complex.comp only */
 enum { ELEMENTWISE_B_NONE = 0, ELEMENTWISE_B_SCALAR, ELEMENTWISE_B_ARRAY };
 enum { ELEMENTWISE_SPEC_COUNT = 6 };
+/* The module of complex.comp, as `out`; and in complex.comp, the value of
+ * adtype or bdtype that stands for a complex operand. */
+enum { ELEMENTWISE_OUT_COMPLEX = PIPE_COMPLEX - PIPE_ELEMENTWISE_F32, ELEMENTWISE_DTYPE_COMPLEX = 4 };
 typedef struct {
   uint32_t spec[ELEMENTWISE_SPEC_COUNT];   /* op, adtype, bdtype, bkind, rank, pow2 */
   uint32_t out;
 } ElementwiseVariant;
+
+/* The push-constant block of elementwise.comp and complex.comp. */
+typedef struct {
+  uint32_t n, scalar, aoff, pad;
+  uint32_t oshape[4], astr[4], bstr[4];
+} ElementwisePush;
 
 /* Start the device if needed, then create the built-in pipelines unless
  * they exist. A shader that the driver rejects is no failure here;
@@ -109,6 +129,37 @@ gpu_core_buffer *na_create(long dtype, uint32_t ndim, const uint32_t *shape);
  * output element (i0, i1, ...) is a's element aoff + i0 * astr[0] + ... */
 gpu_core_buffer *na_copy(gpu_core_buffer *a, long dtype, uint32_t ndim, const uint32_t *shape,
                          uint32_t aoff, const uint32_t *astr, const char *label);
+
+/* The steps of an operand of shape `shape` broadcast to an output of `ndim`
+ * dimensions: its row-major stride where it has the dimension, and 0 where
+ * it is missing or has extent 1. */
+void na_broadcast_strides(uint32_t ndim, uint32_t opnd_ndim, const uint32_t *shape,
+                          uint32_t str[GPU_CORE_MAX_DIMS]);
+
+/* The indexed part of the push constants, for an output of shape `shape` and
+ * operands with the steps given (`bstr` NULL for none); the rank the shader
+ * indexes with, 1 to 4, with dimensions dropped and merged where it can. */
+uint32_t na_push_index(ElementwisePush *push, uint32_t ndim, const uint32_t *shape,
+                       const uint32_t *astr, const uint32_t *bstr);
+
+/* "shapes [2, 3] and [4] do not broadcast (add)": GPU_CORE_SHAPE for two
+ * shapes as the caller sees them. Returns -1. */
+long na_fail_broadcast(uint32_t an, const uint32_t *as, uint32_t bn, const uint32_t *bs,
+                       const char *label);
+
+/* GPU_CORE_SHAPE, -1, for a real operand of `ndim` dimensions next to a
+ * complex array, which has at most GPU_CORE_MAX_DIMS - 1; else 0. */
+long na_check_complex_partner(uint32_t ndim);
+
+/* ---- Complex arithmetic (gpu_narray_complex.c) ----
+ *
+ * The operations of gpu_na_binop, _binop_int and _binop_float that the
+ * float32 buffers of complex arrays do not give as they are: a (op) b where
+ * one operand or both are complex, as NumPy computes it for complex64. The
+ * caller has checked `op` and the dtypes. `scalar` holds the bits of a
+ * float32. A new complex array, or NULL. */
+gpu_core_buffer *na_complex_binop(long op, gpu_core_buffer *a, gpu_core_buffer *b, const char *label);
+gpu_core_buffer *na_complex_scalar(long op, gpu_core_buffer *a, uint32_t scalar, const char *label);
 
 /* ---- Spectra (gpu_narray_fft.c) ---- */
 

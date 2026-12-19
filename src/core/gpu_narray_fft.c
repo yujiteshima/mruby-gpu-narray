@@ -193,9 +193,10 @@ static long check_complex(const gpu_core_buffer *a, const char *what) {
   return 0;
 }
 
-/* One dispatch: a slice of the part dimension. */
-gpu_core_buffer *gpu_na_real(gpu_core_buffer *a) {
-  if (check_complex(a, "real") != 0) return NULL;
+/* One part of every element (0: re, 1: im), copied into a float32 array of
+ * the complex array's shape: one dispatch, a slice of the part dimension. */
+static gpu_core_buffer *complex_part(gpu_core_buffer *a, uint32_t part, const char *what) {
+  if (check_complex(a, what) != 0) return NULL;
   uint32_t shape[GPU_CORE_MAX_DIMS];
   const uint32_t ndim = na_shape(a, shape) - 1;
   uint32_t astr[GPU_CORE_MAX_DIMS], stride = 2;    /* the part dimension */
@@ -203,7 +204,15 @@ gpu_core_buffer *gpu_na_real(gpu_core_buffer *a) {
     astr[d] = stride;
     stride *= shape[d];
   }
-  return na_copy(a, GPU_CORE_DTYPE_FLOAT32, ndim, shape, 0, astr, "real");
+  return na_copy(a, GPU_CORE_DTYPE_FLOAT32, ndim, shape, part, astr, what);
+}
+
+gpu_core_buffer *gpu_na_real(gpu_core_buffer *a) {
+  return complex_part(a, 0, "real");
+}
+
+gpu_core_buffer *gpu_na_imag(gpu_core_buffer *a) {
+  return complex_part(a, 1, "imag");
 }
 
 /* Shared by gpu_na_magnitude and gpu_na_power_spectrum. */
@@ -215,7 +224,7 @@ static gpu_core_buffer *complex_reduce(gpu_core_buffer *x, int64_t count, uint32
   if (ndim != 2) {                                /* [n, 2] */
     char text[NA_SHAPE_TEXT];
     gpu_core_fail(GPU_CORE_SHAPE,
-                  "%s works on a one-dimensional spectrum, got shape %s (mruby-gpu-narray#15 adds abs)",
+                  "%s works on a one-dimensional spectrum, got shape %s; abs works on any shape",
                   what, na_shape_text(text, ndim - 1, shape));
     return NULL;
   }
