@@ -24,42 +24,28 @@
  * be 2 stays float32 in both directions, because the class says which it is.
  */
 #include "narray_internal.h"
-#include "npy.h"
 
-/* The core's limit is the runtime's. */
-typedef char npy_max_dims_is_the_runtimes[NPY_MAX_DIMS == GPU_RT_MAX_DIMS ? 1 : -1];
-
-/* For each dtype of the .npy core: the class, and the dtype of its buffer. */
-static const struct {
-  const char *class_name;
-  long        dtype;
-} npy_classes[NPY_DTYPE_COUNT] = {
-  [NPY_FLOAT32]   = { "SFloat",   GPU_CORE_DTYPE_FLOAT32 },
-  [NPY_UINT8]     = { "UInt8",    GPU_CORE_DTYPE_UINT8   },
-  [NPY_UINT16]    = { "UInt16",   GPU_CORE_DTYPE_UINT16  },
-  [NPY_INT32]     = { "Int32",    GPU_CORE_DTYPE_INT32   },
-  [NPY_COMPLEX64] = { "SComplex", GPU_CORE_DTYPE_FLOAT32 },
+/* For each GPU_NA_NPY_* dtype: the Ruby class. */
+static const char *const npy_class_names[5] = {
+  [GPU_NA_NPY_FLOAT32]   = "SFloat",
+  [GPU_NA_NPY_UINT8]     = "UInt8",
+  [GPU_NA_NPY_UINT16]    = "UInt16",
+  [GPU_NA_NPY_INT32]     = "Int32",
+  [GPU_NA_NPY_COMPLEX64] = "SComplex",
 };
 
 static struct RClass *gpu_class(mrb_state *mrb, const char *name) {
   return mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), name);
 }
 
-/* Every error of the core is a GPU::NpyError: the file cannot be read or
- * written, it is not a .npy file, or it holds what this gem cannot. */
-static void raise_npy_error(mrb_state *mrb, const npy_error *error) {
-  mrb_raise(mrb, gpu_class(mrb, "NpyError"), error->message);
+/* Every error of the .npy core is a GPU::NpyError; runtime/shape errors from
+ * the core go through gpu_mrb_raise_last(). */
+static void raise_npy_last(mrb_state *mrb) {
+  if (gpu_na_npy_error_status() == GPU_NA_NPY_CORE_ERROR) {
+    gpu_mrb_raise_last(mrb);
+  }
+  mrb_raise(mrb, gpu_class(mrb, "NpyError"), gpu_na_npy_error_message());
 }
-
-/* The file that load_npy has open, as an object that the GC frees: whatever
- * raises between npy_open() and npy_close() (no memory for the array, a lost
- * device, a failed batch), the file is closed when the object is collected. */
-static void npy_reader_free(mrb_state *mrb, void *reader) {
-  (void)mrb;
-  npy_close((npy_reader *)reader);
-}
-
-static const struct mrb_data_type npy_reader_type = { "GPU::NArray .npy reader", npy_reader_free };
 
 /* a.save_npy(path) -> a
  *
@@ -70,35 +56,7 @@ static mrb_value narray_save_npy(mrb_state *mrb, mrb_value self) {
   const char *path;
   mrb_get_args(mrb, "z", &path);
   gpu_rt_buffer *buf = gpu_rt_buffer_get(mrb, self);
-  uint32_t shape[GPU_RT_MAX_DIMS], ndim = gpu_rt_buffer_ndim(mrb, buf);
-  gpu_rt_buffer_shape(mrb, buf, shape);
-
-  npy_header header = { 0 };
-  if (mrb_obj_is_kind_of(mrb, self, gpu_class(mrb, "SComplex"))) {
-    if (ndim < 2 || shape[ndim - 1] != 2) {
-      mrb_raise(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
-                "a GPU::SComplex buffer has a last dimension of 2");
-    }
-    header.dtype = NPY_COMPLEX64;
-    ndim--;
-  } else {
-    switch (gpu_rt_buffer_dtype(mrb, buf)) {
-      case GPU_RT_DTYPE_UINT8:  header.dtype = NPY_UINT8;   break;
-      case GPU_RT_DTYPE_UINT16: header.dtype = NPY_UINT16;  break;
-      case GPU_RT_DTYPE_INT32:  header.dtype = NPY_INT32;   break;
-      default:                  header.dtype = NPY_FLOAT32; break;
-    }
-  }
-  header.ndim = ndim;
-  for (uint32_t d = 0; d < ndim; d++) header.shape[d] = shape[d];
-
-  /* The core raises nothing, so the mapping is always given back. An array
-   * without elements has nothing to map. */
-  npy_error error;
-  const void *data = gpu_rt_buffer_size(mrb, buf) > 0 ? gpu_rt_buffer_map(mrb, buf) : NULL;
-  npy_status st = npy_save(path, &header, data, &error);
-  if (data) gpu_rt_buffer_unmap(mrb, buf);
-  if (st != NPY_OK) raise_npy_error(mrb, &error);
+  if (gpu_na_save_npy(buf, path) != 0) raise_npy_last(mrb);
   return self;
 }
 
@@ -111,59 +69,40 @@ static mrb_value narray_save_npy(mrb_state *mrb, mrb_value self) {
 static mrb_value narray_s_load_npy(mrb_state *mrb, mrb_value self) {
   const char *path;
   mrb_get_args(mrb, "z", &path);
-
-  /* Made first, so that nothing can raise between opening the file and
-   * handing it to the GC. It stays alive in the arena until this returns. */
-  struct RData *guard = mrb_data_object_alloc(mrb, mrb->object_class, NULL, &npy_reader_type);
-  npy_reader *reader;
-  npy_header header;
-  npy_error error;
-  if (npy_open(path, &reader, &header, &error) != NPY_OK) raise_npy_error(mrb, &error);
-  guard->data = reader;
-
-  struct RClass *file_class = gpu_class(mrb, npy_classes[header.dtype].class_name);
   struct RClass *klass = mrb_class_ptr(self);
-  if (klass == gpu_class(mrb, "NArray")) {
-    klass = file_class;
-  } else {
-    struct RClass *c = klass;
-    while (c && c != file_class) c = c->super;
-    if (!c) {
-      /* `cast` converts between the real dtypes only. */
+  struct RClass *narray = gpu_class(mrb, "NArray");
+  long expected = -1;
+  if (klass != narray) {
+    expected = 5;
+    for (long d = 0; d < 5; d++) {
+      struct RClass *dc = gpu_class(mrb, npy_class_names[d]);
+      struct RClass *c = klass;
+      while (c && c != dc) c = c->super;
+      if (c) { expected = d; break; }
+    }
+  }
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer *buf = gpu_na_load_npy(path, expected);
+  if (!buf) {
+    if (gpu_na_npy_error_status() == GPU_NA_NPY_DTYPE_MISMATCH) {
+      long fd = gpu_na_npy_file_dtype();
+      struct RClass *file_class = gpu_class(mrb, npy_class_names[fd]);
       struct RClass *scomplex = gpu_class(mrb, "SComplex");
       if (klass == scomplex || file_class == scomplex) {
         mrb_raisef(mrb, E_TYPE_ERROR,
           "%C.load_npy: %s holds %s ('%s'), which is a %C. Use GPU::NArray.load_npy",
-          klass, path, npy_dtype_name(header.dtype), npy_dtype_descr(header.dtype), file_class);
+          klass, path, gpu_na_npy_dtype_name(fd), gpu_na_npy_dtype_descr(fd), file_class);
       }
       mrb_raisef(mrb, E_TYPE_ERROR,
         "%C.load_npy: %s holds %s ('%s'), which is a %C. "
         "Use GPU::NArray.load_npy, and %C.cast to convert",
-        klass, path, npy_dtype_name(header.dtype), npy_dtype_descr(header.dtype),
+        klass, path, gpu_na_npy_dtype_name(fd), gpu_na_npy_dtype_descr(fd),
         file_class, klass);
     }
+    raise_npy_last(mrb);
   }
-
-  /* A complex64 array of shape S is a complex array of shape S: the core
-   * adds the part dimension (re, im) and the tag. */
-  int64_t shape[NPY_MAX_DIMS];
-  for (uint32_t d = 0; d < header.ndim; d++) shape[d] = header.shape[d];
-  gpu_mrb_collect_for(mrb);
-  gpu_core_buffer *buf = header.dtype == NPY_COMPLEX64
-    ? gpu_na_create_complex((long)header.ndim, shape)
-    : gpu_na_create(npy_classes[header.dtype].dtype, (long)header.ndim, shape);
-  if (!buf) gpu_mrb_raise_last(mrb);
-  mrb_value result = gpu_rt_buffer_wrap(mrb, klass, buf);   /* the GC owns it from here */
-  npy_status st = NPY_OK;
-  if (npy_data_size(&header) > 0) {
-    void *data = gpu_rt_buffer_map(mrb, buf);
-    st = npy_read(reader, data, &error);   /* the core raises nothing */
-    gpu_rt_buffer_unmap(mrb, buf);
-  }
-  guard->data = NULL;
-  npy_close(reader);
-  if (st != NPY_OK) raise_npy_error(mrb, &error);
-  return result;
+  if (klass == narray) klass = gpu_class(mrb, npy_class_names[gpu_na_npy_file_dtype()]);
+  return gpu_rt_buffer_wrap(mrb, klass, buf);
 }
 
 void narray_npy_init(mrb_state *mrb, struct RClass *gpu, struct RClass *narray) {

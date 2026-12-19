@@ -133,6 +133,7 @@ env:
     test/spinel/test/spectra_test.rb
     test/spinel/test/memory_test.rb
     test/spinel/test/big_integers_test.rb
+    test/spinel/test/npy_test.rb
 
   # Whether the tests run once more with GPU_CORE_GC_STRESS=1, which makes the
   # core collect before every creation of a buffer (docs/spinel.md, section

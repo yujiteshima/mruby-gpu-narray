@@ -63,9 +63,13 @@ extern "C" {
  *        gpu_na_rfftfreq, gpu_na_window
  *   0.5  slice assignment and frombuffer: gpu_na_slice_assign_int,
  *        gpu_na_slice_assign_float, gpu_na_slice_assign_buffer,
- *        gpu_na_frombuffer */
+ *        gpu_na_frombuffer
+ *   0.6  .npy file I/O: gpu_na_save_npy, gpu_na_load_npy,
+ *        gpu_na_npy_error_status, gpu_na_npy_error_message,
+ *        gpu_na_npy_file_dtype, gpu_na_npy_dtype_name,
+ *        gpu_na_npy_dtype_descr */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 5
+#define GPU_NA_API_VERSION_MINOR 6
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -424,6 +428,46 @@ enum {
   GPU_NA_WINDOW_BLACKMAN
 };
 gpu_core_buffer *gpu_na_window(long kind, int64_t m);
+
+/* ---- .npy files ----
+ *
+ * Plain-C wrappers around src/core/npy.h for both mruby and Spinel bindings.
+ * No npy_reader handle crosses the FFI boundary. */
+enum {
+  GPU_NA_NPY_FLOAT32 = 0,
+  GPU_NA_NPY_UINT8,
+  GPU_NA_NPY_UINT16,
+  GPU_NA_NPY_INT32,
+  GPU_NA_NPY_COMPLEX64
+};
+
+enum {
+  GPU_NA_NPY_OK = 0,
+  GPU_NA_NPY_ERROR = 1,          /* raise GPU::NpyError with gpu_na_npy_error_message() */
+  GPU_NA_NPY_CORE_ERROR = 2,     /* raise via gpu_core_last_error_*() */
+  GPU_NA_NPY_DTYPE_MISMATCH = 3  /* load_npy: file dtype != expected_dtype */
+};
+
+/* Last .npy operation's status, message (NUL-terminated), and file dtype
+ * (set on success and on GPU_NA_NPY_DTYPE_MISMATCH). */
+long        gpu_na_npy_error_status(void);
+const char *gpu_na_npy_error_message(void);
+long        gpu_na_npy_file_dtype(void);
+
+/* NumPy dtype name ("float32", ...) and descr ("<f4", ...) for a
+ * GPU_NA_NPY_* value, or "" if out of range. */
+const char *gpu_na_npy_dtype_name(long dtype);
+const char *gpu_na_npy_dtype_descr(long dtype);
+
+/* Write `buf` to `path` as a version 1.0 .npy file.
+ * Returns 0 on success, -1 on failure (check gpu_na_npy_error_status()). */
+long gpu_na_save_npy(gpu_core_buffer *buf, const char *path);
+
+/* Load a .npy file from `path` into a new buffer. Pass `expected_dtype` as -1
+ * to accept any supported dtype (GPU::NArray.load_npy), or a GPU_NA_NPY_*
+ * value to reject mismatches with GPU_NA_NPY_DTYPE_MISMATCH before allocating
+ * the buffer. Returns NULL on failure (check gpu_na_npy_error_status()). */
+gpu_core_buffer *gpu_na_load_npy(const char *path, long expected_dtype);
 
 #ifdef __cplusplus
 }

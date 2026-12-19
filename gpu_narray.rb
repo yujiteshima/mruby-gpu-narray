@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 5    # (0 << 16) | 5
+    ffi_const :GPU_NA_API_VERSION, 6    # (0 << 16) | 6
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -125,6 +125,30 @@ module GPU
     ffi_func :gpu_na_fftfreq,        [:int64, :double], :ptr
     ffi_func :gpu_na_rfftfreq,       [:int64, :double], :ptr
     ffi_func :gpu_na_window,         [:long, :int64], :ptr
+
+    # .npy files
+    ffi_const :GPU_NA_NPY_FLOAT32,        0
+    ffi_const :GPU_NA_NPY_UINT8,          1
+    ffi_const :GPU_NA_NPY_UINT16,         2
+    ffi_const :GPU_NA_NPY_INT32,          3
+    ffi_const :GPU_NA_NPY_COMPLEX64,      4
+    ffi_const :GPU_NA_NPY_OK,             0
+    ffi_const :GPU_NA_NPY_ERROR,          1
+    ffi_const :GPU_NA_NPY_CORE_ERROR,     2
+    ffi_const :GPU_NA_NPY_DTYPE_MISMATCH, 3
+    ffi_func :gpu_na_npy_error_status,  [], :long
+    ffi_func :gpu_na_npy_error_message, [], :str
+    ffi_func :gpu_na_npy_file_dtype,    [], :long
+    ffi_func :gpu_na_npy_dtype_name,    [:long], :str
+    ffi_func :gpu_na_npy_dtype_descr,   [:long], :str
+    ffi_func :gpu_na_save_npy,          [:ptr, :str], :long
+    ffi_func :gpu_na_load_npy,          [:str, :long], :ptr
+  end
+
+  # Raised for .npy file errors (I/O, damaged/truncated format, unsupported
+  # dtype/order/shape). Matches mrb_define_class_under(mrb, gpu, "NpyError",
+  # E_STANDARD_ERROR) in src/gpu_narray_npy.c.
+  class NpyError < StandardError
   end
 
   # The core checks that the runtime's core is the version of its copy of
@@ -455,6 +479,22 @@ module GPU
       NArray.fftshift(self, checked_handle, axes, true)
     end
 
+    # #save_npy(path): write this array as a version 1.0 .npy file and return
+    # self. The path is used as given (no ".npy" is appended).
+    def save_npy(path)
+      p = NArray.path_arg(path)
+      h = checked_handle
+      status = GPU::NANative.gpu_na_save_npy(h, p)
+      NArray.raise_npy_error if status != 0
+      self
+    end
+
+    # GPU::NArray.load_npy(path): read a .npy file into a new array of the
+    # file's dtype class; on a subclass, TypeError unless the file matches.
+    def self.load_npy(path)
+      NArray.load_npy_as(self, path)
+    end
+
     # --- What the methods above share. Class methods, so that an array has
     # --- no public instance methods that the binding for mruby does not give
     # --- it but #handle and #adopt, which the bindings of the other gems use.
@@ -523,6 +563,88 @@ module GPU
         d += 1
       end
       element
+    end
+
+    def self.path_arg(path)
+      raise TypeError, "#{NArray.value_name(path)} cannot be converted to String" unless path.is_a?(String)
+      i = 0
+      n = path.bytesize
+      while i < n
+        raise ArgumentError, "string contains null byte" if path.getbyte(i) == 0
+        i += 1
+      end
+      path
+    end
+
+    def self.raise_npy_error
+      if GPU::NANative.gpu_na_npy_error_status == GPU::NANative::GPU_NA_NPY_CORE_ERROR
+        GPU.raise_last
+      end
+      raise GPU::NpyError, GPU::NANative.gpu_na_npy_error_message
+    end
+
+    def self.npy_class(dtype)
+      if dtype == GPU::NANative::GPU_NA_NPY_FLOAT32
+        GPU::SFloat
+      elsif dtype == GPU::NANative::GPU_NA_NPY_UINT8
+        GPU::UInt8
+      elsif dtype == GPU::NANative::GPU_NA_NPY_UINT16
+        GPU::UInt16
+      elsif dtype == GPU::NANative::GPU_NA_NPY_INT32
+        GPU::Int32
+      elsif dtype == GPU::NANative::GPU_NA_NPY_COMPLEX64
+        GPU::SComplex
+      else
+        raise GPU::NpyError, "unknown .npy dtype #{dtype}"
+      end
+    end
+
+    def self.subclass_of?(klass, base)
+      c = klass
+      while !c.nil?
+        return true if c == base
+        c = c.superclass
+      end
+      false
+    end
+
+    def self.load_npy_as(klass, path)
+      p = NArray.path_arg(path)
+      expected = -1
+      unless klass == GPU::NArray
+        expected = 5
+        if NArray.subclass_of?(klass, GPU::SFloat)
+          expected = GPU::NANative::GPU_NA_NPY_FLOAT32
+        elsif NArray.subclass_of?(klass, GPU::UInt8)
+          expected = GPU::NANative::GPU_NA_NPY_UINT8
+        elsif NArray.subclass_of?(klass, GPU::UInt16)
+          expected = GPU::NANative::GPU_NA_NPY_UINT16
+        elsif NArray.subclass_of?(klass, GPU::Int32)
+          expected = GPU::NANative::GPU_NA_NPY_INT32
+        elsif NArray.subclass_of?(klass, GPU::SComplex)
+          expected = GPU::NANative::GPU_NA_NPY_COMPLEX64
+        end
+      end
+      handle = GPU::NANative.gpu_na_load_npy(p, expected)
+      if handle == nil
+        if GPU::NANative.gpu_na_npy_error_status == GPU::NANative::GPU_NA_NPY_DTYPE_MISMATCH
+          fd = GPU::NANative.gpu_na_npy_file_dtype
+          file_class = NArray.npy_class(fd)
+          name = GPU::NANative.gpu_na_npy_dtype_name(fd)
+          descr = GPU::NANative.gpu_na_npy_dtype_descr(fd)
+          if klass == GPU::SComplex || file_class == GPU::SComplex
+            raise TypeError,
+                  "#{klass}.load_npy: #{p} holds #{name} ('#{descr}'), which is a #{file_class}. " \
+                  "Use GPU::NArray.load_npy"
+          end
+          raise TypeError,
+                "#{klass}.load_npy: #{p} holds #{name} ('#{descr}'), which is a #{file_class}. " \
+                "Use GPU::NArray.load_npy, and #{klass}.cast to convert"
+        end
+        NArray.raise_npy_error
+      end
+      target = klass == GPU::NArray ? NArray.npy_class(GPU::NANative.gpu_na_npy_file_dtype) : klass
+      NArray.wrap(target, handle)
     end
 
     def self.from_buffer(klass, bytes, count, offset)

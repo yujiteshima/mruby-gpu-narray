@@ -1,0 +1,48 @@
+== error class
+StandardError
+== round-trip all dtypes (1D, 2D, 3D)
+f32 1d: same=true class=GPU::SFloat shape=[3] eq=true
+f32 2d: same=true class=GPU::SFloat shape=[2, 3] eq=true
+f32 3d: same=true class=GPU::SFloat shape=[2, 2, 2] eq=true
+u8 1d: same=true class=GPU::UInt8 shape=[4] eq=true
+u8 2d: same=true class=GPU::UInt8 shape=[2, 3] eq=true
+u8 3d: same=true class=GPU::UInt8 shape=[2, 2, 2] eq=true
+u16 1d: same=true class=GPU::UInt16 shape=[4] eq=true
+u16 2d: same=true class=GPU::UInt16 shape=[2, 3] eq=true
+u16 3d: same=true class=GPU::UInt16 shape=[2, 2, 2] eq=true
+i32 1d: same=true class=GPU::Int32 shape=[4] eq=true
+i32 2d: same=true class=GPU::Int32 shape=[2, 3] eq=true
+i32 3d: same=true class=GPU::Int32 shape=[2, 2, 2] eq=true
+c64 1d: same=true class=GPU::SComplex shape=[3] eq=true
+c64 2d: same=true class=GPU::SComplex shape=[2, 2] eq=true
+c64 3d: same=true class=GPU::SComplex shape=[2, 2, 2] eq=true
+f32 [3,2]: same=true class=GPU::SFloat shape=[3, 2] eq=true
+== empty arrays and pending GPU result
+empty i32: same=true class=GPU::Int32 shape=[0] eq=true
+empty c64: same=true class=GPU::SComplex shape=[0] eq=true
+[GPU::Int32, [2, 2], [[11, 22], [33, 44]]]
+== typed load_npy and subclasses
+[GPU::UInt8, [[10, 11, 12], [13, 14, 15]]]
+[Pixels, [2, 3], [[10, 11, 12], [13, 14, 15]]]
+[GPU::SComplex, [3]]
+[GPU::SFloat, [3]]
+[GPU::UInt16, [0, 20000, 40000, 60000]]
+[GPU::Int32, [[-3, -2, -1], [0, 1, 2]]]
+== dtype mismatches
+TypeError: GPU::SFloat.load_npy: _tmp_spinel_npy_test.npy holds uint8 ('|u1'), which is a GPU::UInt8. Use GPU::NArray.load_npy, and GPU::SFloat.cast to convert
+TypeError: GPU::SComplex.load_npy: _tmp_spinel_npy_test.npy holds uint8 ('|u1'), which is a GPU::UInt8. Use GPU::NArray.load_npy
+TypeError: CustomArray.load_npy: _tmp_spinel_npy_test.npy holds uint8 ('|u1'), which is a GPU::UInt8. Use GPU::NArray.load_npy, and CustomArray.cast to convert
+TypeError: GPU::SFloat.load_npy: _tmp_spinel_npy_test.npy holds complex64 ('<c8'), which is a GPU::SComplex. Use GPU::NArray.load_npy
+== GPU::NpyError cases
+GPU::NpyError: prefix=true part=true
+GPU::NpyError: prefix=true part=true
+GPU::NpyError: _tmp_spinel_npy_bad_magic.npy: not a .npy file: it does not start with the magic string \x93NUMPY
+GPU::NpyError: _tmp_spinel_npy_trunc_prefix.npy: the file ends inside its header (truncated?)
+144
+GPU::NpyError: _tmp_spinel_npy_trunc_data.npy: the file is truncated: its header describes 16 bytes of data, and it holds 11
+== argument validation
+TypeError: Integer cannot be converted to String
+TypeError: nil cannot be converted to String
+ArgumentError: string contains null byte
+ArgumentError: string contains null byte
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
