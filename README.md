@@ -242,7 +242,8 @@ np.save("mask.npy", mask.astype(np.float32))  # GPU::NArray.load_npy("mask.npy")
   `numpy.load` reads it.
 
 The reading and writing is `src/core/npy.c`, plain C that includes no mruby header;
-`src/gpu_narray_npy.c` binds it to mruby.
+`src/core/gpu_narray_npy_core.c` wraps it for both `src/gpu_narray_npy.c` (mruby) and
+`gpu_narray.rb` (Spinel).
 
 ### Integer arithmetic
 
@@ -678,7 +679,7 @@ What each form has:
 | The dtype classes, `GPU::SComplex`, and the methods of [Status](#status--what-works-today) | Yes | Yes: the same results, errors and messages, but for the differences named below |
 | `GPU.init`, `GPU.fftfreq` | Yes | Yes |
 | Integers past 64 bits, such as `2**64` | Yes, with mruby-bigint (the default gembox) | Yes, but no Range can end at one: Spinel refuses to build it. And once a program passes one to a method, Spinel may find no method of that name, in any class, for a call with an Integer that fits: a bug of Spinel ([test/spinel](test/spinel/README.md#rules-for-the-programs)) |
-| `#save_npy`, `GPU::NArray.load_npy`, `GPU::NpyError` | Yes | Not yet |
+| `#save_npy`, `GPU::NArray.load_npy`, `GPU::NpyError` | Yes | Yes |
 | Arrays of the buffers that another gem's core makes | The runtime's C API, `gpu_rt_buffer_wrap` | `GPU::NArray.wrap(klass, handle)`, `#handle`, and the core's functions in `GPU::NANative` |
 
 In mruby, `new` is a method of `GPU::NArray` written in C: it makes the array and never
@@ -721,7 +722,7 @@ and the GC must not free a buffer that the call is using.
 [`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each
 with the output it must print. CI runs them on lavapipe, x86-64 and arm64, with Spinel
 built at a pinned commit (`SPINEL_COMMIT`), and once more with the runtime's stress
-switch, `GPU_CORE_GC_STRESS=1`. Seven of the eight use only what both forms have, and run
+switch, `GPU_CORE_GC_STRESS=1`. Eight of the nine use only what both forms have, and run
 under mruby too, with and without the switch, where they must print the same bytes.
 
 ## How it works

@@ -13,6 +13,7 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 | `spectra_test.rb` | `GPU::SComplex`, `rfft`, `fft2`, `ifft2`, `real`, `magnitude`, `power_spectrum`, `fftfreq` | Yes |
 | `memory_test.rb` | 2,000 rounds of temporaries with a collection every 64 arrays, chains of temporaries through the transforms, every result checked | Yes |
 | `big_integers_test.rb` | Integers past 64 bits: they wrap around, are a float32 in an `SFloat`, and are out of range as a scalar, an extent and an index | Yes |
+| `npy_test.rb` | `.npy` round-trip save/load for all four real dtypes and `GPU::SComplex` (1D/2D/3D), empty arrays, subclasses, `GPU::NpyError`, and argument validation | Yes |
 | `binding_test.rb` | What only the binding for Spinel has: `GPU::NANative`, `GPU::NArray.wrap`, `#handle`, the finalizer that `#adopt` sets, and `#adopt` refusing an array that has a buffer | No |
 
 This directory is a spin application, because `spin test` runs the programs
@@ -38,7 +39,7 @@ Then, from this directory:
 ```sh
 export PATH=$HOME/spinel/bin:$PATH
 export XDG_CACHE_HOME=$PWD/.cache    # spin's caches, kept apart from other checkouts
-spin test                            # 8/8 passed
+spin test                            # 9/9 passed
 ```
 
 On macOS with Homebrew's Vulkan loader, add
@@ -66,7 +67,7 @@ core then also collects before every creation of a buffer, so a binding that
 leaves an array in use unreachable fails at once:
 
 ```sh
-GPU_CORE_GC_STRESS=1 spin test    # 8/8 passed
+GPU_CORE_GC_STRESS=1 spin test    # 9/9 passed
 ```
 
 Every program prints the same with it, and none skips itself.
@@ -80,7 +81,7 @@ CI builds it, with the default gembox (`big_integers_test.rb` needs
 mruby-bigint):
 
 ```sh
-for t in arrays_test arithmetic_test slicing_test errors_test spectra_test memory_test big_integers_test; do
+for t in arrays_test arithmetic_test slicing_test errors_test spectra_test memory_test big_integers_test npy_test; do
   <mruby build>/bin/mruby test/spinel/test/$t.rb | diff test/spinel/test/$t.rb.expected -
 done
 ```

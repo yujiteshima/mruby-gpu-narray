@@ -7,6 +7,7 @@
  *   gpu_narray_fft.c         the transforms, real, imag, magnitude, fftfreq
  *   gpu_narray_reduce.c      reductions along an axis, argmax, argmin,
  *                            unravel_index
+ *   gpu_narray_npy_core.c    .npy save/load wrappers around npy.c
  *   gpu_narray_pipelines.c   the built-in pipelines and the element-wise ones
  */
 #ifndef GPU_NARRAY_CORE_INTERNAL_H
