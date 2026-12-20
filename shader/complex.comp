@@ -63,9 +63,10 @@ const uint OP_DIV  = 3u;
 const uint OP_CONJ = 5u;   // a complex; b is not read
 const uint OP_ABS  = 6u;   // a complex; b is not read; one word out
 
-const uint B_NONE   = 0u;  // conj, abs
-const uint B_SCALAR = 1u;  // b is the real number pc.scalar
-const uint B_ARRAY  = 2u;  // b is the buffer
+const uint B_NONE    = 0u;  // conj, abs
+const uint B_SCALAR  = 1u;  // a (op) real number pc.scalar
+const uint B_ARRAY   = 2u;  // a (op) b
+const uint B_LSCALAR = 3u;  // real number pc.scalar (op) a
 
 // Fixed per pipeline, with the constant_ids of elementwise.comp. The values
 // here are only what the module holds before src/core/gpu_narray_pipelines.c
@@ -155,11 +156,11 @@ uvec2 complex_add(uvec2 wx, uvec2 wy) {
     vec2 x = to_float(wx), y = to_float(wy);
     precise float re = OP == OP_ADD ? x.x + y.x : x.x - y.x;
     uint im;
-    if (BKIND == B_SCALAR || BDTYPE != DT_C64) {
-        im = (OP == OP_ADD && wx.y == SIGN) ? 0u : wx.y;
-    } else if (ADTYPE != DT_C64) {
+    if (BKIND == B_LSCALAR || (BKIND == B_ARRAY && ADTYPE != DT_C64)) {
         if (OP == OP_ADD) im = wy.y == SIGN ? 0u : wy.y;
         else              im = (wy.y & MAGNITUDE) == 0u ? 0u : wy.y ^ SIGN;
+    } else if (BKIND == B_SCALAR || BDTYPE != DT_C64) {
+        im = (OP == OP_ADD && wx.y == SIGN) ? 0u : wx.y;
     } else {
         precise float v = OP == OP_ADD ? x.y + y.y : x.y - y.y;
         im = floatBitsToUint(v);
@@ -225,15 +226,22 @@ void main() {
     if (OP == OP_CONJ) {
         z = uvec2(x.x, x.y ^ SIGN);
     } else {
-        uvec2 y;
-        if (BKIND == B_SCALAR) y = uvec2(pc.scalar, 0u);
-        else                   y = load_b(BDTYPE, ib);
-        if (OP == OP_MUL) {
-            z = complex_mul(x, y);
-        } else if (OP == OP_DIV) {
-            z = complex_div(x, y);
+        uvec2 lhs = x;
+        uvec2 rhs;
+        if (BKIND == B_LSCALAR) {
+            lhs = uvec2(pc.scalar, 0u);
+            rhs = x;
+        } else if (BKIND == B_SCALAR) {
+            rhs = uvec2(pc.scalar, 0u);
         } else {
-            z = complex_add(x, y);
+            rhs = load_b(BDTYPE, ib);
+        }
+        if (OP == OP_MUL) {
+            z = complex_mul(lhs, rhs);
+        } else if (OP == OP_DIV) {
+            z = complex_div(lhs, rhs);
+        } else {
+            z = complex_add(lhs, rhs);
         }
     }
     c[2u * i] = z.x;

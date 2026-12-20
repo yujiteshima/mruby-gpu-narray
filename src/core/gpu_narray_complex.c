@@ -130,6 +130,27 @@ gpu_core_buffer *na_complex_scalar(long op, gpu_core_buffer *a, uint32_t scalar,
   return c;
 }
 
+gpu_core_buffer *na_complex_lscalar(long op, uint32_t scalar, gpu_core_buffer *a,
+                                    const char *label) {
+  uint32_t shape[GPU_CORE_MAX_DIMS], n;
+  const uint32_t ndim = operand_shape(a, 1, shape);
+  gpu_core_buffer *c = create_complex(ndim, shape);
+  if (!c) return NULL;
+  if (na_len(c, &n) != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  ElementwisePush push;
+  memset(&push, 0, sizeof(push));
+  push.scalar = scalar;
+  if (complex_dispatch((uint32_t)op, ELEMENTWISE_DTYPE_COMPLEX, 0, ELEMENTWISE_B_LSCALAR, 0, n / 2,
+                       a, NULL, c, &push, label) != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  return c;
+}
+
 /* conj or abs of a complex array: a complex array or a float32 array of its
  * shape. */
 static gpu_core_buffer *complex_unary(gpu_core_buffer *a, uint32_t op, const char *what) {
@@ -139,8 +160,9 @@ static gpu_core_buffer *complex_unary(gpu_core_buffer *a, uint32_t op, const cha
   }
   uint32_t shape[GPU_CORE_MAX_DIMS], n;
   const uint32_t ndim = operand_shape(a, 1, shape);
-  gpu_core_buffer *c = op == ELEMENTWISE_OP_ABS ? na_create(GPU_CORE_DTYPE_FLOAT32, ndim, shape)
-                                                : create_complex(ndim, shape);
+  gpu_core_buffer *c = op == ELEMENTWISE_OP_COMPLEX_ABS
+    ? na_create(GPU_CORE_DTYPE_FLOAT32, ndim, shape)
+    : create_complex(ndim, shape);
   if (!c) return NULL;
   if (na_len(a, &n) != 0) {
     gpu_core_buffer_release(c);
@@ -161,5 +183,6 @@ gpu_core_buffer *gpu_na_conj(gpu_core_buffer *a) {
 }
 
 gpu_core_buffer *gpu_na_abs(gpu_core_buffer *a) {
-  return complex_unary(a, ELEMENTWISE_OP_ABS, "abs");
+  if (!gpu_na_is_complex(a)) return na_real_abs(a);
+  return complex_unary(a, ELEMENTWISE_OP_COMPLEX_ABS, "abs");
 }

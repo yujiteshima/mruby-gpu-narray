@@ -554,16 +554,46 @@ static mrb_value binop(mrb_state *mrb, mrb_value self, long op, const char *sym)
     return binop_scalar(mrb, self, o, op);
   }
   mrb_raisef(mrb, E_TYPE_ERROR,
-    "GPU::NArray#%s expects an NArray or a Numeric on the right "
-    "(write `narray %s scalar`, not `scalar %s narray`); got %s",
-    sym, sym, sym, mrb_obj_classname(mrb, o));
+    "GPU::NArray#%s expects a GPU::NArray or a Numeric, got %s",
+    sym, mrb_obj_classname(mrb, o));
   return mrb_nil_value(); /* unreachable */
+}
+
+static mrb_value rbinop_scalar(mrb_state *mrb, mrb_value self, long op, const char *sym) {
+  mrb_value scalar;
+  mrb_get_args(mrb, "o", &scalar);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  if (!mrb_integer_p(scalar) && !mrb_float_p(scalar) && !big_integer_p(mrb, scalar)) {
+    mrb_raisef(mrb, E_TYPE_ERROR,
+      "GPU::NArray#%s expects a GPU::NArray or a Numeric, got %s",
+      sym, mrb_obj_classname(mrb, scalar));
+  }
+  long adt = gpu_core_buffer_dtype(a);
+  gpu_core_buffer *c;
+  struct RClass *klass;
+  if (adt != GPU_CORE_DTYPE_FLOAT32 && !mrb_float_p(scalar)) {
+    if (big_integer_p(mrb, scalar)) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %v does not fit in 32 bits", scalar);
+    }
+    klass = mrb_obj_class(mrb, self);
+    gpu_mrb_collect_for(mrb);
+    c = gpu_na_rbinop_int(op, (int64_t)mrb_integer(scalar), a);
+  } else {
+    klass = adt == GPU_CORE_DTYPE_FLOAT32 ? mrb_obj_class(mrb, self)
+                                          : dtype_class(mrb, GPU_CORE_DTYPE_FLOAT32);
+    double f = number_to_double(mrb, scalar);
+    gpu_mrb_collect_for(mrb);
+    c = gpu_na_rbinop_float(op, f, a);
+  }
+  return wrap(mrb, klass, c);
 }
 
 static mrb_value narray_add(mrb_state *mrb, mrb_value self) { return binop(mrb, self, GPU_NA_ADD, "+"); }
 static mrb_value narray_sub(mrb_state *mrb, mrb_value self) { return binop(mrb, self, GPU_NA_SUB, "-"); }
 static mrb_value narray_mul(mrb_state *mrb, mrb_value self) { return binop(mrb, self, GPU_NA_MUL, "*"); }
 static mrb_value narray_div(mrb_state *mrb, mrb_value self) { return binop(mrb, self, GPU_NA_DIV, "/"); }
+static mrb_value narray_rsub(mrb_state *mrb, mrb_value self) { return rbinop_scalar(mrb, self, GPU_NA_SUB, "-"); }
+static mrb_value narray_rdiv(mrb_state *mrb, mrb_value self) { return rbinop_scalar(mrb, self, GPU_NA_DIV, "/"); }
 
 /* #-@ -> negation, as a * -1. On the unsigned dtypes it wraps around, like
  * every integer operation: -GPU::UInt8[1] is [255]. */
@@ -571,6 +601,185 @@ static mrb_value narray_neg(mrb_state *mrb, mrb_value self) {
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
   gpu_mrb_collect_for(mrb);
   return wrap(mrb, mrb_obj_class(mrb, self), gpu_na_neg(a));
+}
+
+/* Element-wise math on real arrays -> GPU::SFloat */
+static mrb_value math_op(mrb_state *mrb, mrb_value self, long op) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  struct RClass *sfloat = dtype_class(mrb, GPU_CORE_DTYPE_FLOAT32);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, sfloat, gpu_na_math(op, a));
+}
+
+static mrb_value narray_sin(mrb_state *mrb, mrb_value self)  { return math_op(mrb, self, GPU_NA_MATH_SIN); }
+static mrb_value narray_cos(mrb_state *mrb, mrb_value self)  { return math_op(mrb, self, GPU_NA_MATH_COS); }
+static mrb_value narray_sqrt(mrb_state *mrb, mrb_value self) { return math_op(mrb, self, GPU_NA_MATH_SQRT); }
+static mrb_value narray_exp(mrb_state *mrb, mrb_value self)  { return math_op(mrb, self, GPU_NA_MATH_EXP); }
+static mrb_value narray_log(mrb_state *mrb, mrb_value self)  { return math_op(mrb, self, GPU_NA_MATH_LOG); }
+
+static mrb_value narray_abs(mrb_state *mrb, mrb_value self) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  struct RClass *klass = gpu_na_is_complex(a) ? dtype_class(mrb, GPU_CORE_DTYPE_FLOAT32)
+                                              : mrb_obj_class(mrb, self);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, klass, gpu_na_abs(a));
+}
+
+/* Element-wise comparisons -> GPU::UInt8 (0 or 1). */
+static mrb_value cmp_op(mrb_state *mrb, mrb_value self, long op, const char *sym) {
+  mrb_value o;
+  mrb_get_args(mrb, "o", &o);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  struct RClass *u8 = dtype_class(mrb, GPU_CORE_DTYPE_UINT8);
+  if (gpu_rt_buffer_check(mrb, o)) {
+    gpu_rt_buffer *b = gpu_rt_buffer_get(mrb, o);
+    gpu_mrb_collect_for(mrb);
+    return wrap(mrb, u8, gpu_na_cmp(op, a, b));
+  }
+  if (mrb_integer_p(o) || mrb_float_p(o) || big_integer_p(mrb, o)) {
+    long adt = gpu_core_buffer_dtype(a);
+    gpu_core_buffer *c;
+    if (adt != GPU_CORE_DTYPE_FLOAT32 && !mrb_float_p(o)) {
+      if (big_integer_p(mrb, o)) {
+        mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %v does not fit in 32 bits", o);
+      }
+      gpu_mrb_collect_for(mrb);
+      c = gpu_na_cmp_int(op, a, (int64_t)mrb_integer(o));
+    } else {
+      double f = number_to_double(mrb, o);
+      gpu_mrb_collect_for(mrb);
+      c = gpu_na_cmp_float(op, a, f);
+    }
+    return wrap(mrb, u8, c);
+  }
+  mrb_raisef(mrb, E_TYPE_ERROR,
+    "GPU::NArray#%s expects a GPU::NArray or a Numeric, got %s",
+    sym, mrb_obj_classname(mrb, o));
+  return mrb_nil_value();
+}
+
+static mrb_value narray_eq(mrb_state *mrb, mrb_value self) { return cmp_op(mrb, self, GPU_NA_CMP_EQ, "eq"); }
+static mrb_value narray_ne(mrb_state *mrb, mrb_value self) { return cmp_op(mrb, self, GPU_NA_CMP_NE, "ne"); }
+static mrb_value narray_lt(mrb_state *mrb, mrb_value self) { return cmp_op(mrb, self, GPU_NA_CMP_LT, "<"); }
+static mrb_value narray_le(mrb_state *mrb, mrb_value self) { return cmp_op(mrb, self, GPU_NA_CMP_LE, "<="); }
+static mrb_value narray_gt(mrb_state *mrb, mrb_value self) { return cmp_op(mrb, self, GPU_NA_CMP_GT, ">"); }
+static mrb_value narray_ge(mrb_state *mrb, mrb_value self) { return cmp_op(mrb, self, GPU_NA_CMP_GE, ">="); }
+
+static mrb_bool is_numeric_val(mrb_state *mrb, mrb_value v) {
+  return mrb_integer_p(v) || mrb_float_p(v) || big_integer_p(mrb, v);
+}
+
+/* GPU.where(cond, a, b) -> element-wise selection with 3-way broadcasting. */
+static mrb_value gpu_s_where(mrb_state *mrb, mrb_value self) {
+  mrb_value cond_v, a_v, b_v;
+  mrb_get_args(mrb, "ooo", &cond_v, &a_v, &b_v);
+  (void)self;
+
+  if (!gpu_rt_buffer_check(mrb, cond_v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU.where expects a GPU::NArray condition, got %s",
+               mrb_obj_classname(mrb, cond_v));
+  }
+  gpu_rt_buffer *cond = gpu_rt_buffer_get(mrb, cond_v);
+  mrb_bool a_is_buf = gpu_rt_buffer_check(mrb, a_v);
+  mrb_bool b_is_buf = gpu_rt_buffer_check(mrb, b_v);
+  if (!a_is_buf && !is_numeric_val(mrb, a_v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU.where expects a GPU::NArray or a Numeric, got %s",
+               mrb_obj_classname(mrb, a_v));
+  }
+  if (!b_is_buf && !is_numeric_val(mrb, b_v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU.where expects a GPU::NArray or a Numeric, got %s",
+               mrb_obj_classname(mrb, b_v));
+  }
+
+  gpu_rt_buffer *a_buf = a_is_buf ? gpu_rt_buffer_get(mrb, a_v) : NULL;
+  gpu_rt_buffer *b_buf = b_is_buf ? gpu_rt_buffer_get(mrb, b_v) : NULL;
+
+  mrb_bool out_float = (a_buf && gpu_core_buffer_dtype(a_buf) == GPU_CORE_DTYPE_FLOAT32) ||
+                       (b_buf && gpu_core_buffer_dtype(b_buf) == GPU_CORE_DTYPE_FLOAT32) ||
+                       (!a_buf && mrb_float_p(a_v)) || (!b_buf && mrb_float_p(b_v));
+
+  long a_is_f = 0, b_is_f = 0;
+  int64_t a_i = 0, b_i = 0;
+  double a_f = 0.0, b_f = 0.0;
+  if (!a_buf) {
+    if (mrb_float_p(a_v) || (out_float && big_integer_p(mrb, a_v))) {
+      a_is_f = 1; a_f = number_to_double(mrb, a_v);
+    } else if (big_integer_p(mrb, a_v)) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %v does not fit in 32 bits", a_v);
+    } else {
+      a_i = (int64_t)mrb_integer(a_v);
+    }
+  }
+  if (!b_buf) {
+    if (mrb_float_p(b_v) || (out_float && big_integer_p(mrb, b_v))) {
+      b_is_f = 1; b_f = number_to_double(mrb, b_v);
+    } else if (big_integer_p(mrb, b_v)) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "integer scalar %v does not fit in 32 bits", b_v);
+    } else {
+      b_i = (int64_t)mrb_integer(b_v);
+    }
+  }
+
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer *out;
+  if (a_buf && b_buf)      out = gpu_na_where_bb(cond, a_buf, b_buf);
+  else if (a_buf)          out = gpu_na_where_bs(cond, a_buf, b_is_f, b_i, b_f);
+  else if (b_buf)          out = gpu_na_where_sb(cond, a_is_f, a_i, a_f, b_buf);
+  else                     out = gpu_na_where_ss(cond, a_is_f, a_i, a_f, b_is_f, b_i, b_f);
+  if (!out) gpu_mrb_raise_last(mrb);
+
+  const long odt = gpu_core_buffer_dtype(out);
+  struct RClass *klass;
+  if (a_buf && gpu_core_buffer_dtype(a_buf) == odt) klass = mrb_obj_class(mrb, a_v);
+  else if (b_buf && gpu_core_buffer_dtype(b_buf) == odt) klass = mrb_obj_class(mrb, b_v);
+  else klass = dtype_class(mrb, odt);
+  return gpu_rt_buffer_wrap(mrb, klass, out);
+}
+
+/* Bridge Integer and Float operators in mruby to GPU::NArray#coerce.
+ * mruby's VM fast-paths Integer/Float op Integer/Float directly in OP_ADD..
+ * OP_GE, so these wrappers only run when the right-hand side is not a plain
+ * Integer/Float, and forward anything other than GPU::NArray straight to the
+ * original built-in method. */
+static mrb_value num_coerce_dispatch(mrb_state *mrb, mrb_value self,
+                                     const char *op_name, const char *orig_name) {
+  mrb_value o;
+  mrb_get_args(mrb, "o", &o);
+  if (mrb_obj_is_kind_of(mrb, o, gpu_class(mrb, "NArray"))) {
+    mrb_value pair = mrb_funcall_argv(mrb, o, mrb_intern_lit(mrb, "coerce"), 1, &self);
+    if (!mrb_array_p(pair) || RARRAY_LEN(pair) != 2) {
+      mrb_raise(mrb, E_TYPE_ERROR, "coerce must return [x, y]");
+    }
+    mrb_value rhs = RARRAY_PTR(pair)[1];
+    return mrb_funcall_argv(mrb, RARRAY_PTR(pair)[0], mrb_intern_cstr(mrb, op_name), 1, &rhs);
+  }
+  return mrb_funcall_argv(mrb, self, mrb_intern_cstr(mrb, orig_name), 1, &o);
+}
+
+static mrb_value num_c_add(mrb_state *mrb, mrb_value self) { return num_coerce_dispatch(mrb, self, "+", "__gpu_na_orig_add"); }
+static mrb_value num_c_sub(mrb_state *mrb, mrb_value self) { return num_coerce_dispatch(mrb, self, "-", "__gpu_na_orig_sub"); }
+static mrb_value num_c_mul(mrb_state *mrb, mrb_value self) { return num_coerce_dispatch(mrb, self, "*", "__gpu_na_orig_mul"); }
+static mrb_value num_c_div(mrb_state *mrb, mrb_value self) { return num_coerce_dispatch(mrb, self, "/", "__gpu_na_orig_div"); }
+static mrb_value num_c_lt(mrb_state *mrb, mrb_value self)  { return num_coerce_dispatch(mrb, self, "<", "__gpu_na_orig_lt"); }
+static mrb_value num_c_le(mrb_state *mrb, mrb_value self)  { return num_coerce_dispatch(mrb, self, "<=", "__gpu_na_orig_le"); }
+static mrb_value num_c_gt(mrb_state *mrb, mrb_value self)  { return num_coerce_dispatch(mrb, self, ">", "__gpu_na_orig_gt"); }
+static mrb_value num_c_ge(mrb_state *mrb, mrb_value self)  { return num_coerce_dispatch(mrb, self, ">=", "__gpu_na_orig_ge"); }
+
+static void install_numeric_coerce(mrb_state *mrb, struct RClass *klass) {
+  static const struct { const char *op, *orig; mrb_func_t fn; } ops[] = {
+    { "+",  "__gpu_na_orig_add", num_c_add },
+    { "-",  "__gpu_na_orig_sub", num_c_sub },
+    { "*",  "__gpu_na_orig_mul", num_c_mul },
+    { "/",  "__gpu_na_orig_div", num_c_div },
+    { "<",  "__gpu_na_orig_lt",  num_c_lt  },
+    { "<=", "__gpu_na_orig_le",  num_c_le  },
+    { ">",  "__gpu_na_orig_gt",  num_c_gt  },
+    { ">=", "__gpu_na_orig_ge",  num_c_ge  },
+  };
+  for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+    mrb_alias_method(mrb, klass, mrb_intern_cstr(mrb, ops[i].orig), mrb_intern_cstr(mrb, ops[i].op));
+    mrb_define_method(mrb, klass, ops[i].op, ops[i].fn, MRB_ARGS_REQ(1));
+  }
 }
 
 /* =========================================================================
@@ -1170,7 +1379,25 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "-",       narray_sub,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "*",       narray_mul,     MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "/",       narray_div,     MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "__rsub__", narray_rsub,   MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "__rdiv__", narray_rdiv,   MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "-@",      narray_neg,     MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "sin",     narray_sin,     MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "cos",     narray_cos,     MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "sqrt",    narray_sqrt,    MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "exp",     narray_exp,     MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "log",     narray_log,     MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "abs",     narray_abs,     MRB_ARGS_NONE());
+  mrb_define_method(mrb, narray, "eq",      narray_eq,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "ne",      narray_ne,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "lt",      narray_lt,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "le",      narray_le,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "gt",      narray_gt,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "ge",      narray_ge,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "<",       narray_lt,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "<=",      narray_le,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, ">",       narray_gt,      MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, ">=",      narray_ge,      MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, "sum",     narray_sum,     MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "mean",    narray_mean,    MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "max",     narray_max,     MRB_ARGS_KEY(1, 0));
@@ -1208,6 +1435,7 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, gpu, "hamming",  gpu_s_hamming,  MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "blackman", gpu_s_blackman, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "unravel_index", gpu_s_unravel_index, MRB_ARGS_REQ(2));
+  mrb_define_module_function(mrb, gpu, "where", gpu_s_where, MRB_ARGS_REQ(3));
 
   /* Complex float32: a float32 buffer whose last dimension is the two parts
    * (re, im). The Ruby side (mrblib) adjusts the inherited shape, size and
@@ -1229,6 +1457,13 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
 
   /* .npy files: gpu_narray_npy.c. */
   narray_npy_init(mrb, gpu, narray);
+
+  /* Allow left-hand scalar operations (2.0 * a, 1 + a, 1.0 - a, 1.0 / a,
+   * 1 < a) via GPU::NArray#coerce. */
+  install_numeric_coerce(mrb, mrb->integer_class);
+#ifndef MRB_NO_FLOAT
+  install_numeric_coerce(mrb, mrb->float_class);
+#endif
 }
 
 /* mruby runs gem finals in reverse dependency order, so this runs before

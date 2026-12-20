@@ -43,10 +43,10 @@ GPU::ShapeError: GPU::SComplex.cast expects every element as [re, im], nested li
 GPU::ShapeError: GPU::SComplex.cast expects every element as [re, im], nested like #to_a
 TypeError: an element must be an Integer or a Float, got String
 == operators
-TypeError: GPU::NArray#+ expects an NArray or a Numeric on the right (write `narray + scalar`, not `scalar + narray`); got String
-TypeError: GPU::NArray#- expects an NArray or a Numeric on the right (write `narray - scalar`, not `scalar - narray`); got Array
-TypeError: GPU::NArray#* expects an NArray or a Numeric on the right (write `narray * scalar`, not `scalar * narray`); got NilClass
-TypeError: GPU::NArray#/ expects an NArray or a Numeric on the right (write `narray / scalar`, not `scalar / narray`); got Symbol
+TypeError: GPU::NArray#+ expects a GPU::NArray or a Numeric, got String
+TypeError: GPU::NArray#- expects a GPU::NArray or a Numeric, got Array
+TypeError: GPU::NArray#* expects a GPU::NArray or a Numeric, got NilClass
+TypeError: GPU::NArray#/ expects a GPU::NArray or a Numeric, got Symbol
 GPU::ShapeError: shapes [2, 3] and [3, 2] do not broadcast (add)
 GPU::ShapeError: shapes [2, 3] and [4] do not broadcast (mul)
 RangeError: integer scalar 4294967296 does not fit in 32 bits
@@ -99,7 +99,7 @@ TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
 TypeError: expected a GPU buffer (GPU::NArray), got GPU::SFloat
 TypeError: expected a GPU buffer (GPU::NArray), got GPU::SComplex
 TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
-TypeError: GPU::NArray#+ expects an NArray or a Numeric on the right (write `narray + scalar`, not `scalar + narray`); got GPU::Int32
+TypeError: GPU::NArray#+ expects a GPU::NArray or a Numeric, got GPU::Int32
 TypeError: cast expects an Array or a GPU::NArray, got GPU::Int32
 TypeError: expected a GPU buffer (GPU::NArray), got GPU::Int32
 TypeError: nil cannot be converted to Integer
@@ -150,3 +150,21 @@ ArgumentError: frombuffer: offset (3) exceeds buffer size (2)
 ArgumentError: frombuffer: buffer size (3) must be a multiple of element size (4)
 ArgumentError: frombuffer: buffer size (4) must be a multiple of element size (8)
 ArgumentError: frombuffer: buffer is smaller than requested size (6 bytes needed, 4 available)
+== math, comparisons, where, and coerce
+NoMethodError: GPU::SComplex#sin is not defined for complex arrays; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#cos is not defined for complex arrays; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#sqrt is not defined for complex arrays; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#exp is not defined for complex arrays; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#log is not defined for complex arrays; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#< is not defined for complex arrays; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#eq is not defined for complex arrays; use #real, #imag or #abs
+TypeError: GPU::NArray#< expects a GPU::NArray or a Numeric, got String
+TypeError: eq works on real arrays
+GPU::ShapeError: shapes [2, 3] and [3, 2] do not broadcast (lt)
+TypeError: GPU.where expects a GPU::NArray condition, got String
+TypeError: GPU.where expects a GPU::NArray or a Numeric, got String
+TypeError: GPU.where expects a GPU::NArray or a Numeric, got NilClass
+TypeError: GPU.where works on real arrays; use #real and #imag for GPU::SComplex
+GPU::ShapeError: shapes [2] and [3] do not broadcast (where)
+TypeError: String can't be coerced into GPU::Int32
+RangeError: integer scalar 1099511627776 does not fit in 32 bits

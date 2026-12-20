@@ -1,0 +1,141 @@
+#version 450
+
+// Element-wise comparisons of real arrays (or a real array and a scalar),
+// with NumPy broadcasting, writing packed uint8 (0 or 1), 4 elements per
+// 32-bit word.
+//
+// Uses the same 6 specialization constants (ElementwiseVariant) and 64-byte
+// push-constant block (ElementwisePush) as elementwise.comp. When either
+// operand is float32 (DT_F32), both operands are compared as IEEE-754 float32
+// with explicit NaN bit tests (so NaN != x is 1 and every other comparison
+// with NaN is 0 on every Vulkan driver). Otherwise both operands are compared
+// as exact 32-bit signed integers.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { uint a[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { uint c[]; };
+
+const uint DT_F32 = 0u;
+const uint DT_U8  = 1u;
+const uint DT_U16 = 2u;
+const uint DT_I32 = 3u;
+
+const uint CMP_EQ = 0u;
+const uint CMP_NE = 1u;
+const uint CMP_LT = 2u;
+const uint CMP_LE = 3u;
+const uint CMP_GT = 4u;
+const uint CMP_GE = 5u;
+
+const uint B_SCALAR = 1u;
+const uint B_ARRAY  = 2u;
+
+layout(constant_id = 0) const uint OP     = CMP_EQ;
+layout(constant_id = 1) const uint ADTYPE = DT_F32;
+layout(constant_id = 2) const uint BDTYPE = DT_F32;
+layout(constant_id = 3) const uint BKIND  = B_ARRAY;
+layout(constant_id = 4) const uint RANK   = 4u;
+layout(constant_id = 5) const uint POW2   = 0u;
+
+layout(push_constant) uniform PushConstants {
+    uint  n;        // output elements
+    uint  scalar;   // B_SCALAR: float32 bits when BDTYPE == DT_F32, else int32 bits
+    uint  aoff;     // unused: 0
+    uint  pad;
+    uvec4 oshape;
+    uvec4 astr;
+    uvec4 bstr;
+} pc;
+
+#define LOAD_INT(NAME, BUF)                                                           \
+int NAME(uint dt, uint i) {                                                           \
+    if (dt == DT_U8)  return int((BUF[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu);          \
+    if (dt == DT_U16) return int((BUF[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu);       \
+    return int(BUF[i]);                                                               \
+}
+LOAD_INT(load_a_int, a)
+LOAD_INT(load_b_int, b)
+
+#define LOAD_FWORD(NAME, BUF)                                                         \
+uint NAME(uint dt, uint i) {                                                          \
+    if (dt == DT_F32) return BUF[i];                                                  \
+    if (dt == DT_U8)  return floatBitsToUint(float((BUF[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu));    \
+    if (dt == DT_U16) return floatBitsToUint(float((BUF[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu)); \
+    return floatBitsToUint(float(int(BUF[i])));                                       \
+}
+LOAD_FWORD(load_a_fword, a)
+LOAD_FWORD(load_b_fword, b)
+
+#define PEEL(D)                                                                 \
+    {                                                                           \
+        uint q, e;                                                              \
+        if (POW2 != 0u) {                                                       \
+            q = r >> uint(findMSB(pc.oshape.D));                                \
+            e = r & (pc.oshape.D - 1u);                                         \
+        } else {                                                                \
+            q = r / pc.oshape.D;                                                \
+            e = r - q * pc.oshape.D;                                            \
+        }                                                                       \
+        ia += e * pc.astr.D;                                                    \
+        ib += e * pc.bstr.D;                                                    \
+        r = q;                                                                  \
+    }
+
+uint element(uint i) {
+    uint ia = i;
+    uint ib = i;
+    if (RANK != 0u) {
+        uint r = i;
+        ia = 0u;
+        ib = 0u;
+        if (RANK >= 2u) PEEL(w)
+        if (RANK >= 3u) PEEL(z)
+        if (RANK >= 4u) PEEL(y)
+        ia += r * pc.astr[(4u - RANK) & 3u];
+        ib += r * pc.bstr[(4u - RANK) & 3u];
+    }
+
+    if (ADTYPE == DT_F32 || BDTYPE == DT_F32) {
+        uint wa = load_a_fword(ADTYPE, ia);
+        uint wb = (BKIND == B_SCALAR) ? pc.scalar : load_b_fword(BDTYPE, ib);
+        bool nan_a = (wa & 0x7fffffffu) > 0x7f800000u;
+        bool nan_b = (wb & 0x7fffffffu) > 0x7f800000u;
+        if (nan_a || nan_b) return OP == CMP_NE ? 1u : 0u;
+        float x = uintBitsToFloat(wa);
+        float y = uintBitsToFloat(wb);
+        bool res;
+        if (OP == CMP_EQ)      res = (x == y);
+        else if (OP == CMP_NE) res = (x != y);
+        else if (OP == CMP_LT) res = (x < y);
+        else if (OP == CMP_LE) res = (x <= y);
+        else if (OP == CMP_GT) res = (x > y);
+        else                   res = (x >= y);
+        return res ? 1u : 0u;
+    } else {
+        int x = load_a_int(ADTYPE, ia);
+        int y = (BKIND == B_SCALAR) ? int(pc.scalar) : load_b_int(BDTYPE, ib);
+        bool res;
+        if (OP == CMP_EQ)      res = (x == y);
+        else if (OP == CMP_NE) res = (x != y);
+        else if (OP == CMP_LT) res = (x < y);
+        else if (OP == CMP_LE) res = (x <= y);
+        else if (OP == CMP_GT) res = (x > y);
+        else                   res = (x >= y);
+        return res ? 1u : 0u;
+    }
+}
+
+void main() {
+    uint w = gl_GlobalInvocationID.x;
+    uint first = w * 4u;
+    if (first >= pc.n) return;
+
+    uint word = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = first + k;
+        if (i < pc.n) word |= (element(i) & 0xffu) << (k * 8u);
+    }
+    c[w] = word;
+}

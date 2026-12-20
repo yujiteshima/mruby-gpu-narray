@@ -58,10 +58,17 @@ const uint OP_SUB  = 1u;
 const uint OP_MUL  = 2u;
 const uint OP_DIV  = 3u;
 const uint OP_COPY = 4u;   // c = a, converted to the output dtype; b is not read
+const uint OP_ABS  = 5u;   // c = |a|; b is not read
+const uint OP_SIN  = 6u;   // c = sin(a)  (OUT_F32 only)
+const uint OP_COS  = 7u;   // c = cos(a)  (OUT_F32 only)
+const uint OP_SQRT = 8u;   // c = sqrt(a) (OUT_F32 only)
+const uint OP_EXP  = 9u;   // c = exp(a)  (OUT_F32 only)
+const uint OP_LOG  = 10u;  // c = log(a)  (OUT_F32 only)
 
-const uint B_NONE   = 0u;  // OP_COPY
-const uint B_SCALAR = 1u;  // b is pc.scalar
-const uint B_ARRAY  = 2u;  // b is the buffer
+const uint B_NONE    = 0u;  // OP_COPY and unary math
+const uint B_SCALAR  = 1u;  // a (op) pc.scalar
+const uint B_ARRAY   = 2u;  // a (op) b
+const uint B_LSCALAR = 3u;  // pc.scalar (op) a
 
 // Fixed per pipeline. The constant_id numbers are the indices of
 // ElementwiseVariant's fields (src/core/gpu_narray_core_internal.h). The
@@ -202,13 +209,65 @@ T element(uint i) {
 
     T x = load_a(ADTYPE, ia);
     if (OP == OP_COPY) return x;
-    T y;
-    if (BKIND == B_SCALAR) y = from_word(pc.scalar);
-    else                   y = load_b(BDTYPE, ib);
-    if (OP == OP_ADD) return x + y;
-    if (OP == OP_SUB) return x - y;
-    if (OP == OP_MUL) return x * y;
-    return divide(x, y);
+#ifdef OUT_F32
+    if (OP == OP_ABS) {
+        return uintBitsToFloat(floatBitsToUint(x) & 0x7fffffffu);
+    }
+    if (OP == OP_SIN) {
+        uint w = floatBitsToUint(x);
+        if ((w & 0x7fffffffu) >= 0x7f800000u) return uintBitsToFloat(0x7fc00000u);
+        return sin(x);
+    }
+    if (OP == OP_COS) {
+        uint w = floatBitsToUint(x);
+        if ((w & 0x7fffffffu) >= 0x7f800000u) return uintBitsToFloat(0x7fc00000u);
+        return cos(x);
+    }
+    if (OP == OP_SQRT) {
+        uint w = floatBitsToUint(x);
+        uint m = w & 0x7fffffffu;
+        if (m > 0x7f800000u) return uintBitsToFloat(0x7fc00000u);
+        if (m == 0u) return x;
+        if ((w & 0x80000000u) != 0u) return uintBitsToFloat(0x7fc00000u);
+        if (w == 0x7f800000u) return x;
+        return sqrt(x);
+    }
+    if (OP == OP_EXP) {
+        uint w = floatBitsToUint(x);
+        uint m = w & 0x7fffffffu;
+        if (m > 0x7f800000u) return uintBitsToFloat(0x7fc00000u);
+        if (x >= 88.72283935546875) return uintBitsToFloat(0x7f800000u);
+        if (x <= -104.0) return 0.0;
+        return exp(x);
+    }
+    if (OP == OP_LOG) {
+        uint w = floatBitsToUint(x);
+        uint m = w & 0x7fffffffu;
+        if (m > 0x7f800000u) return uintBitsToFloat(0x7fc00000u);
+        if (m == 0u) return uintBitsToFloat(0xff800000u);
+        if ((w & 0x80000000u) != 0u) return uintBitsToFloat(0x7fc00000u);
+        if (w == 0x7f800000u) return x;
+        return log(x);
+    }
+#elif defined(OUT_I32)
+    if (OP == OP_ABS) return x < 0 ? int(0u - uint(x)) : x;
+#else
+    if (OP == OP_ABS) return x;
+#endif
+    T lhs = x;
+    T rhs;
+    if (BKIND == B_LSCALAR) {
+        lhs = from_word(pc.scalar);
+        rhs = x;
+    } else if (BKIND == B_SCALAR) {
+        rhs = from_word(pc.scalar);
+    } else {
+        rhs = load_b(BDTYPE, ib);
+    }
+    if (OP == OP_ADD) return lhs + rhs;
+    if (OP == OP_SUB) return lhs - rhs;
+    if (OP == OP_MUL) return lhs * rhs;
+    return divide(lhs, rhs);
 }
 
 void main() {

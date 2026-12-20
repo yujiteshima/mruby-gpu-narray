@@ -22,6 +22,8 @@
 #include "shader/elementwise_i32_spv.h"
 #include "shader/complex_spv.h"
 #include "shader/reduce_spv.h"
+#include "shader/compare_spv.h"
+#include "shader/where_spv.h"
 #include "shader/sum_spv.h"
 #include "shader/sum_int_spv.h"
 #include "shader/fft_bitrev_spv.h"
@@ -61,6 +63,8 @@ static const struct {
   [PIPE_ELEMENTWISE_I32] = { 3, 64 },
   [PIPE_COMPLEX]         = { 3, 64 },   /* ElementwisePush as well */
   [PIPE_REDUCE]          = { 2, 32 },   /* ReducePush */
+  [PIPE_COMPARE]         = { 3, 64 },   /* ElementwisePush */
+  [PIPE_WHERE]           = { 4, 80 },   /* WherePush */
   [PIPE_SUM]             = { 2, 8 },    /* { uint n, dtype; } */
   [PIPE_SUM_INT]         = { 2, 8 },
   [PIPE_FFT_BITREV]      = { 2, 16 },   /* FftBitrevPush (gpu_narray_fft.c) */
@@ -86,6 +90,8 @@ static const struct {
   [PIPE_ELEMENTWISE_I32] = { "elementwise_i32", narray_elementwise_i32_spv, sizeof(narray_elementwise_i32_spv) },
   [PIPE_COMPLEX]         = { "complex",         narray_complex_spv,         sizeof(narray_complex_spv) },
   [PIPE_REDUCE]          = { "reduce",          narray_reduce_spv,          sizeof(narray_reduce_spv) },
+  [PIPE_COMPARE]         = { "compare",         narray_compare_spv,         sizeof(narray_compare_spv) },
+  [PIPE_WHERE]           = { "where",           narray_where_spv,           sizeof(narray_where_spv) },
   [PIPE_SUM]             = { "sum",             narray_sum_spv,             sizeof(narray_sum_spv) },
   [PIPE_SUM_INT]         = { "sum_int",         narray_sum_int_spv,         sizeof(narray_sum_int_spv) },
   [PIPE_FFT_BITREV]      = { "fft_bitrev",      narray_fft_bitrev_spv,      sizeof(narray_fft_bitrev_spv) },
@@ -259,9 +265,12 @@ static SpecResult spirv_set_spec_constant(uint32_t *words, size_t count,
  * "reduce(op 4, in 0, stage 2, split 0, axis 1, pow2 0)", for error
  * messages. */
 static void variant_name(const ElementwiseVariant *v, char *buf, size_t size) {
-  const int reduce = v->out == ELEMENTWISE_OUT_REDUCE;
-  snprintf(buf, size, reduce ? "%s(op %u, in %u, stage %u, split %u, axis %u, pow2 %u)"
-                             : "%s(op %u, a %u, b %u, bkind %u, rank %u, pow2 %u)",
+  const char *fmt = v->out == ELEMENTWISE_OUT_REDUCE
+    ? "%s(op %u, in %u, stage %u, split %u, axis %u, pow2 %u)"
+    : v->out == ELEMENTWISE_OUT_WHERE
+    ? "%s(c %u, a %u, b %u, out %u, rank %u, pow2 %u)"
+    : "%s(op %u, a %u, b %u, bkind %u, rank %u, pow2 %u)";
+  snprintf(buf, size, fmt,
            pipe_shaders[PIPE_ELEMENTWISE_F32 + v->out].name,
            (unsigned)v->spec[0], (unsigned)v->spec[1], (unsigned)v->spec[2],
            (unsigned)v->spec[3], (unsigned)v->spec[4], (unsigned)v->spec[5]);

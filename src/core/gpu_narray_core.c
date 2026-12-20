@@ -652,8 +652,405 @@ gpu_core_buffer *gpu_na_binop_float(long op, gpu_core_buffer *a, double value) {
   return float_op(op, a, float_bits(value), op_label[op]);
 }
 
+/* c = scalar (op) a on elementwise.comp (BKIND = B_LSCALAR). */
+static gpu_core_buffer *lscalar_dispatch(long op, uint32_t scalar, gpu_core_buffer *a, long out,
+                                         const char *label) {
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  const uint32_t ndim = na_shape(a, shape);
+  gpu_core_buffer *c = na_create(out, ndim, shape);
+  if (!c) return NULL;
+  if (gpu_na_is_complex(a)) set_complex(c);
+  ElementwisePush push;
+  memset(&push, 0, sizeof(push));
+  push.scalar = scalar;
+  if (elementwise_dispatch((uint32_t)op, ELEMENTWISE_B_LSCALAR, 0, a, NULL, c, &push, label) != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  return c;
+}
+
+static gpu_core_buffer *rfloat_op(long op, uint32_t bits, gpu_core_buffer *a, const char *label) {
+  if (gpu_na_is_complex(a)) return na_complex_lscalar(op, bits, a, label);
+  return lscalar_dispatch(op, bits, a, GPU_CORE_DTYPE_FLOAT32, label);
+}
+
+gpu_core_buffer *gpu_na_rbinop_int(long op, int64_t value, gpu_core_buffer *a) {
+  if (check_op(op) != 0 || check_dtype(a) != 0) return NULL;
+  if (op == GPU_NA_ADD || op == GPU_NA_MUL) return gpu_na_binop_int(op, a, value);
+  const long adt = gpu_core_buffer_dtype(a);
+  if (adt == GPU_CORE_DTYPE_FLOAT32) return rfloat_op(op, float_bits((double)value), a, op_label[op]);
+  if (value < INT32_MIN || value > INT32_MAX) {
+    gpu_core_fail(GPU_CORE_RANGE, "integer scalar %lld does not fit in 32 bits", (long long)value);
+    return NULL;
+  }
+  return lscalar_dispatch(op, (uint32_t)(int32_t)value, a, adt, op_label[op]);
+}
+
+gpu_core_buffer *gpu_na_rbinop_float(long op, double value, gpu_core_buffer *a) {
+  if (check_op(op) != 0 || check_dtype(a) != 0) return NULL;
+  if (op == GPU_NA_ADD || op == GPU_NA_MUL) return gpu_na_binop_float(op, a, value);
+  return rfloat_op(op, float_bits(value), a, op_label[op]);
+}
+
 gpu_core_buffer *gpu_na_neg(gpu_core_buffer *a) {
   return int_op(GPU_NA_MUL, a, -1, "neg");
+}
+
+/* =========================================================================
+ * Element-wise math: sin, cos, sqrt, exp, log, and real abs
+ * ========================================================================= */
+
+static const char *const math_label[] = { "sin", "cos", "sqrt", "exp", "log" };
+
+gpu_core_buffer *gpu_na_math(long op, gpu_core_buffer *a) {
+  if (op < GPU_NA_MATH_SIN || op > GPU_NA_MATH_LOG) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "mruby-gpu-narray: unknown math operation %ld", op);
+    return NULL;
+  }
+  const char *label = math_label[op];
+  if (gpu_na_is_complex(a)) {
+    gpu_core_fail(GPU_CORE_TYPE, "%s works on real arrays", label);
+    return NULL;
+  }
+  if (check_dtype(a) != 0) return NULL;
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  const uint32_t ndim = na_shape(a, shape);
+  gpu_core_buffer *c = na_create(GPU_CORE_DTYPE_FLOAT32, ndim, shape);
+  if (!c) return NULL;
+  ElementwisePush push;
+  memset(&push, 0, sizeof(push));
+  const uint32_t ew_op = (uint32_t)(ELEMENTWISE_OP_SIN + op);
+  if (elementwise_dispatch(ew_op, ELEMENTWISE_B_NONE, 0, a, NULL, c, &push, label) != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  return c;
+}
+
+gpu_core_buffer *na_real_abs(gpu_core_buffer *a) {
+  if (check_dtype(a) != 0) return NULL;
+  const long dt = gpu_core_buffer_dtype(a);
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  const uint32_t ndim = na_shape(a, shape);
+  /* Unsigned dtypes are non-negative, so abs is a copy (reusing OP_COPY). */
+  if (dt == GPU_CORE_DTYPE_UINT8 || dt == GPU_CORE_DTYPE_UINT16) {
+    return na_copy(a, dt, ndim, shape, 0, NULL, "abs");
+  }
+  gpu_core_buffer *c = na_create(dt, ndim, shape);
+  if (!c) return NULL;
+  ElementwisePush push;
+  memset(&push, 0, sizeof(push));
+  if (elementwise_dispatch(ELEMENTWISE_OP_ABS, ELEMENTWISE_B_NONE, 0, a, NULL, c, &push, "abs") != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  return c;
+}
+
+/* =========================================================================
+ * Element-wise comparisons -> GPU::UInt8 (0 or 1)
+ * ========================================================================= */
+
+static const char *const cmp_label[] = { "eq", "ne", "lt", "le", "gt", "ge" };
+
+static long check_cmp(long op) {
+  if (op < GPU_NA_CMP_EQ || op > GPU_NA_CMP_GE) {
+    gpu_core_fail(GPU_CORE_ARGUMENT, "mruby-gpu-narray: unknown comparison %ld", op);
+    return -1;
+  }
+  return 0;
+}
+
+static long compare_dispatch(uint32_t op, uint32_t adtype, uint32_t bdtype, uint32_t bkind,
+                             uint32_t rank, gpu_core_buffer *a, gpu_core_buffer *b,
+                             gpu_core_buffer *c, ElementwisePush *push, const char *label) {
+  ElementwiseVariant variant = {
+    .spec = { op, adtype, bdtype, bkind, rank, rank > 1 },
+    .out = ELEMENTWISE_OUT_COMPARE,
+  };
+  for (uint32_t d = 5 - rank; rank > 1 && d < 4; d++) {
+    if ((push->oshape[d] & (push->oshape[d] - 1)) != 0) variant.spec[5] = 0;
+  }
+  if (na_len(c, &push->n) != 0) return -1;
+  const uint32_t words = push->n / 4 + (push->n % 4 ? 1 : 0);
+  gpu_core_buffer *bufs[3] = {a, b ? b : a, c};
+  return na_dispatch_elementwise(&variant, label, bufs, push, sizeof(*push),
+                                 words / 256 + (words % 256 ? 1 : 0));
+}
+
+gpu_core_buffer *gpu_na_cmp(long op, gpu_core_buffer *a, gpu_core_buffer *b) {
+  if (check_cmp(op) != 0 || check_dtype(a) != 0 || check_dtype(b) != 0) return NULL;
+  const char *label = cmp_label[op];
+  if (gpu_na_is_complex(a) || gpu_na_is_complex(b)) {
+    gpu_core_fail(GPU_CORE_TYPE, "%s works on real arrays", label);
+    return NULL;
+  }
+  uint32_t as[GPU_CORE_MAX_DIMS], bs[GPU_CORE_MAX_DIMS], os[GPU_CORE_MAX_DIMS];
+  const uint32_t an = na_shape(a, as), bn = na_shape(b, bs);
+  const uint32_t on = an > bn ? an : bn;
+  for (uint32_t k = 1; k <= on; k++) {
+    uint32_t ea = k <= an ? as[an - k] : 1;
+    uint32_t eb = k <= bn ? bs[bn - k] : 1;
+    if (ea != eb && ea != 1 && eb != 1) {
+      na_fail_broadcast(an, as, bn, bs, label);
+      return NULL;
+    }
+    os[on - k] = ea == 1 ? eb : ea;
+  }
+  gpu_core_buffer *c = na_create(GPU_CORE_DTYPE_UINT8, on, os);
+  if (!c) return NULL;
+  ElementwisePush push;
+  memset(&push, 0, sizeof(push));
+  uint32_t rank = 0, na, nb, nc;
+  if (na_len(a, &na) != 0 || na_len(b, &nb) != 0 || na_len(c, &nc) != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  if (nc == 0) return c;
+  if (na != nc || nb != nc) {
+    uint32_t astr[GPU_CORE_MAX_DIMS], bstr[GPU_CORE_MAX_DIMS];
+    na_broadcast_strides(on, an, as, astr);
+    na_broadcast_strides(on, bn, bs, bstr);
+    rank = na_push_index(&push, on, os, astr, bstr);
+  }
+  if (compare_dispatch((uint32_t)op, (uint32_t)gpu_core_buffer_dtype(a),
+                       (uint32_t)gpu_core_buffer_dtype(b), ELEMENTWISE_B_ARRAY,
+                       rank, a, b, c, &push, label) != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  return c;
+}
+
+static gpu_core_buffer *cmp_scalar(long op, gpu_core_buffer *a, uint32_t bdtype, uint32_t scalar) {
+  const char *label = cmp_label[op];
+  uint32_t shape[GPU_CORE_MAX_DIMS];
+  const uint32_t ndim = na_shape(a, shape);
+  gpu_core_buffer *c = na_create(GPU_CORE_DTYPE_UINT8, ndim, shape);
+  if (!c) return NULL;
+  ElementwisePush push;
+  memset(&push, 0, sizeof(push));
+  push.scalar = scalar;
+  if (compare_dispatch((uint32_t)op, (uint32_t)gpu_core_buffer_dtype(a), bdtype,
+                       ELEMENTWISE_B_SCALAR, 0, a, NULL, c, &push, label) != 0) {
+    gpu_core_buffer_release(c);
+    return NULL;
+  }
+  return c;
+}
+
+gpu_core_buffer *gpu_na_cmp_int(long op, gpu_core_buffer *a, int64_t value) {
+  if (check_cmp(op) != 0 || check_dtype(a) != 0) return NULL;
+  if (gpu_na_is_complex(a)) {
+    gpu_core_fail(GPU_CORE_TYPE, "%s works on real arrays", cmp_label[op]);
+    return NULL;
+  }
+  const long adt = gpu_core_buffer_dtype(a);
+  if (adt == GPU_CORE_DTYPE_FLOAT32) {
+    return cmp_scalar(op, a, GPU_CORE_DTYPE_FLOAT32, float_bits((double)value));
+  }
+  if (value < INT32_MIN || value > INT32_MAX) {
+    gpu_core_fail(GPU_CORE_RANGE, "integer scalar %lld does not fit in 32 bits", (long long)value);
+    return NULL;
+  }
+  return cmp_scalar(op, a, GPU_CORE_DTYPE_INT32, (uint32_t)(int32_t)value);
+}
+
+gpu_core_buffer *gpu_na_cmp_float(long op, gpu_core_buffer *a, double value) {
+  if (check_cmp(op) != 0 || check_dtype(a) != 0) return NULL;
+  if (gpu_na_is_complex(a)) {
+    gpu_core_fail(GPU_CORE_TYPE, "%s works on real arrays", cmp_label[op]);
+    return NULL;
+  }
+  return cmp_scalar(op, a, GPU_CORE_DTYPE_FLOAT32, float_bits(value));
+}
+
+/* =========================================================================
+ * Selection: GPU.where(cond, a, b)
+ * ========================================================================= */
+
+static uint32_t push_index3(WherePush *push, uint32_t ndim, const uint32_t *shape,
+                            const uint32_t *cstr, const uint32_t *astr, const uint32_t *bstr) {
+  uint32_t os[GPU_CORE_MAX_DIMS], cs[GPU_CORE_MAX_DIMS], as[GPU_CORE_MAX_DIMS], bs[GPU_CORE_MAX_DIMS];
+  uint32_t rank = 0;
+  for (uint32_t d = 0; d < ndim; d++) {
+    uint32_t sc = cstr[d], sa = astr[d], sb = bstr[d];
+    if (shape[d] == 1) continue;
+    if (rank > 0 && cs[rank - 1] == sc * shape[d] &&
+        as[rank - 1] == sa * shape[d] && bs[rank - 1] == sb * shape[d]) {
+      os[rank - 1] *= shape[d];
+      cs[rank - 1] = sc;
+      as[rank - 1] = sa;
+      bs[rank - 1] = sb;
+    } else {
+      os[rank] = shape[d]; cs[rank] = sc; as[rank] = sa; bs[rank] = sb;
+      rank++;
+    }
+  }
+  for (uint32_t d = 0; d < 4; d++) {
+    push->oshape[d] = 1;
+    push->cstr[d] = push->astr[d] = push->bstr[d] = 0;
+  }
+  for (uint32_t d = 0; d < rank; d++) {
+    push->oshape[4 - rank + d] = os[d];
+    push->cstr[4 - rank + d] = cs[d];
+    push->astr[4 - rank + d] = as[d];
+    push->bstr[4 - rank + d] = bs[d];
+  }
+  return rank ? rank : 1;
+}
+
+static long broadcast_pair(uint32_t an, const uint32_t *as, uint32_t bn, const uint32_t *bs,
+                           uint32_t *on_out, uint32_t os[GPU_CORE_MAX_DIMS], const char *label) {
+  const uint32_t on = an > bn ? an : bn;
+  for (uint32_t k = 1; k <= on; k++) {
+    uint32_t ea = k <= an ? as[an - k] : 1;
+    uint32_t eb = k <= bn ? bs[bn - k] : 1;
+    if (ea != eb && ea != 1 && eb != 1) return na_fail_broadcast(an, as, bn, bs, label);
+    os[on - k] = ea == 1 ? eb : ea;
+  }
+  *on_out = on;
+  return 0;
+}
+
+static gpu_core_buffer *where_impl(gpu_core_buffer *cond,
+                                   gpu_core_buffer *a, long a_is_float, int64_t a_int, double a_float,
+                                   gpu_core_buffer *b, long b_is_float, int64_t b_int, double b_float) {
+  if (check_dtype(cond) != 0) return NULL;
+  if (a && check_dtype(a) != 0) return NULL;
+  if (b && check_dtype(b) != 0) return NULL;
+  if (gpu_na_is_complex(cond) || (a && gpu_na_is_complex(a)) || (b && gpu_na_is_complex(b))) {
+    gpu_core_fail(GPU_CORE_TYPE, "GPU.where works on real arrays; use #real and #imag for GPU::SComplex");
+    return NULL;
+  }
+
+  uint32_t cs[GPU_CORE_MAX_DIMS], as[GPU_CORE_MAX_DIMS], bs[GPU_CORE_MAX_DIMS];
+  uint32_t ts[GPU_CORE_MAX_DIMS], os[GPU_CORE_MAX_DIMS];
+  const uint32_t cn = na_shape(cond, cs);
+  uint32_t an = 0, bn = 0, tn = cn, on = cn;
+  memcpy(ts, cs, sizeof(ts));
+  if (a) {
+    an = na_shape(a, as);
+    if (broadcast_pair(cn, cs, an, as, &tn, ts, "where") != 0) return NULL;
+  }
+  memcpy(os, ts, sizeof(os));
+  on = tn;
+  if (b) {
+    bn = na_shape(b, bs);
+    if (broadcast_pair(tn, ts, bn, bs, &on, os, "where") != 0) return NULL;
+  }
+
+  /* Promote output dtype from a and b. */
+  long out_dt;
+  if (a && b) {
+    out_dt = promote(gpu_core_buffer_dtype(a), gpu_core_buffer_dtype(b));
+  } else if (a) {
+    out_dt = b_is_float ? GPU_CORE_DTYPE_FLOAT32 : gpu_core_buffer_dtype(a);
+  } else if (b) {
+    out_dt = a_is_float ? GPU_CORE_DTYPE_FLOAT32 : gpu_core_buffer_dtype(b);
+  } else {
+    out_dt = (a_is_float || b_is_float) ? GPU_CORE_DTYPE_FLOAT32 : GPU_CORE_DTYPE_INT32;
+  }
+
+  /* Encode scalar operands according to out_dt. */
+  uint32_t ascalar = 0, bscalar = 0;
+  if (!a) {
+    if (out_dt == GPU_CORE_DTYPE_FLOAT32) {
+      ascalar = float_bits(a_is_float ? a_float : (double)a_int);
+    } else {
+      if (a_int < INT32_MIN || a_int > INT32_MAX) {
+        gpu_core_fail(GPU_CORE_RANGE, "integer scalar %lld does not fit in 32 bits", (long long)a_int);
+        return NULL;
+      }
+      ascalar = (uint32_t)(int32_t)a_int;
+    }
+  }
+  if (!b) {
+    if (out_dt == GPU_CORE_DTYPE_FLOAT32) {
+      bscalar = float_bits(b_is_float ? b_float : (double)b_int);
+    } else {
+      if (b_int < INT32_MIN || b_int > INT32_MAX) {
+        gpu_core_fail(GPU_CORE_RANGE, "integer scalar %lld does not fit in 32 bits", (long long)b_int);
+        return NULL;
+      }
+      bscalar = (uint32_t)(int32_t)b_int;
+    }
+  }
+
+  gpu_core_buffer *out = na_create(out_dt, on, os);
+  if (!out) return NULL;
+
+  uint32_t nc = 0, ncond = 0, na = 0, nb = 0;
+  if (na_len(out, &nc) != 0 || na_len(cond, &ncond) != 0 ||
+      (a && na_len(a, &na) != 0) || (b && na_len(b, &nb) != 0)) {
+    gpu_core_buffer_release(out);
+    return NULL;
+  }
+  if (nc == 0) return out;
+
+  WherePush push;
+  memset(&push, 0, sizeof(push));
+  push.n = nc;
+  push.ascalar = ascalar;
+  push.bscalar = bscalar;
+
+  uint32_t rank = 0;
+  if (ncond != nc || (a && na != nc) || (b && nb != nc)) {
+    uint32_t cstr[GPU_CORE_MAX_DIMS], astr[GPU_CORE_MAX_DIMS], bstr[GPU_CORE_MAX_DIMS];
+    na_broadcast_strides(on, cn, cs, cstr);
+    if (a) na_broadcast_strides(on, an, as, astr);
+    else memset(astr, 0, sizeof(astr));
+    if (b) na_broadcast_strides(on, bn, bs, bstr);
+    else memset(bstr, 0, sizeof(bstr));
+    rank = push_index3(&push, on, os, cstr, astr, bstr);
+  }
+
+  ElementwiseVariant variant = {
+    .spec = {
+      (uint32_t)gpu_core_buffer_dtype(cond),
+      a ? (uint32_t)gpu_core_buffer_dtype(a) : (uint32_t)WHERE_SCALAR,
+      b ? (uint32_t)gpu_core_buffer_dtype(b) : (uint32_t)WHERE_SCALAR,
+      (uint32_t)out_dt,
+      rank,
+      rank > 1
+    },
+    .out = ELEMENTWISE_OUT_WHERE,
+  };
+  for (uint32_t d = 5 - rank; rank > 1 && d < 4; d++) {
+    if ((push.oshape[d] & (push.oshape[d] - 1)) != 0) variant.spec[5] = 0;
+  }
+
+  const uint32_t epw = elems_per_word(out_dt);
+  const uint32_t words = nc / epw + (nc % epw ? 1 : 0);
+  gpu_core_buffer *bufs[4] = { cond, a ? a : cond, b ? b : cond, out };
+  if (na_dispatch_elementwise(&variant, "where", bufs, &push, sizeof(push),
+                              words / 256 + (words % 256 ? 1 : 0)) != 0) {
+    gpu_core_buffer_release(out);
+    return NULL;
+  }
+  return out;
+}
+
+gpu_core_buffer *gpu_na_where_bb(gpu_core_buffer *cond, gpu_core_buffer *a, gpu_core_buffer *b) {
+  return where_impl(cond, a, 0, 0, 0.0, b, 0, 0, 0.0);
+}
+
+gpu_core_buffer *gpu_na_where_bs(gpu_core_buffer *cond, gpu_core_buffer *a,
+                                 long b_is_float, int64_t b_int, double b_float) {
+  return where_impl(cond, a, 0, 0, 0.0, NULL, b_is_float, b_int, b_float);
+}
+
+gpu_core_buffer *gpu_na_where_sb(gpu_core_buffer *cond,
+                                 long a_is_float, int64_t a_int, double a_float,
+                                 gpu_core_buffer *b) {
+  return where_impl(cond, NULL, a_is_float, a_int, a_float, b, 0, 0, 0.0);
+}
+
+gpu_core_buffer *gpu_na_where_ss(gpu_core_buffer *cond,
+                                 long a_is_float, int64_t a_int, double a_float,
+                                 long b_is_float, int64_t b_int, double b_float) {
+  return where_impl(cond, NULL, a_is_float, a_int, a_float, NULL, b_is_float, b_int, b_float);
 }
 
 /* =========================================================================

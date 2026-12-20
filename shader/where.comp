@@ -1,0 +1,143 @@
+#version 450
+
+// Element-wise ternary selection: out = cond ? a : b, with 3-way NumPy
+// broadcasting across cond, a, and b (where a and/or b may be arrays or
+// scalars). Non-zero elements of cond (including NaN for float32; -0.0 is
+// falsy) pick a; zero picks b.
+//
+// Specialized by 6 constants matching ElementwiseVariant:
+//   0: CDTYPE (0..3)
+//   1: ADTYPE (0..3 array, 4 scalar)
+//   2: BDTYPE (0..3 array, 4 scalar)
+//   3: OUT_DT (0..3)
+//   4: RANK   (0 = unbroadcast contiguous, 1..4 = indexed)
+//   5: POW2   (1 = all extents divided by are powers of two)
+//
+// Because the host always promotes output to DT_F32 whenever a or b is
+// float32 (or a float scalar), integer outputs only ever read integer inputs.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufCond { uint cond[]; };
+layout(set = 0, binding = 1) readonly  buffer BufA    { uint a[]; };
+layout(set = 0, binding = 2) readonly  buffer BufB    { uint b[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut  { uint c[]; };
+
+const uint DT_F32   = 0u;
+const uint DT_U8    = 1u;
+const uint DT_U16   = 2u;
+const uint DT_I32   = 3u;
+const uint W_SCALAR = 4u;
+
+layout(constant_id = 0) const uint CDTYPE = DT_U8;
+layout(constant_id = 1) const uint ADTYPE = DT_F32;
+layout(constant_id = 2) const uint BDTYPE = DT_F32;
+layout(constant_id = 3) const uint OUT_DT = DT_F32;
+layout(constant_id = 4) const uint RANK   = 4u;
+layout(constant_id = 5) const uint POW2   = 0u;
+
+layout(push_constant) uniform PushConstants {
+    uint  n;
+    uint  ascalar;
+    uint  bscalar;
+    uint  pad;
+    uvec4 oshape;
+    uvec4 cstr;
+    uvec4 astr;
+    uvec4 bstr;
+} pc;
+
+bool load_cond(uint dt, uint i) {
+    if (dt == DT_U8)  return ((cond[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu) != 0u;
+    if (dt == DT_U16) return ((cond[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu) != 0u;
+    if (dt == DT_I32) return cond[i] != 0u;
+    return (cond[i] & 0x7fffffffu) != 0u;   // float32: +/-0.0 is false, NaN is true
+}
+
+#define LOAD_FLOAT(NAME, BUF, SC)                                                      \
+uint NAME(uint dt, uint i) {                                                           \
+    if (dt == W_SCALAR) return SC;                                                     \
+    if (dt == DT_F32)   return BUF[i];                                                 \
+    if (dt == DT_U8)    return floatBitsToUint(float((BUF[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu));    \
+    if (dt == DT_U16)   return floatBitsToUint(float((BUF[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu)); \
+    return floatBitsToUint(float(int(BUF[i])));                                        \
+}
+LOAD_FLOAT(load_a_f, a, pc.ascalar)
+LOAD_FLOAT(load_b_f, b, pc.bscalar)
+
+#define LOAD_INT(NAME, BUF, SC)                                                        \
+uint NAME(uint dt, uint i) {                                                           \
+    if (dt == W_SCALAR) return SC;                                                     \
+    if (dt == DT_U8)    return (BUF[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;              \
+    if (dt == DT_U16)   return (BUF[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu;           \
+    return BUF[i];                                                                     \
+}
+LOAD_INT(load_a_i, a, pc.ascalar)
+LOAD_INT(load_b_i, b, pc.bscalar)
+
+#define PEEL(D)                                                                 \
+    {                                                                           \
+        uint q, e;                                                              \
+        if (POW2 != 0u) {                                                       \
+            q = r >> uint(findMSB(pc.oshape.D));                                \
+            e = r & (pc.oshape.D - 1u);                                         \
+        } else {                                                                \
+            q = r / pc.oshape.D;                                                \
+            e = r - q * pc.oshape.D;                                            \
+        }                                                                       \
+        ic += e * pc.cstr.D;                                                    \
+        ia += e * pc.astr.D;                                                    \
+        ib += e * pc.bstr.D;                                                    \
+        r = q;                                                                  \
+    }
+
+uint element(uint i) {
+    uint ic = i;
+    uint ia = i;
+    uint ib = i;
+    if (RANK != 0u) {
+        uint r = i;
+        ic = 0u;
+        ia = 0u;
+        ib = 0u;
+        if (RANK >= 2u) PEEL(w)
+        if (RANK >= 3u) PEEL(z)
+        if (RANK >= 4u) PEEL(y)
+        uint lead = (4u - RANK) & 3u;
+        ic += r * pc.cstr[lead];
+        ia += r * pc.astr[lead];
+        ib += r * pc.bstr[lead];
+    }
+
+    bool pick = load_cond(CDTYPE, ic);
+    if (OUT_DT == DT_F32) {
+        return pick ? load_a_f(ADTYPE, ia) : load_b_f(BDTYPE, ib);
+    } else {
+        return pick ? load_a_i(ADTYPE, ia) : load_b_i(BDTYPE, ib);
+    }
+}
+
+void main() {
+    uint w = gl_GlobalInvocationID.x;
+    if (OUT_DT == DT_U8) {
+        uint first = w * 4u;
+        if (first >= pc.n) return;
+        uint word = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            uint i = first + k;
+            if (i < pc.n) word |= (element(i) & 0xffu) << (k * 8u);
+        }
+        c[w] = word;
+    } else if (OUT_DT == DT_U16) {
+        uint first = w * 2u;
+        if (first >= pc.n) return;
+        uint word = 0u;
+        for (uint k = 0u; k < 2u; k++) {
+            uint i = first + k;
+            if (i < pc.n) word |= (element(i) & 0xffffu) << (k * 16u);
+        }
+        c[w] = word;
+    } else {
+        if (w < pc.n) c[w] = element(w);
+    }
+}

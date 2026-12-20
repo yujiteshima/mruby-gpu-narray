@@ -30,6 +30,16 @@ module GPU
       klass.cast(self)
     end
 
+    # Ruby numeric coercion protocol so `2.0 * a`, `1 + a`, `1.0 - a`,
+    # `1.0 / a`, and `1 < a` work with a scalar on the left.
+    def coerce(other)
+      if other.is_a?(Integer) || other.is_a?(Float)
+        [GPU::CoercedScalar.new(other), self]
+      else
+        raise TypeError, "#{other.class} can't be coerced into #{self.class}"
+      end
+    end
+
     # Numo-like preview. One dimension:
     #   GPU::SFloat(shape=[1024]) [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, ..., (1024 total)]
     # More dimensions, in full up to 16 elements:
@@ -55,6 +65,45 @@ module GPU
       "#{self.class}(shape=#{shape.inspect}) #{body}"
     end
     alias to_s inspect
+  end
+
+  # Left-hand scalar wrapper returned by GPU::NArray#coerce.
+  class CoercedScalar
+    def initialize(value)
+      @value = value
+    end
+
+    def +(other)
+      other + @value
+    end
+
+    def *(other)
+      other * @value
+    end
+
+    def -(other)
+      other.__rsub__(@value)
+    end
+
+    def /(other)
+      other.__rdiv__(@value)
+    end
+
+    def <(other)
+      other > @value
+    end
+
+    def <=(other)
+      other >= @value
+    end
+
+    def >(other)
+      other < @value
+    end
+
+    def >=(other)
+      other <= @value
+    end
   end
 
   class SFloat
@@ -182,6 +231,66 @@ module GPU
 
     def fill(*)
       raise NoMethodError, "#{self.class}#fill is not defined"
+    end
+
+    def sin
+      raise NoMethodError, "#{self.class}#sin is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def cos
+      raise NoMethodError, "#{self.class}#cos is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def sqrt
+      raise NoMethodError, "#{self.class}#sqrt is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def exp
+      raise NoMethodError, "#{self.class}#exp is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def log
+      raise NoMethodError, "#{self.class}#log is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def eq(*)
+      raise NoMethodError, "#{self.class}#eq is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def ne(*)
+      raise NoMethodError, "#{self.class}#ne is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def lt(*)
+      raise NoMethodError, "#{self.class}#lt is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def le(*)
+      raise NoMethodError, "#{self.class}#le is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def gt(*)
+      raise NoMethodError, "#{self.class}#gt is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def ge(*)
+      raise NoMethodError, "#{self.class}#ge is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def <(*)
+      raise NoMethodError, "#{self.class}#< is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def <=(*)
+      raise NoMethodError, "#{self.class}#<= is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def >(*)
+      raise NoMethodError, "#{self.class}#> is not defined for complex arrays; use #real, #imag or #abs"
+    end
+
+    def >=(*)
+      raise NoMethodError, "#{self.class}#>= is not defined for complex arrays; use #real, #imag or #abs"
     end
   end
 end

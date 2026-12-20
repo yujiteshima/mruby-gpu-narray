@@ -83,12 +83,17 @@ Each issue that adds an API adds its rows here.
 | `a + b`, `a - b`, `a * b` | the same | `a + b`, `a - b`, `a * b` | Broadcast by NumPy's rules, up to 4 dimensions. Integers wrap around. `GPU::ShapeError` when the shapes do not fit (NumPy: `ValueError`). |
 | `a / b` (floats) | the same | `a / b` | |
 | `a // b` (integers) | the same | `a / b` | Rounds toward negative infinity. Division by zero gives 0, as in NumPy, without a warning. On integer arrays `/` is integer division, as in Ruby; NumPy's `/` gives floats. |
-| `a * 2`, `a + 1` | the same | `a * 2`, `a + 1` | The scalar goes on the right. An Integer keeps an integer array's dtype. |
-| `a * 0.5` (integer `a`) | the same | `a * 0.5` | `SFloat`; NumPy gives float64. |
+| `a * 2`, `2 * a`, `1 + a`, `1.0 - a`, `1.0 / a` | the same | `a * 2`, `2 * a`, `1 + a`, `1.0 - a`, `1.0 / a` | Scalars work on either side via `#coerce` (real and complex). An Integer keeps an integer array's dtype. |
+| `a * 0.5`, `0.5 * a` (integer `a`) | the same | `a * 0.5`, `0.5 * a` | `SFloat`; NumPy gives float64. |
 | `-a` | `-a` | `-a` | Wraps around on unsigned dtypes, as in NumPy. |
 | `u8 + u16`, `u8 + i32`, `u16 + i32` | the same | the same | `UInt16`, `Int32`, `Int32`, as in NumPy. |
 | `i32 + f32` | the same | `i32 + f32` | `SFloat`; NumPy gives float64. |
 | `f.reshape(1, 256) + f.reshape(256, 1)` | the same | `f.reshape(1, 256) + f.reshape(256, 1)` | Shape `[256, 256]`. |
+| `np.sin(a)`, `np.cos(a)`, `np.sqrt(a)`, `np.exp(a)`, `np.log(a)` | `cp.sin(a)`, ... | `a.sin`, `a.cos`, `a.sqrt`, `a.exp`, `a.log` | On any real array; returns `GPU::SFloat` of the same shape (float32). Matches NumPy on IEEE-754 special values (`NaN`, `±Inf`, `±0.0`). |
+| `np.abs(a)` | `cp.abs(a)` | `a.abs` | Keeps the dtype of a real array (`SFloat`, `Int32` with `INT32_MIN` wrap, `UInt8`, `UInt16`); returns `GPU::SFloat` (`hypot`) on `GPU::SComplex`. |
+| `a == b`, `a != b` | the same | `a.eq(b)`, `a.ne(b)` | Returns `GPU::UInt8` (`0`/`1`), broadcast across real arrays or scalars. Ruby `==`/`!=` remain object equality so `Array`/`Hash` do not break. |
+| `a < b`, `a <= b`, `a > b`, `a >= b` | the same | `a < b`, `a <= b`, `a > b`, `a >= b` (or `lt`/`le`/`gt`/`ge`) | Returns `GPU::UInt8` (`0`/`1`), broadcast across real arrays or right-hand scalars (left-hand `1 < a` works in mruby; put the array on the left `a > 1` for Spinel). IEEE-754 `NaN` semantics. |
+| `np.where(cond, a, b)` | `cp.where(cond, a, b)` | `GPU.where(cond, a, b)` | 3-way NumPy broadcasting across real `cond`, `a`, `b`; `a` and `b` may be real arrays or scalars (`Integer`/`Float`). Non-zero (and `NaN`) is truthy. |
 
 ## Reductions
 
@@ -144,8 +149,8 @@ Each issue that adds an API adds its rows here.
 | `z * mask`, `mask * z` (real `mask`) | the same | `z * mask`, `mask * z` | Broadcast as against a real array of `z`'s shape. Both parts are scaled: NumPy's value, but for an infinite or NaN part and the sign of a part that comes out 0 (README, "Complex arrays and FFT"). |
 | `z * 2.0`, `z / 2.0`, `-z` | the same | the same | |
 | `z + w`, `z - w`, `z * w`, `z / w` (both complex) | the same | the same | Broadcast. NumPy's algorithms: no fused multiply-add, Smith's division. A divisor of 0 + 0i gives NumPy's infinities and NaNs. |
-| `z + 1`, `z - 1.5`, `z + x`, `x - z`, `z / x`, `x / z` (real `x`) | the same | the same | `x` counts as (x, 0), as in NumPy. An integer array gives an `SComplex`, where NumPy gives complex128 for int32. A number goes on the right, as for real arrays. |
+| `z + 1`, `1 + z`, `1.0 - z`, `1.0 / z`, `z + x`, `x - z`, `z / x`, `x / z` (real `x`) | the same | the same | `x` counts as (x, 0), as in NumPy. An integer array gives an `SComplex`, where NumPy gives complex128 for int32. Scalars work on either side via `#coerce`. |
 | `np.conj(z)`, `z.conj()`, `z.conjugate()` | the same | `z.conj`, `z.conjugate` | An `SComplex` of `z`'s class. |
 | `np.abs(z)` | `cp.abs(z)` | `z.abs` | An `SFloat` of `z`'s shape: hypot, so no overflow or underflow on the way. For a one-dimensional spectrum, `magnitude(k)` and `power_spectrum(k)` give the first `k` bins. |
 | `np.angle(z)` | `cp.angle(z)` | not yet | |
-| `np.abs(x)`, `np.conj(x)`, `x.imag` (real `x`) | the same | not yet | `abs`, `conj` and `imag` are `SComplex`'s. |
+| `np.conj(x)`, `x.imag` (real `x`) | the same | not yet | `conj` and `imag` are `SComplex`'s; `abs` works on both real and complex arrays. |
