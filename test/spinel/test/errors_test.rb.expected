@@ -184,6 +184,7 @@ GPU::ShapeError: ptp needs an element along axis 1, and shape [2, 0] has none
 == matmul and RNG
 TypeError: GPU::NArray#matmul expects a GPU::NArray, got String
 TypeError: GPU.matmul expects a GPU::NArray, got String
+TypeError: GPU.matmul expects a GPU::NArray, got String
 TypeError: matmul expects GPU::SFloat arrays, got GPU::Int32; cast with GPU::SFloat.cast
 TypeError: matmul expects GPU::SFloat arrays, got GPU::SComplex; cast with GPU::SFloat.cast
 GPU::ShapeError: matmul expects 2-D or 3-D arrays, got shape [4]

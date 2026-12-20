@@ -218,6 +218,7 @@ puts "== matmul and RNG"
 f22 = GPU::SFloat.new(2, 2)
 puts error_of { f22.matmul("bad") }
 puts error_of { GPU.matmul("bad", f22) }
+puts error_of { GPU.matmul(f22, "bad") }
 puts error_of { a.matmul(f22) }
 puts error_of { c.matmul(f22) }
 puts error_of { GPU::SFloat.new(4).matmul(f22) }
