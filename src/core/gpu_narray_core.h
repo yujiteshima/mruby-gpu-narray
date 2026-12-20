@@ -73,9 +73,11 @@ extern "C" {
  *        scalar arithmetic (gpu_na_rbinop_int, gpu_na_rbinop_float)
  *   0.8  more reductions and complex phase: prod, ptp, var, std (ddof:),
  *        keepdims:, multi-axis reductions (gpu_na_reduce_axes,
- *        gpu_na_reduce_all_ex), and gpu_na_angle */
+ *        gpu_na_reduce_all_ex), and gpu_na_angle
+ *   0.9  tiled float32 matmul (2-D and batched 3-D) and reproducible GPU
+ *        RNG (Philox-4x32-10): gpu_na_matmul, gpu_na_rand */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 8
+#define GPU_NA_API_VERSION_MINOR 9
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -550,6 +552,28 @@ long gpu_na_save_npy(gpu_core_buffer *buf, const char *path);
  * value to reject mismatches with GPU_NA_NPY_DTYPE_MISMATCH before allocating
  * the buffer. Returns NULL on failure (check gpu_na_npy_error_status()). */
 gpu_core_buffer *gpu_na_load_npy(const char *path, long expected_dtype);
+
+/* ---- Linear algebra & RNG (gpu_narray_linalg.c) ---- */
+
+/* Tiled float32 matrix multiplication:
+ *   [M, K] x [K, N]       -> [M, N]
+ *   [B, M, K] x [B, K, N] -> [B, M, N] (including B==1 and 2-D/3-D broadcast).
+ * Both operands must be real GPU::SFloat arrays (GPU_CORE_TYPE otherwise).
+ * Non-2D/3D shapes, K mismatch, or batch mismatch fail with GPU_CORE_SHAPE. */
+gpu_core_buffer *gpu_na_matmul(gpu_core_buffer *a, gpu_core_buffer *b);
+
+/* Reproducible counter-based GPU RNG (Philox-4x32-10), returning a new
+ * GPU::SFloat array of the requested shape:
+ *   GPU_NA_RAND_UNIFORM (0): uniform [0.0, 1.0)
+ *   GPU_NA_RAND_NORM    (1): standard normal N(0, 1) via Box-Muller
+ * When `has_seed` is non-zero, `seed` deterministically selects the stream;
+ * when 0, an internal host SplitMix64 counter picks a fresh seed per call. */
+enum {
+  GPU_NA_RAND_UNIFORM = 0,
+  GPU_NA_RAND_NORM    = 1
+};
+gpu_core_buffer *gpu_na_rand(long mode, long ndim, const int64_t *shape,
+                             long has_seed, int64_t seed);
 
 #ifdef __cplusplus
 }

@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 8    # (0 << 16) | 8
+    ffi_const :GPU_NA_API_VERSION, 9    # (0 << 16) | 9
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -159,6 +159,12 @@ module GPU
     ffi_func :gpu_na_fftfreq,        [:int64, :double], :ptr
     ffi_func :gpu_na_rfftfreq,       [:int64, :double], :ptr
     ffi_func :gpu_na_window,         [:long, :int64], :ptr
+
+    # Linear algebra and RNG
+    ffi_const :GPU_NA_RAND_UNIFORM, 0
+    ffi_const :GPU_NA_RAND_NORM,    1
+    ffi_func :gpu_na_matmul, [:ptr, :ptr], :ptr
+    ffi_func :gpu_na_rand,   [:long, :long, :int_array, :long, :int64], :ptr
 
     # .npy files
     ffi_const :GPU_NA_NPY_FLOAT32,        0
@@ -605,6 +611,16 @@ module GPU
       NArray.fftshift(self, checked_handle, axes, true)
     end
 
+    # #matmul(other): tiled float32 matrix multiplication (2-D or batched 3-D).
+    def matmul(other)
+      h = checked_handle
+      if NArray.buffer?(other)
+        NArray.wrap(self.class, GPU::NANative.gpu_na_matmul(h, other.handle))
+      else
+        raise TypeError, "GPU::NArray#matmul expects a GPU::NArray, got #{other.class}"
+      end
+    end
+
     # #save_npy(path): write this array as a version 1.0 .npy file and return
     # self. The path is used as given (no ".npy" is appended).
     def save_npy(path)
@@ -889,6 +905,23 @@ module GPU
       out_dtype = GPU::Native.gpu_core_buffer_dtype(r)
       klass = out_dtype == GPU::Native.gpu_core_buffer_dtype(h) ? a.class : NArray.dtype_class(out_dtype)
       NArray.wrap(klass, r)
+    end
+
+    def self.rand_impl(klass, shape_args, mode, seed)
+      extents = NArray.shape_from_args(shape_args, false)
+      has_seed = 0
+      seed_val = 0
+      if seed.nil?
+        has_seed = 0
+      elsif NArray.big?(seed)
+        raise RangeError, "seed #{seed} is outside 64-bit integer range"
+      elsif seed.is_a?(Integer)
+        has_seed = 1
+        seed_val = seed
+      else
+        raise TypeError, "seed must be an Integer or nil, got #{seed.class}"
+      end
+      NArray.wrap(klass, GPU::NANative.gpu_na_rand(mode, extents.size, extents, has_seed, seed_val))
     end
 
     def self.axis_arg(h, axis)
@@ -1462,6 +1495,16 @@ module GPU
       len = NArray.integer_arg(m)
       NArray.wrap(self, GPU::NANative.gpu_na_window(GPU::NANative::GPU_NA_WINDOW_BLACKMAN, len))
     end
+
+    # GPU::SFloat.rand(*shape, seed: nil): uniform [0, 1) float32 on GPU.
+    def self.rand(*shape, seed: nil)
+      NArray.rand_impl(self, shape, GPU::NANative::GPU_NA_RAND_UNIFORM, seed)
+    end
+
+    # GPU::SFloat.rand_norm(*shape, seed: nil): standard normal N(0, 1) on GPU.
+    def self.rand_norm(*shape, seed: nil)
+      NArray.rand_impl(self, shape, GPU::NANative::GPU_NA_RAND_NORM, seed)
+    end
   end
 
   class UInt8 < NArray
@@ -1555,6 +1598,27 @@ module GPU
   # GPU.where(cond, a, b): element-wise selection with 3-way broadcasting.
   def self.where(cond, a, b)
     NArray.where_impl(cond, a, b)
+  end
+
+  # GPU.matmul(a, b): tiled float32 matrix multiplication (2-D or batched 3-D).
+  def self.matmul(a, b)
+    if NArray.buffer?(a)
+      if NArray.buffer?(b)
+        NArray.wrap(a.class, GPU::NANative.gpu_na_matmul(a.handle, b.handle))
+      else
+        raise TypeError, "GPU.matmul expects a GPU::NArray, got #{b.class}"
+      end
+    else
+      raise TypeError, "GPU.matmul expects a GPU::NArray, got #{a.class}"
+    end
+  end
+
+  def self.rand(*shape, seed: nil)
+    GPU::SFloat.rand(*shape, seed: seed)
+  end
+
+  def self.rand_norm(*shape, seed: nil)
+    GPU::SFloat.rand_norm(*shape, seed: seed)
   end
 
   # GPU.unravel_index(indices, shape): row-major coordinates of flat indices.

@@ -1384,6 +1384,74 @@ static mrb_value gpu_s_hanning(mrb_state *mrb, mrb_value self)  { return window_
 static mrb_value gpu_s_hamming(mrb_state *mrb, mrb_value self)  { return window_method(mrb, self, GPU_NA_WINDOW_HAMMING); }
 static mrb_value gpu_s_blackman(mrb_state *mrb, mrb_value self) { return window_method(mrb, self, GPU_NA_WINDOW_BLACKMAN); }
 
+/* #matmul(other): tiled float32 matrix multiply (2-D or batched 3-D). */
+static mrb_value narray_matmul(mrb_state *mrb, mrb_value self) {
+  mrb_value other;
+  mrb_get_args(mrb, "o", &other);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  if (!gpu_rt_buffer_check(mrb, other)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU::NArray#matmul expects a GPU::NArray, got %C",
+               mrb_obj_class(mrb, other));
+  }
+  gpu_rt_buffer *b = gpu_rt_buffer_get(mrb, other);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, mrb_obj_class(mrb, self), gpu_na_matmul(a, b));
+}
+
+/* GPU.matmul(a, b) */
+static mrb_value gpu_s_matmul(mrb_state *mrb, mrb_value self) {
+  mrb_value a_val, b_val;
+  mrb_get_args(mrb, "oo", &a_val, &b_val);
+  if (!gpu_rt_buffer_check(mrb, a_val)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU.matmul expects a GPU::NArray, got %C",
+               mrb_obj_class(mrb, a_val));
+  }
+  if (!gpu_rt_buffer_check(mrb, b_val)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU.matmul expects a GPU::NArray, got %C",
+               mrb_obj_class(mrb, b_val));
+  }
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, a_val);
+  gpu_rt_buffer *b = gpu_rt_buffer_get(mrb, b_val);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, mrb_obj_class(mrb, a_val), gpu_na_matmul(a, b));
+}
+
+/* Shared by GPU::SFloat.rand(*shape, seed: nil) / rand_norm(*shape, seed: nil)
+ * and the GPU module equivalents. */
+static mrb_value rand_method(mrb_state *mrb, mrb_value self, long mode) {
+  const mrb_value *argv;
+  mrb_int argc;
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "seed") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, "*:", &argv, &argc, &kwargs);
+
+  int64_t shape[GPU_CORE_MAX_DIMS];
+  long ndim = shape_from_args(mrb, argv, argc, shape, NULL);
+
+  long has_seed = 0;
+  int64_t seed_val = 0;
+  if (!mrb_undef_p(kw_values[0]) && !mrb_nil_p(kw_values[0])) {
+    mrb_value sv = kw_values[0];
+    if (big_integer_p(mrb, sv)) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "seed %v is outside 64-bit integer range", sv);
+    }
+    if (!mrb_integer_p(sv)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "seed must be an Integer or nil, got %C",
+                 mrb_obj_class(mrb, sv));
+    }
+    has_seed = 1;
+    seed_val = (int64_t)mrb_integer(sv);
+  }
+
+  struct RClass *klass = mrb_class_p(self) ? mrb_class_ptr(self) : gpu_class(mrb, "SFloat");
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, klass, gpu_na_rand(mode, ndim, shape, has_seed, seed_val));
+}
+
+static mrb_value gpu_s_rand(mrb_state *mrb, mrb_value self)      { return rand_method(mrb, self, GPU_NA_RAND_UNIFORM); }
+static mrb_value gpu_s_rand_norm(mrb_state *mrb, mrb_value self) { return rand_method(mrb, self, GPU_NA_RAND_NORM); }
+
 /* Shared by GPU::SComplex#magnitude and #power_spectrum.
  * `count` defaults to half the spectrum -- the non-redundant bins of a
  * real-input transform. */
@@ -1498,6 +1566,7 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "std",       narray_std,       MRB_ARGS_KEY(3, 0));
   mrb_define_method(mrb, narray, "fftshift",  narray_fftshift,  MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "ifftshift", narray_ifftshift, MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "matmul",    narray_matmul,    MRB_ARGS_REQ(1));
 
   /* One class per dtype of the runtime. */
   struct RClass *sfloat = NULL;
@@ -1520,12 +1589,17 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_class_method(mrb, sfloat, "hann",     gpu_s_hanning,  MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, sfloat, "hamming",  gpu_s_hamming,  MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, sfloat, "blackman", gpu_s_blackman, MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, sfloat, "rand",      gpu_s_rand,      MRB_ARGS_REST() | MRB_ARGS_KEY(1, 0));
+  mrb_define_class_method(mrb, sfloat, "rand_norm", gpu_s_rand_norm, MRB_ARGS_REST() | MRB_ARGS_KEY(1, 0));
   mrb_define_module_function(mrb, gpu, "fftfreq",  gpu_s_fftfreq,  MRB_ARGS_ARG(1, 1));
   mrb_define_module_function(mrb, gpu, "rfftfreq", gpu_s_rfftfreq, MRB_ARGS_ARG(1, 1));
   mrb_define_module_function(mrb, gpu, "hanning",  gpu_s_hanning,  MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "hann",     gpu_s_hanning,  MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "hamming",  gpu_s_hamming,  MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "blackman", gpu_s_blackman, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "rand",      gpu_s_rand,      MRB_ARGS_REST() | MRB_ARGS_KEY(1, 0));
+  mrb_define_module_function(mrb, gpu, "rand_norm", gpu_s_rand_norm, MRB_ARGS_REST() | MRB_ARGS_KEY(1, 0));
+  mrb_define_module_function(mrb, gpu, "matmul",    gpu_s_matmul,    MRB_ARGS_REQ(2));
   mrb_define_module_function(mrb, gpu, "unravel_index", gpu_s_unravel_index, MRB_ARGS_REQ(2));
   mrb_define_module_function(mrb, gpu, "where", gpu_s_where, MRB_ARGS_REQ(3));
 

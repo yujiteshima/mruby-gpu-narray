@@ -213,3 +213,18 @@ puts error_of { a.argmax(axis: [0, 1]) }
 puts error_of { a.var(ddof: "1") }
 puts error_of { GPU::SFloat.new(0).ptp }
 puts error_of { GPU::SFloat.new(2, 0).ptp(axis: 1) }
+
+puts "== matmul and RNG"
+f22 = GPU::SFloat.new(2, 2)
+puts error_of { f22.matmul("bad") }
+puts error_of { GPU.matmul("bad", f22) }
+puts error_of { a.matmul(f22) }
+puts error_of { c.matmul(f22) }
+puts error_of { GPU::SFloat.new(4).matmul(f22) }
+puts error_of { GPU::SFloat.new(2, 3).matmul(GPU::SFloat.new(4, 5)) }
+puts error_of { GPU::SFloat.new(2, 3, 4).matmul(GPU::SFloat.new(3, 4, 5)) }
+puts error_of { GPU::SFloat.rand(seed: nil) }
+puts error_of { GPU::SFloat.rand(2, seed: "42") }
+puts error_of { GPU::SFloat.rand(2, seed: 2**70) }
+puts error_of { GPU::SFloat.rand_norm(2, seed: nil).shape }
+puts error_of { GPU::SFloat.rand_norm(2, seed: 1.5) }

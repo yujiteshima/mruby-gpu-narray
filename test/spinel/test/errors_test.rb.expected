@@ -181,3 +181,16 @@ TypeError: axis must be an Integer or nil, got Array
 TypeError: ddof must be an Integer or a Float, got String
 GPU::ShapeError: ptp needs an element, and shape [0] has none
 GPU::ShapeError: ptp needs an element along axis 1, and shape [2, 0] has none
+== matmul and RNG
+TypeError: GPU::NArray#matmul expects a GPU::NArray, got String
+TypeError: GPU.matmul expects a GPU::NArray, got String
+TypeError: matmul expects GPU::SFloat arrays, got GPU::Int32; cast with GPU::SFloat.cast
+TypeError: matmul expects GPU::SFloat arrays, got GPU::SComplex; cast with GPU::SFloat.cast
+GPU::ShapeError: matmul expects 2-D or 3-D arrays, got shape [4]
+GPU::ShapeError: matmul: inner dimensions do not match for shapes [2, 3] and [4, 5]
+GPU::ShapeError: matmul: batch dimensions do not broadcast for shapes [2, 3, 4] and [3, 4, 5]
+GPU::ShapeError: a shape has 1 to 4 dimensions, got 0
+TypeError: seed must be an Integer or nil, got String
+RangeError: seed 1180591620717411303424 is outside 64-bit integer range
+nothing raised
+TypeError: seed must be an Integer or nil, got Float

@@ -1,0 +1,69 @@
+/* rng.comp -- reproducible counter-based GPU random number generator
+ * using Philox-4x32-10 (Salmon et al. SC11).
+ *
+ * Each invocation produces up to 2 float32 elements at indices 2*p and 2*p+1
+ * from counter (p, 0, 0, mode) and 64-bit key (seed_lo, seed_hi):
+ *   mode == 0 (uniform):  [0.0, 1.0), 24-bit mantissa precision
+ *   mode == 1 (normal):   N(0, 1) via Box-Muller with u1 in [2^-25, 1 - 2^-25]
+ *                         so log(u1) is strictly negative and finite (never NaN/Inf)
+ *
+ * Counter-based generation is 100% deterministic across workgroup schedules,
+ * devices, and bindings (mruby and Spinel).
+ */
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform Push {
+  uint n;
+  uint mode;
+  uint pair_off;
+  uint seed_lo;
+  uint seed_hi;
+} pc;
+
+const uint PHILOX_M0 = 0xD2511F53u;
+const uint PHILOX_M1 = 0xCD9E8D57u;
+const uint PHILOX_W0 = 0x9E3779B9u;
+const uint PHILOX_W1 = 0xBB67AE85u;
+const float TWO_PI   = 6.28318530717958647692;
+const float INV_2P24 = 5.9604644775390625e-8; /* 1.0 / 16777216.0 */
+
+uvec4 philox4x32_10(uvec4 ctr, uvec2 key) {
+  for (uint r = 0u; r < 10u; r++) {
+    uint hi0, lo0, hi1, lo1;
+    umulExtended(PHILOX_M0, ctr.x, hi0, lo0);
+    umulExtended(PHILOX_M1, ctr.z, hi1, lo1);
+    ctr = uvec4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+    key += uvec2(PHILOX_W0, PHILOX_W1);
+  }
+  return ctr;
+}
+
+void main() {
+  uint p = pc.pair_off + gl_GlobalInvocationID.x;
+  uint i0 = p << 1u;
+  if (i0 >= pc.n) return;
+
+  uvec4 rv = philox4x32_10(uvec4(p, 0u, 0u, pc.mode), uvec2(pc.seed_lo, pc.seed_hi));
+
+  float v0, v1;
+  if (pc.mode == 0u) {
+    v0 = float(rv.x >> 8u) * INV_2P24;
+    v1 = float(rv.y >> 8u) * INV_2P24;
+  } else {
+    float u1 = (float(rv.x >> 8u) + 0.5) * INV_2P24;
+    float u2 = float(rv.y >> 8u) * INV_2P24;
+    float rad = sqrt(-2.0 * log(u1));
+    float theta = TWO_PI * u2;
+    v0 = rad * cos(theta);
+    v1 = rad * sin(theta);
+  }
+
+  out_data[i0] = v0;
+  if (i0 + 1u < pc.n) {
+    out_data[i0 + 1u] = v1;
+  }
+}

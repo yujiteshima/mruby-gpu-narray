@@ -28,6 +28,8 @@ Each issue that adds an API adds its rows here.
 | `np.arange(n, dtype=np.float32)` | `cp.arange(n, dtype=cp.float32)` | `GPU::SFloat.new(n).seq` | `seq(start, step)`; on a shape of several dimensions it counts in row-major order. |
 | `np.full((2, 3), 7, np.uint8)` | `cp.full((2, 3), 7, cp.uint8)` | `GPU::UInt8.new(2, 3).fill(7)` | |
 | `np.frombuffer(b, np.float32, count=-1, offset=0)` | `cp.frombuffer(b, cp.float32, ...)` | `GPU::SFloat.frombuffer(b, count: -1, offset: 0)` | Copies bytes from a binary `String` in host byte order (not a view). Works on every dtype, including `GPU::SComplex` (8 bytes per element). Embedded NULs supported in both mruby and Spinel. `offset` is an arbitrary byte offset; with `count: -1` the remaining length must be divisible by the element size. |
+| `rng.random((m, n), dtype=np.float32)` | `cp.random.rand(m, n, dtype=cp.float32)` | `GPU::SFloat.rand(m, n, seed: 42)` or `GPU.rand(m, n, seed: 42)` | Counter-based Philox-4x32-10 GPU PRNG in `[0.0, 1.0)` (24-bit precision, never `1.0`). Deterministic for a given 64-bit Integer `seed:` across devices and mruby/Spinel; fresh seed per call when `seed:` is omitted (`nil`). |
+| `rng.standard_normal((m, n), dtype=np.float32)` | `cp.random.standard_normal((m, n), dtype=cp.float32)` | `GPU::SFloat.rand_norm(m, n, seed: 42)` or `GPU.rand_norm(m, n, seed: 42)` | Standard normal `N(0, 1)` via Box-Muller on Philox-4x32-10 (`GPU::SFloat`, strictly finite). Same `seed:` semantics as `rand`. |
 
 ## Converting
 
@@ -94,6 +96,7 @@ Each issue that adds an API adds its rows here.
 | `a == b`, `a != b` | the same | `a.eq(b)`, `a.ne(b)` | Returns `GPU::UInt8` (`0`/`1`), broadcast across real arrays or scalars. Ruby `==`/`!=` remain object equality so `Array`/`Hash` do not break. |
 | `a < b`, `a <= b`, `a > b`, `a >= b` | the same | `a < b`, `a <= b`, `a > b`, `a >= b` (or `lt`/`le`/`gt`/`ge`) | Returns `GPU::UInt8` (`0`/`1`), broadcast across real arrays or right-hand scalars (left-hand `1 < a` works in mruby; put the array on the left `a > 1` for Spinel). IEEE-754 `NaN` semantics. |
 | `np.where(cond, a, b)` | `cp.where(cond, a, b)` | `GPU.where(cond, a, b)` | 3-way NumPy broadcasting across real `cond`, `a`, `b`; `a` and `b` may be real arrays or scalars (`Integer`/`Float`). Non-zero (and `NaN`) is truthy. |
+| `a @ b`, `np.matmul(a, b)` | `a @ b`, `cp.matmul(a, b)` | `a.matmul(b)` or `GPU.matmul(a, b)` | Shared-memory 16×16 tiled float32 matrix multiplication: 2-D `[M, K] × [K, N]` and batched 3-D `[B, M, K] × [B, K, N]` (with `B == 1` and 2-D/3-D batch broadcasting). `GPU::SFloat` only (`TypeError` for other dtypes); `K == 0` returns zeros. |
 
 ## Reductions
 

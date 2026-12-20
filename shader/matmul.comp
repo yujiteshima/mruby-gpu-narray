@@ -1,0 +1,72 @@
+/* matmul.comp -- shared-memory tiled float32 matrix multiplication:
+ *   2-D:         [M, K] x [K, N]       -> [M, N]
+ *   Batched 3-D: [B, M, K] x [B, K, N] -> [B, M, N]
+ *   Broadcast:   a_batch_stride == 0 or b_batch_stride == 0 broadcasts
+ *                a 2-D or B==1 operand across all B output slices.
+ *
+ * 16 x 16 workgroups (256 invocations, 2176 bytes shared memory with +1
+ * padding to avoid bank conflicts) fit Vulkan 1.1 guarantees and V3D 7.1
+ * (Raspberry Pi 5) limits. Non-multiple-of-16 M, N, K are zero-padded in
+ * shared memory; every invocation reaches both barriers. row_off / col_off /
+ * batch_off allow host chunking when a dimension exceeds device
+ * maxComputeWorkGroupCount.
+ */
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { float B[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint N;
+  uint K;
+  uint B;
+  uint a_batch_stride;
+  uint b_batch_stride;
+  uint row_off;
+  uint col_off;
+  uint batch_off;
+} pc;
+
+shared float tileA[16][17];
+shared float tileB[16][17];
+
+void main() {
+  uint lx  = gl_LocalInvocationID.x;
+  uint ly  = gl_LocalInvocationID.y;
+  uint col = pc.col_off   + gl_GlobalInvocationID.x;
+  uint row = pc.row_off   + gl_GlobalInvocationID.y;
+  uint b   = pc.batch_off + gl_GlobalInvocationID.z;
+
+  uint a_base = b * pc.a_batch_stride;
+  uint b_base = b * pc.b_batch_stride;
+  bool valid_b = b < pc.B;
+  bool valid_r = valid_b && row < pc.M;
+  bool valid_c = valid_b && col < pc.N;
+
+  float acc = 0.0;
+  uint num_tiles = (pc.K + 15u) >> 4u;
+
+  for (uint t = 0u; t < num_tiles; t++) {
+    uint a_col = (t << 4u) + lx;
+    uint b_row = (t << 4u) + ly;
+
+    tileA[ly][lx] = (valid_r && a_col < pc.K) ? A[a_base + row * pc.K + a_col] : 0.0;
+    tileB[ly][lx] = (valid_c && b_row < pc.K) ? B[b_base + b_row * pc.N + col] : 0.0;
+
+    barrier();
+
+    for (uint k = 0u; k < 16u; k++) {
+      acc += tileA[ly][k] * tileB[k][lx];
+    }
+
+    barrier();
+  }
+
+  if (valid_r && valid_c) {
+    C[(b * pc.M + row) * pc.N + col] = acc;
+  }
+}

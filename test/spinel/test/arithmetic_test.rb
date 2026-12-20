@@ -158,3 +158,33 @@ show a.sum(axis: []).to_a
 show [v1.sum(axis: 0, keepdims: true).shape, v1.sum(axis: 0, keepdims: true).cast_to(GPU::Int32).to_a]
 mat = GPU::SFloat[[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]]
 show((mat - mat.mean(axis: 1, keepdims: true)).cast_to(GPU::Int32).to_a)
+
+puts "== matmul and RNG"
+ma = GPU::SFloat[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+mb = GPU::SFloat[[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]
+mc = ma.matmul(mb)
+show [mc.class, mc.shape, mc.cast_to(GPU::Int32).to_a]
+show GPU.matmul(ma, mb).cast_to(GPU::Int32).to_a
+# Non-multiple-of-16 [17, 19] x [19, 13] of ones => every element == 19
+m17 = GPU::SFloat.ones(17, 19).matmul(GPU::SFloat.ones(19, 13))
+m17i = m17.cast_to(GPU::Int32)
+show [m17.shape, m17i[0, 0], m17i[16, 12]]
+# Batched 3-D and 3-D x 2-D broadcast
+bma = GPU::SFloat.cast([[[1.0, 2.0], [3.0, 4.0]], [[2.0, 0.0], [0.0, 2.0]]])
+bmb = GPU::SFloat.cast([[[1.0, 0.0], [0.0, 1.0]], [[5.0, 6.0], [7.0, 8.0]]])
+show bma.matmul(bmb).cast_to(GPU::Int32).to_a
+show bma.matmul(GPU::SFloat[[1.0, 1.0], [0.0, 1.0]]).cast_to(GPU::Int32).to_a
+show GPU::SFloat.new(2, 0).matmul(GPU::SFloat.new(0, 3)).cast_to(GPU::Int32).to_a
+
+r1 = GPU::SFloat.rand(4, seed: 42)
+r2 = GPU.rand(4, seed: 42)
+r3 = GPU::SFloat.rand(4, seed: 43)
+show [r1.class, r1.shape, r1.to_a == r2.to_a, r1.to_a != r3.to_a]
+show((r1 * 16777216.0).cast_to(GPU::Int32).to_a)
+rn1 = GPU::SFloat.rand_norm(2, 3, seed: 42)
+rn2 = GPU.rand_norm([2, 3], seed: 42)
+show [rn1.class, rn1.shape, rn1.to_a == rn2.to_a]
+big_u = GPU::SFloat.rand(16384, seed: 123)
+show [big_u.min >= 0.0 && big_u.max < 1.0, (big_u.mean - 0.5).abs < 0.02]
+big_n = GPU::SFloat.rand_norm(16384, seed: 123)
+show [big_n.mean.abs < 0.05, (big_n.std - 1.0).abs < 0.05]

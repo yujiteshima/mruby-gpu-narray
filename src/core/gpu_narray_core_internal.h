@@ -59,6 +59,8 @@ typedef enum {
   PIPE_FFT_AXIS_BITREV,                        /* 2: arbitrary-axis bit-reversed copy */
   PIPE_FFT_AXIS_STAGE,                         /* 2: arbitrary-axis butterfly pass, and twiddle table */
   PIPE_FFTSHIFT,                               /* 2: circular shift along selected axes */
+  PIPE_MATMUL,                                 /* 3: shared-memory tiled float32 matmul */
+  PIPE_RNG,                                    /* 1: counter-based Philox-4x32-10 RNG */
   PIPE_COUNT
 } PipeId;
 

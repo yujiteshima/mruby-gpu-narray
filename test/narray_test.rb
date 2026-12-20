@@ -2678,6 +2678,181 @@ end
 
 run_reduction_ext_and_angle_tests
 
+# ---- #46: tiled float32 matmul (2-D and batched 3-D) and GPU RNG (rand, rand_norm) ----
+def run_matmul_and_rng_tests
+  puts "\n== matmul and GPU RNG (rand, rand_norm) =="
+
+  # 1. Exact small 2-D [3, 5] x [5, 4] vs NumPy
+  a = (GPU::SFloat.new(3, 5).seq - 7.0) * 0.5
+  b = (GPU::SFloat.new(5, 4).seq - 9.0) * 0.25
+  c = a.matmul(b)
+  assert_eq("2D matmul class & shape", [GPU::SFloat, [3, 4]], [c.class, c.shape])
+  assert_eq("2D matmul [3, 5]x[5, 4] vs NumPy",
+            [[8.125, 5.0, 1.875, -1.25], [5.0, 5.0, 5.0, 5.0], [1.875, 5.0, 8.125, 11.25]],
+            c.to_a)
+  assert_eq("GPU.matmul(a, b) matches a.matmul(b)", c.to_a, GPU.matmul(a, b).to_a)
+
+  # 2. [1, 1] x [1, 1] and exact tile multiples [16, 16], [32, 48] x [48, 32]
+  assert_eq("1x1 matmul", [[21.0]], GPU::SFloat[[3.0]].matmul(GPU::SFloat[[7.0]]).to_a)
+  eye32 = GPU::SFloat.cast((0...32).map { |r| (0...32).map { |col| r == col ? 1.0 : 0.0 } })
+  r32 = GPU::SFloat.rand(32, 32, seed: 101)
+  assert_true("32x32 matmul with identity", r32.matmul(eye32).to_a == r32.to_a)
+
+  # 3. Non-multiple-of-16 [17, 33] x [33, 19] vs NumPy
+  a17_rows = (0...17).map { |r| (0...33).map { |k| (((r * 33 + k) % 11) - 5.0) * 0.25 } }
+  b33_rows = (0...33).map { |k| (0...19).map { |col| (((k * 19 + col) % 7) - 3.0) * 0.5 } }
+  c17 = GPU::SFloat.cast(a17_rows).matmul(GPU::SFloat.cast(b33_rows))
+  assert_eq("17x33x19 shape", [17, 19], c17.shape)
+  assert_near("17x33x19 sum vs NumPy", 23.375, c17.sum, 1e-4)
+  assert_ary("17x33x19 corners vs NumPy", [-3.75, 3.25, -3.75, 3.25, 1.5],
+             [c17[0, 0], c17[0, 18], c17[16, 0], c17[16, 18], c17[16, 16]], 1e-5)
+
+  # 4. Batched 3-D [3, 17, 19] x [3, 19, 13] vs NumPy
+  ba_data = (0...3).map { |bi| (0...17).map { |r| (0...19).map { |k| ((((bi * 17 + r) * 19 + k) % 9) - 4.0) * 0.5 } } }
+  bb_data = (0...3).map { |bi| (0...19).map { |k| (0...13).map { |col| ((((bi * 19 + k) * 13 + col) % 5) - 2.0) * 0.25 } } }
+  ba = GPU::SFloat.cast(ba_data)
+  bb = GPU::SFloat.cast(bb_data)
+  bc = ba.matmul(bb)
+  assert_eq("batched 3D matmul shape", [3, 17, 13], bc.shape)
+  assert_ary("batched 3D per-batch sums vs NumPy", [0.25, -1.375, -1.125],
+             [bc[0, true, true].sum, bc[1, true, true].sum, bc[2, true, true].sum], 1e-4)
+  assert_ary("batched 3D samples vs NumPy", [0.25, 0.125, -0.875],
+             [bc[0, 0, 0], bc[1, 16, 12], bc[2, 8, 6]], 1e-5)
+
+  # 5. Batch broadcasting: 3D x 2D, 2D x 3D, and [1, M, K] x [B, K, N]
+  b2_data = (0...19).map { |k| (0...11).map { |col| (((k * 11 + col) % 7) - 3.0) * 0.5 } }
+  b2 = GPU::SFloat.cast(b2_data)
+  bc32 = ba.matmul(b2)
+  assert_eq("3D x 2D shape", [3, 17, 11], bc32.shape)
+  assert_ary("3D x 2D sums vs NumPy", [9.0, 1.5, 0.75],
+             [bc32[0, true, true].sum, bc32[1, true, true].sum, bc32[2, true, true].sum], 1e-4)
+  assert_ary("3D x 2D samples vs NumPy", [3.75, -7.0], [bc32[0, 0, 0], bc32[2, 16, 10]], 1e-5)
+
+  a2 = ba[0, true, true]
+  bc23 = a2.matmul(bb)
+  assert_eq("2D x 3D shape", [3, 17, 13], bc23.shape)
+  assert_ary("2D x 3D sums vs NumPy", [0.25, -1.5, 1.125],
+             [bc23[0, true, true].sum, bc23[1, true, true].sum, bc23[2, true, true].sum], 1e-4)
+  assert_ary("2D x 3D samples vs NumPy", [0.25, -0.5], [bc23[0, 0, 0], bc23[2, 16, 12]], 1e-5)
+
+  bc13 = a2.reshape(1, 17, 19).matmul(bb)
+  assert_eq("[1, M, K] x [B, K, N] matches 2D x 3D", bc23.to_a, bc13.to_a)
+  bc31 = ba.matmul(b2.reshape(1, 19, 11))
+  assert_eq("[B, M, K] x [1, K, N] matches 3D x 2D", bc32.to_a, bc31.to_a)
+
+  # 6. Empty dimensions (K == 0 fills zeros; M/N/B == 0 returns empty)
+  k0 = GPU::SFloat.new(3, 0).matmul(GPU::SFloat.new(0, 4))
+  assert_eq("K==0 matmul fills 0.0", [[3, 4], [[0.0, 0.0, 0.0, 0.0]] * 3], [k0.shape, k0.to_a])
+  assert_eq("M==0 matmul empty", [[0, 4], []],
+            [GPU::SFloat.new(0, 5).matmul(GPU::SFloat.new(5, 4)).shape,
+             GPU::SFloat.new(0, 5).matmul(GPU::SFloat.new(5, 4)).to_a])
+  assert_eq("B==0 matmul empty", [[0, 3, 4], []],
+            [GPU::SFloat.new(0, 3, 5).matmul(GPU::SFloat.new(0, 5, 4)).shape,
+             GPU::SFloat.new(0, 3, 5).matmul(GPU::SFloat.new(0, 5, 4)).to_a])
+
+  # 7. Deferred execution and profiler label
+  GPU.sync
+  lazy_mm = a.matmul(b)
+  assert_true("matmul is recorded in deferred batch", GPU.pending > 0, "pending=#{GPU.pending}")
+  assert_eq("deferred matmul reads back", c.to_a, lazy_mm.to_a)
+  if GPU.respond_to?(:profile)
+    mm_labels = GPU.profile { a.matmul(b) }.dispatches.map { |d| d[:label] }
+    assert_eq("matmul profile label", ["matmul"], mm_labels)
+  end
+
+  # 8. Random matrices multiplied on GPU vs exact Ruby host reference (non-tile size 23x19 x 19x27)
+  ra = GPU::SFloat.rand(23, 19, seed: 7)
+  rb = GPU::SFloat.rand(19, 27, seed: 11)
+  rc = ra.matmul(rb).to_a
+  ha = ra.to_a
+  hb = rb.to_a
+  max_err = 0.0
+  23.times do |i|
+    27.times do |j|
+      s = 0.0
+      19.times { |k| s += ha[i][k] * hb[k][j] }
+      e = (rc[i][j] - s).abs
+      max_err = e if e > max_err
+    end
+  end
+  assert_true("random 23x19x27 matmul vs host reference", max_err <= 1e-4, "max_err=#{max_err}")
+
+  # ---- GPU RNG: rand and rand_norm ----
+  u1 = GPU::SFloat.rand(3, 5, seed: 42)
+  u2 = GPU::SFloat.rand([3, 5], seed: 42)
+  u3 = GPU::SFloat.rand(3, 5, seed: 43)
+  u4 = GPU.rand(3, 5, seed: 42)
+  assert_eq("rand class & shape", [GPU::SFloat, [3, 5]], [u1.class, u1.shape])
+  assert_eq("rand deterministic with same seed (array shape form)", u1.to_a, u2.to_a)
+  assert_eq("GPU.rand matches GPU::SFloat.rand", u1.to_a, u4.to_a)
+  assert_true("rand differs with different seed", u1.to_a != u3.to_a)
+  assert_eq("rand negative 64-bit seed deterministic",
+            GPU::SFloat.rand(8, seed: -1234567890123456789).to_a,
+            GPU::SFloat.rand(8, seed: -1234567890123456789).to_a)
+  assert_eq("rand 4-D shape", [2, 2, 2, 3], GPU::SFloat.rand(2, 2, 2, 3, seed: 1).shape)
+  assert_eq("rand empty shape", [[0], []], [GPU::SFloat.rand(0, seed: 1).shape, GPU::SFloat.rand(0, seed: 1).to_a])
+  assert_eq("rand odd length 1", 1, GPU::SFloat.rand(1, seed: 9).to_a.size)
+
+  # Unseeded consecutive calls produce distinct outputs
+  un1 = GPU::SFloat.rand(16)
+  un2 = GPU::SFloat.rand(16)
+  assert_true("unseeded rand calls differ", un1.to_a != un2.to_a)
+
+  # Uniform distribution range & moments on 65536 samples
+  big_u = GPU::SFloat.rand(65536, seed: 12345)
+  assert_true("rand strictly in [0, 1)", big_u.min >= 0.0 && big_u.max < 1.0,
+              "min=#{big_u.min}, max=#{big_u.max}")
+  u_mean = big_u.mean
+  u_var  = big_u.var
+  assert_near("rand(65536) mean ~ 0.5", 0.5, u_mean, 0.01)
+  assert_near("rand(65536) var ~ 1/12", 1.0 / 12.0, u_var, 0.005)
+
+  # Standard normal distribution determinism, finiteness, and moments on 65536 samples
+  n1 = GPU::SFloat.rand_norm(3, 5, seed: 42)
+  n2 = GPU.rand_norm(3, 5, seed: 42)
+  n3 = GPU::SFloat.rand_norm(3, 5, seed: 99)
+  assert_eq("rand_norm class & shape", [GPU::SFloat, [3, 5]], [n1.class, n1.shape])
+  assert_eq("rand_norm deterministic & GPU.rand_norm matches", n1.to_a, n2.to_a)
+  assert_true("rand_norm differs with different seed", n1.to_a != n3.to_a)
+  assert_true("rand_norm differs from rand with same seed", n1.to_a != u1.to_a)
+  assert_eq("rand_norm empty shape", [[2, 0], [[], []]],
+            [GPU::SFloat.rand_norm(2, 0, seed: 1).shape, GPU::SFloat.rand_norm(2, 0, seed: 1).to_a])
+  assert_eq("rand_norm odd length 17", 17, GPU::SFloat.rand_norm(17, seed: 5).to_a.size)
+
+  big_n = GPU::SFloat.rand_norm(65536, seed: 12345)
+  n_mean = big_n.mean
+  n_std  = big_n.std
+  n_min  = big_n.min
+  n_max  = big_n.max
+  assert_true("rand_norm all finite", !n_mean.nan? && !n_min.infinite? && !n_max.infinite?)
+  assert_near("rand_norm(65536) mean ~ 0.0", 0.0, n_mean, 0.02)
+  assert_near("rand_norm(65536) std ~ 1.0", 1.0, n_std, 0.02)
+  assert_true("rand_norm(65536) has normal tails (min < -3, max > 3)", n_min < -3.0 && n_max > 3.0,
+              "min=#{n_min}, max=#{n_max}")
+
+  if GPU.respond_to?(:profile)
+    assert_eq("rand profile label", ["rand"], GPU.profile { GPU::SFloat.rand(64, seed: 1) }.dispatches.map { |d| d[:label] })
+    assert_eq("rand_norm profile label", ["rand_norm"], GPU.profile { GPU::SFloat.rand_norm(64, seed: 1) }.dispatches.map { |d| d[:label] })
+  end
+
+  # ---- Errors ----
+  assert_raise("matmul non-NArray -> TypeError", TypeError) { a.matmul("x") }
+  assert_raise("GPU.matmul non-NArray -> TypeError", TypeError) { GPU.matmul("x", a) }
+  assert_raise("matmul Int32 -> TypeError", TypeError) { GPU::Int32.new(2, 2).matmul(GPU::SFloat.new(2, 2)) }
+  assert_raise("matmul SComplex -> TypeError", TypeError) { GPU::SComplex.cast([[[1, 0], [0, 1]]]).matmul(GPU::SFloat.new(2, 2)) }
+  assert_raise("matmul 1-D -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(4).matmul(GPU::SFloat.new(4, 2)) }
+  assert_raise("matmul 4-D -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(1, 2, 3, 4).matmul(GPU::SFloat.new(4, 2)) }
+  assert_raise("matmul K mismatch -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(2, 3).matmul(GPU::SFloat.new(4, 5)) }
+  assert_raise("matmul batch mismatch -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(2, 3, 4).matmul(GPU::SFloat.new(3, 4, 5)) }
+  assert_raise("rand no shape -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.rand(seed: 1) }
+  assert_raise("rand negative extent -> ArgumentError", ArgumentError) { GPU::SFloat.rand(-1, seed: 1) }
+  assert_raise("rand bad seed -> TypeError", TypeError) { GPU::SFloat.rand(4, seed: "42") }
+  assert_raise("rand float seed -> TypeError", TypeError) { GPU::SFloat.rand(4, seed: 1.5) }
+  assert_raise("rand big seed -> RangeError", RangeError) { GPU::SFloat.rand(4, seed: 2**70) }
+end
+
+run_matmul_and_rng_tests
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"
