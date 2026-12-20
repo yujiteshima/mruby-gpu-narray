@@ -58,13 +58,14 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Area | API |
 |---|---|
 | Dtypes | `GPU::SFloat` (float32), `GPU::UInt8`, `GPU::UInt16`, `GPU::Int32` |
-| Construct | `.new(480, 640)`, `.zeros(…)`, `.ones(…)`, `.cast(nested_array)`, `GPU::UInt8[[1, 2], [3, 4]]`, `.frombuffer(bytes, count: -1, offset: 0)` |
+| Construct | `.new(480, 640)`, `.zeros(…)`, `.ones(…)`, `.cast(nested_array)`, `GPU::UInt8[[1, 2], [3, 4]]`, `.frombuffer(bytes, count: -1, offset: 0)`, `GPU::SFloat.rand(*shape, seed:)`, `GPU::SFloat.rand_norm(*shape, seed:)` |
 | Convert | `GPU::SFloat.cast(narray)`, `#cast_to(GPU::SFloat)` |
 | Initialize | `#seq(start=0, step=1)`, `#fill(v)` |
 | Element-wise (array ⊗ array) | `+  -  *  /`, broadcast by NumPy's rules |
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
 | Shape | `#reshape(2, 3)`, `#[]` and `#[]=` with a Range, an Integer or `true` per dimension (1D–4D real; 1D–3D complex) |
 | Reduction | `#sum`, `#mean`, `#max`, `#min`, `#prod`, `#ptp`, `#var`, `#std`, `#argmax`, `#argmin`, over every element or along `axis:` (single or multi-axis `axis: [0, 1]`, with `keepdims:` and `ddof:`); `GPU.unravel_index` |
+| Linear algebra | `#matmul(other)` / `GPU.matmul(a, b)` — shared-memory tiled float32 2-D `[M, K] × [K, N]` and batched 3-D `[B, M, K] × [B, K, N]` (with batch broadcasting) |
 | Spectral | `#fft(axis:)`, `#ifft(axis:)`, `#rfft(axis:)`, `#irfft(axis:, n:)`, `#fft2`, `#ifft2` → `GPU::SComplex` / `GPU::SFloat`; `SComplex#real`; `#fftshift(axes:)`, `#ifftshift(axes:)`; `GPU.fftfreq(n, d)`, `GPU.rfftfreq(n, d)`; `GPU.hanning(m)` / `hann(m)`, `hamming(m)`, `blackman(m)`; `#magnitude(k)`, `#power_spectrum(k)` |
 | Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs`, `#angle` |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]`, `a[i..j, true] = v` |
@@ -337,6 +338,26 @@ including `GPU::SComplex`) via `#coerce`.
 These are Numo's results, except for the Float scalar. `Int32` with `SFloat` gives
 `SFloat`, as in Numo, where NumPy gives float64: integers above 2<sup>24</sup> lose
 their low bits.
+
+### Matrix multiplication and GPU RNG
+
+- **`a.matmul(b)` / `GPU.matmul(a, b)`**: shared-memory `16 × 16` tiled float32
+  matrix multiplication on the GPU (`shader/matmul.comp`), supporting 2-D
+  `[M, K] × [K, N] → [M, N]`, batched 3-D `[B, M, K] × [B, K, N] → [B, M, N]`,
+  and batch broadcasting (`[1, M, K]` or 2-D paired with 3-D). Handles
+  non-multiple-of-16 dimensions, empty dimensions (`K == 0` fills `0.0`), and
+  automatically chunks workgroups to stay within device `maxComputeWorkGroupCount`.
+  Both operands must be `GPU::SFloat` (`TypeError` otherwise); invalid ranks or
+  incompatible shapes raise `GPU::ShapeError`.
+- **`GPU::SFloat.rand(*shape, seed: nil)` / `GPU.rand(*shape, seed: nil)`**:
+  counter-based Philox-4x32-10 GPU PRNG generating uniform `[0.0, 1.0)` float32
+  values (24-bit mantissa precision, never `1.0`).
+- **`GPU::SFloat.rand_norm(*shape, seed: nil)` / `GPU.rand_norm(*shape, seed: nil)`**:
+  standard normal `N(0, 1)` float32 values via Box-Muller transform on top of
+  Philox-4x32-10 (strictly finite; `u1 ∈ [2⁻²⁵, 1 − 2⁻²⁵]` avoids `log(0)`).
+  Passing an Integer `seed:` guarantees bit-identical output across runs,
+  devices, and mruby/Spinel bindings; omitting `seed:` selects a fresh seed per
+  call.
 
 ### Cast
 
