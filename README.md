@@ -104,9 +104,9 @@ for the details and what happens when a feature is missing. The same source runs
 on Linux and macOS; on macOS, `build_config.rb` points at Homebrew's Vulkan
 include/lib paths.
 
-Scalar arithmetic and comparisons work with the scalar on either side (`a * 2` or
-`2.0 * a`, `1.0 - a`, `1.0 / a`, `1 < a`) via Ruby's `coerce` protocol, on both
-mruby and Spinel.
+Scalar arithmetic works with the scalar on either side (`a * 2` or `2.0 * a`,
+`1 + a`, `1.0 - a`, `1.0 / a`) via Ruby's `coerce` protocol, on both mruby and
+Spinel.
 
 ## Examples
 
@@ -319,11 +319,14 @@ including `GPU::SComplex`) via `#coerce`.
   wrapping as in NumPy, `UInt8`, `UInt16`).
 - **Element-wise comparisons**: `a.eq(b)`, `a.ne(b)`, `a.lt(b)`/`a < b`,
   `a.le(b)`/`a <= b`, `a.gt(b)`/`a > b`, `a.ge(b)`/`a >= b` (with NumPy
-  broadcasting, mixed real dtypes, and scalars on either side via `#coerce`) return
-  a `GPU::UInt8` mask (`0` or `1`). Floating-point comparisons follow IEEE-754 /
-  NumPy `NaN` rules (`NaN != x` is `1`, all other comparisons with `NaN` are `0`).
-  Ruby's `==` and `!=` stay object identity so `Array`, `Hash`, and `case` equality
-  continue to work as expected (the same convention as Numo::NArray).
+  broadcasting, mixed real dtypes, and right-hand scalars; left-hand scalar
+  comparisons such as `1 < a` work in mruby, while Spinel coerces `Numeric#<`
+  results to a boolean, so put the array on the left `a > 1` for portable code)
+  return a `GPU::UInt8` mask (`0` or `1`). Floating-point comparisons follow
+  IEEE-754 / NumPy `NaN` rules (`NaN != x` is `1`, all other comparisons with
+  `NaN` are `0`). Ruby's `==` and `!=` stay object identity so `Array`, `Hash`,
+  and `case` equality continue to work as expected (the same convention as
+  Numo::NArray).
 - **`GPU.where(cond, a, b)`**: element-wise `cond ? a : b` with 3-way NumPy
   broadcasting across `cond`, `a`, and `b`, where `a` and `b` may each be a real
   `GPU::NArray` or a scalar (`Integer`/`Float`). Non-zero elements of `cond`

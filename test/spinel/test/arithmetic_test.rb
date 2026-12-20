@@ -122,10 +122,10 @@ show((8.0 / ls).cast_to(GPU::Int32).to_a)
 show [(10 - GPU::Int32[1, 2, 3]).class, (10 - GPU::Int32[1, 2, 3]).to_a]
 show [(10 / GPU::Int32[3, -3, 0]).class, (10 / GPU::Int32[3, -3, 0]).to_a]
 show [(1 - GPU::UInt8[2, 0]).class, (1 - GPU::UInt8[2, 0]).to_a]
-show((2 < ls).to_a)
-show((2 <= ls).to_a)
-show((2 > ls).to_a)
-show((2 >= ls).to_a)
+show((ls > 2).to_a)
+show((ls >= 2).to_a)
+show((ls < 2).to_a)
+show((ls <= 2).to_a)
 cz = GPU::SComplex.cast([[1.0, 2.0]])
 show [(1.0 - cz).class, (1.0 - cz).real.cast_to(GPU::Int32).to_a, (1.0 - cz).imag.cast_to(GPU::Int32).to_a]
 show [(5.0 / cz).class, (5.0 / cz).real.cast_to(GPU::Int32).to_a, (5.0 / cz).imag.cast_to(GPU::Int32).to_a]

@@ -92,7 +92,7 @@ Each issue that adds an API adds its rows here.
 | `np.sin(a)`, `np.cos(a)`, `np.sqrt(a)`, `np.exp(a)`, `np.log(a)` | `cp.sin(a)`, ... | `a.sin`, `a.cos`, `a.sqrt`, `a.exp`, `a.log` | On any real array; returns `GPU::SFloat` of the same shape (float32). Matches NumPy on IEEE-754 special values (`NaN`, `±Inf`, `±0.0`). |
 | `np.abs(a)` | `cp.abs(a)` | `a.abs` | Keeps the dtype of a real array (`SFloat`, `Int32` with `INT32_MIN` wrap, `UInt8`, `UInt16`); returns `GPU::SFloat` (`hypot`) on `GPU::SComplex`. |
 | `a == b`, `a != b` | the same | `a.eq(b)`, `a.ne(b)` | Returns `GPU::UInt8` (`0`/`1`), broadcast across real arrays or scalars. Ruby `==`/`!=` remain object equality so `Array`/`Hash` do not break. |
-| `a < b`, `a <= b`, `a > b`, `a >= b` | the same | `a < b`, `a <= b`, `a > b`, `a >= b` (or `lt`/`le`/`gt`/`ge`) | Returns `GPU::UInt8` (`0`/`1`), broadcast across real arrays or scalars on either side (`1 < a` via `#coerce`). IEEE-754 `NaN` semantics. |
+| `a < b`, `a <= b`, `a > b`, `a >= b` | the same | `a < b`, `a <= b`, `a > b`, `a >= b` (or `lt`/`le`/`gt`/`ge`) | Returns `GPU::UInt8` (`0`/`1`), broadcast across real arrays or right-hand scalars (left-hand `1 < a` works in mruby; put the array on the left `a > 1` for Spinel). IEEE-754 `NaN` semantics. |
 | `np.where(cond, a, b)` | `cp.where(cond, a, b)` | `GPU.where(cond, a, b)` | 3-way NumPy broadcasting across real `cond`, `a`, `b`; `a` and `b` may be real arrays or scalars (`Integer`/`Float`). Non-zero (and `NaN`) is truthy. |
 
 ## Reductions
