@@ -1452,6 +1452,183 @@ static mrb_value rand_method(mrb_state *mrb, mrb_value self, long mode) {
 static mrb_value gpu_s_rand(mrb_state *mrb, mrb_value self)      { return rand_method(mrb, self, GPU_NA_RAND_UNIFORM); }
 static mrb_value gpu_s_rand_norm(mrb_state *mrb, mrb_value self) { return rand_method(mrb, self, GPU_NA_RAND_NORM); }
 
+/* Parse an optional single axis keyword (Integer or nil; big Integer -> IndexError). */
+static void parse_optional_single_axis(mrb_state *mrb, const gpu_rt_buffer *a, mrb_value axis,
+                                       long *has_axis_out, int64_t *axis_out) {
+  if (mrb_nil_p(axis)) {
+    *has_axis_out = 0;
+    *axis_out = 0;
+    return;
+  }
+  const long ndim = gpu_core_buffer_ndim(a) - (gpu_na_is_complex(a) ? 1 : 0);
+  if (big_integer_p(mrb, axis)) {
+    mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+               axis, (mrb_int)ndim, ndim == 1 ? "" : "s");
+  }
+  if (!mrb_integer_p(axis)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "axis must be an Integer or nil, got %C",
+               mrb_obj_class(mrb, axis));
+  }
+  *has_axis_out = 1;
+  *axis_out = (int64_t)mrb_integer(axis);
+}
+
+static mrb_value narray_cumsum(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_value axis = mrb_undef_p(kw_values[0]) ? mrb_nil_value() : kw_values[0];
+  long has_axis = 0; int64_t ax = 0;
+  parse_optional_single_axis(mrb, a, axis, &has_axis, &ax);
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer *r = gpu_na_cumsum(a, has_axis, ax);
+  if (!r) gpu_mrb_raise_last(mrb);
+  const long dt = gpu_core_buffer_dtype(r);
+  struct RClass *klass = dt == gpu_core_buffer_dtype(a) ? mrb_obj_class(mrb, self) : dtype_class(mrb, dt);
+  return wrap(mrb, klass, r);
+}
+
+static mrb_value narray_cumprod(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_value axis = mrb_undef_p(kw_values[0]) ? mrb_nil_value() : kw_values[0];
+  long has_axis = 0; int64_t ax = 0;
+  parse_optional_single_axis(mrb, a, axis, &has_axis, &ax);
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer *r = gpu_na_cumprod(a, has_axis, ax);
+  if (!r) gpu_mrb_raise_last(mrb);
+  const long dt = gpu_core_buffer_dtype(r);
+  struct RClass *klass = dt == gpu_core_buffer_dtype(a) ? mrb_obj_class(mrb, self) : dtype_class(mrb, dt);
+  return wrap(mrb, klass, r);
+}
+
+static mrb_value narray_sort(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_value axis = mrb_undef_p(kw_values[0]) ? mrb_int_value(mrb, -1) : kw_values[0];
+  long has_axis = 0; int64_t ax = 0;
+  parse_optional_single_axis(mrb, a, axis, &has_axis, &ax);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, mrb_obj_class(mrb, self), gpu_na_sort(a, has_axis, ax));
+}
+
+static mrb_value narray_argsort(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
+  mrb_value kw_values[1];
+  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_value axis = mrb_undef_p(kw_values[0]) ? mrb_int_value(mrb, -1) : kw_values[0];
+  long has_axis = 0; int64_t ax = 0;
+  parse_optional_single_axis(mrb, a, axis, &has_axis, &ax);
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, gpu_class(mrb, "Int32"), gpu_na_argsort(a, has_axis, ax));
+}
+
+static mrb_value narray_median(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[2] = { mrb_intern_lit(mrb, "axis"), mrb_intern_lit(mrb, "keepdims") };
+  mrb_value kw_values[2];
+  const mrb_kwargs kwargs = { 2, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  mrb_value axis = mrb_undef_p(kw_values[0]) ? mrb_nil_value() : kw_values[0];
+  mrb_bool keepdims = !mrb_undef_p(kw_values[1]) && mrb_test(kw_values[1]);
+  long has_axis = 0; int64_t ax = 0;
+  parse_optional_single_axis(mrb, a, axis, &has_axis, &ax);
+
+  const long ndim = gpu_core_buffer_ndim(a) - (gpu_na_is_complex(a) ? 1 : 0);
+  const mrb_bool all_axes = !has_axis || (ndim == 1 && (ax == 0 || ax == -1));
+  if (all_axes && !keepdims) {
+    gpu_mrb_collect_for(mrb);
+    double f = 0.0;
+    if (gpu_na_median_all(a, &f) != 0) gpu_mrb_raise_last(mrb);
+    return mrb_float_value(mrb, (mrb_float)f);
+  }
+  gpu_mrb_collect_for(mrb);
+  struct RClass *klass = gpu_core_buffer_dtype(a) == GPU_CORE_DTYPE_FLOAT32
+                           ? mrb_obj_class(mrb, self) : gpu_class(mrb, "SFloat");
+  return wrap(mrb, klass, gpu_na_median_axis(a, has_axis, ax, keepdims ? 1 : 0));
+}
+
+static mrb_value histogram_for(mrb_state *mrb, gpu_rt_buffer *a, mrb_value bins_v, mrb_value range_v) {
+  int64_t nbins = 10;
+  if (!mrb_undef_p(bins_v)) {
+    if (big_integer_p(mrb, bins_v)) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "histogram: bins %v is outside 1 .. 2147483646", bins_v);
+    }
+    if (!mrb_integer_p(bins_v)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "bins must be an Integer, got %C", mrb_obj_class(mrb, bins_v));
+    }
+    nbins = (int64_t)mrb_integer(bins_v);
+  }
+
+  long has_range = 0;
+  double rlo = 0.0, rhi = 0.0;
+  if (!mrb_undef_p(range_v) && !mrb_nil_p(range_v)) {
+    if (!mrb_array_p(range_v)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "range must be a 2-element Array or nil, got %C",
+                 mrb_obj_class(mrb, range_v));
+    }
+    if (RARRAY_LEN(range_v) != 2) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "range must be a 2-element Array [min, max], got length %i",
+                 RARRAY_LEN(range_v));
+    }
+    mrb_value v0 = RARRAY_PTR(range_v)[0];
+    mrb_value v1 = RARRAY_PTR(range_v)[1];
+    if (!mrb_integer_p(v0) && !mrb_float_p(v0) && !big_integer_p(mrb, v0)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "range endpoints must be Numeric, got %C", mrb_obj_class(mrb, v0));
+    }
+    if (!mrb_integer_p(v1) && !mrb_float_p(v1) && !big_integer_p(mrb, v1)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "range endpoints must be Numeric, got %C", mrb_obj_class(mrb, v1));
+    }
+    rlo = number_to_double(mrb, v0);
+    rhi = number_to_double(mrb, v1);
+    has_range = 1;
+  }
+
+  gpu_mrb_collect_for(mrb);
+  mrb_value edges = wrap(mrb, gpu_class(mrb, "SFloat"),
+                         gpu_na_histogram_edges(a, nbins, has_range, rlo, rhi));
+  gpu_rt_buffer *edges_buf = gpu_rt_buffer_get(mrb, edges);
+  mrb_value counts = wrap(mrb, gpu_class(mrb, "Int32"),
+                          gpu_na_histogram_counts(a, edges_buf));
+  mrb_value pair = mrb_ary_new_capa(mrb, 2);
+  mrb_ary_push(mrb, pair, counts);
+  mrb_ary_push(mrb, pair, edges);
+  return pair;
+}
+
+static mrb_value narray_histogram(mrb_state *mrb, mrb_value self) {
+  mrb_sym kw_names[2] = { mrb_intern_lit(mrb, "bins"), mrb_intern_lit(mrb, "range") };
+  mrb_value kw_values[2];
+  const mrb_kwargs kwargs = { 2, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, ":", &kwargs);
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  return histogram_for(mrb, a, kw_values[0], kw_values[1]);
+}
+
+static mrb_value gpu_s_histogram(mrb_state *mrb, mrb_value self) {
+  mrb_value a_val;
+  mrb_sym kw_names[2] = { mrb_intern_lit(mrb, "bins"), mrb_intern_lit(mrb, "range") };
+  mrb_value kw_values[2];
+  const mrb_kwargs kwargs = { 2, 0, kw_names, kw_values, NULL };
+  mrb_get_args(mrb, "o:", &a_val, &kwargs);
+  if (!gpu_rt_buffer_check(mrb, a_val)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU.histogram expects a GPU::NArray, got %C",
+               mrb_obj_class(mrb, a_val));
+  }
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, a_val);
+  return histogram_for(mrb, a, kw_values[0], kw_values[1]);
+}
+
 /* Shared by GPU::SComplex#magnitude and #power_spectrum.
  * `count` defaults to half the spectrum -- the non-redundant bins of a
  * real-input transform. */
@@ -1567,6 +1744,12 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "fftshift",  narray_fftshift,  MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "ifftshift", narray_ifftshift, MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "matmul",    narray_matmul,    MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, narray, "cumsum",    narray_cumsum,    MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "cumprod",   narray_cumprod,   MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "sort",      narray_sort,      MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "argsort",   narray_argsort,   MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "median",    narray_median,    MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "histogram", narray_histogram, MRB_ARGS_KEY(2, 0));
 
   /* One class per dtype of the runtime. */
   struct RClass *sfloat = NULL;
@@ -1600,6 +1783,7 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, gpu, "rand",      gpu_s_rand,      MRB_ARGS_REST() | MRB_ARGS_KEY(1, 0));
   mrb_define_module_function(mrb, gpu, "rand_norm", gpu_s_rand_norm, MRB_ARGS_REST() | MRB_ARGS_KEY(1, 0));
   mrb_define_module_function(mrb, gpu, "matmul",    gpu_s_matmul,    MRB_ARGS_REQ(2));
+  mrb_define_module_function(mrb, gpu, "histogram", gpu_s_histogram, MRB_ARGS_REQ(1) | MRB_ARGS_KEY(2, 0));
   mrb_define_module_function(mrb, gpu, "unravel_index", gpu_s_unravel_index, MRB_ARGS_REQ(2));
   mrb_define_module_function(mrb, gpu, "where", gpu_s_where, MRB_ARGS_REQ(3));
 

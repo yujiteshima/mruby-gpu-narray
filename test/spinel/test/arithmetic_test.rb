@@ -188,3 +188,28 @@ big_u = GPU::SFloat.rand(16384, seed: 123)
 show [big_u.min >= 0.0 && big_u.max < 1.0, (big_u.mean - 0.5).abs < 0.02]
 big_n = GPU::SFloat.rand_norm(16384, seed: 123)
 show [big_n.mean.abs < 0.05, (big_n.std - 1.0).abs < 0.05]
+
+puts "== parallel primitives: scan, sort, median, histogram"
+show [a.cumsum.class, a.cumsum.to_a]
+show a.cumsum(axis: 0).to_a
+show a.cumsum(axis: 1).to_a
+show a.cumprod(axis: 1).to_a
+show [GPU::UInt8[200, 200].cumsum.class, GPU::UInt8[200, 200].cumsum.to_a]
+cs600 = GPU::Int32.ones(600).cumsum
+show [cs600[0], cs600[255], cs600[256], cs600[599]]
+s1 = GPU::Int32[5, 2, 5, 1, 2, 5]
+show [s1.sort.class, s1.sort.to_a, s1.argsort.to_a]
+show [GPU::UInt8[200, 5, 0, 5].sort.class, GPU::UInt8[200, 5, 0, 5].sort.to_a]
+m2s = GPU::Int32[[9, 2, 7], [4, 8, 1]]
+show [m2s.sort(axis: 0).to_a, m2s.sort(axis: nil).to_a]
+show m2s.argsort(axis: 1).to_a
+s600 = GPU::Int32.new(600).seq(600, -1).sort
+show [s600[0], s600[299], s600[599]]
+mm = GPU::Int32[[10, 7, 4], [3, 2, 1]]
+show (mm.median * 10).round
+show((mm.median(axis: 0) * 10).cast_to(GPU::Int32).to_a)
+show [mm.median(axis: 1, keepdims: true).shape, mm.median(axis: 1, keepdims: true).cast_to(GPU::Int32).to_a]
+hc, he = GPU::Int32[1, 2, 1].histogram(bins: 3, range: [0, 3])
+show [hc.class, hc.to_a, he.class, he.cast_to(GPU::Int32).to_a]
+hc2, he2 = GPU.histogram(GPU::SFloat[5.0, 5.0, 5.0], bins: 4)
+show [hc2.to_a, (he2 * 100).cast_to(GPU::Int32).to_a]

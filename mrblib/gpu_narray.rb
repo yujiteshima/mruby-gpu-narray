@@ -226,6 +226,36 @@ module GPU
             "#{self.class}#std is not defined yet; use #real, #imag or #abs"
     end
 
+    def cumsum(axis: nil)
+      raise NoMethodError,
+            "#{self.class}#cumsum is not defined yet; use #real, #imag or #abs"
+    end
+
+    def cumprod(axis: nil)
+      raise NoMethodError,
+            "#{self.class}#cumprod is not defined yet; use #real, #imag or #abs"
+    end
+
+    def sort(axis: -1)
+      raise NoMethodError,
+            "#{self.class}#sort is not defined yet; use #real, #imag or #abs"
+    end
+
+    def argsort(axis: -1)
+      raise NoMethodError,
+            "#{self.class}#argsort is not defined yet; use #real, #imag or #abs"
+    end
+
+    def median(axis: nil, keepdims: false)
+      raise NoMethodError,
+            "#{self.class}#median is not defined yet; use #real, #imag or #abs"
+    end
+
+    def histogram(bins: 10, range: nil)
+      raise NoMethodError,
+            "#{self.class}#histogram is not defined yet; use #real, #imag or #abs"
+    end
+
     # Not written for complex arrays yet: the inherited ones would treat the
     # two parts of an element as a dimension.
     def reshape(*)

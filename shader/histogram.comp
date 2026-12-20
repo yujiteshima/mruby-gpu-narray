@@ -1,0 +1,86 @@
+/* histogram.comp -- GPU histogram into equal-width bins matching NumPy
+ * boundary semantics: half-open [edges[b], edges[b + 1]) for b < bins - 1,
+ * closed [edges[bins - 1], edges[bins]] for the last bin, ignoring values
+ * outside [lo, hi] and NaN.
+ *
+ * Uses 4 KiB workgroup-privatized shared-memory histogram when bins <= 1024
+ * to minimize global atomic contention, falling back to direct global
+ * atomicAdd when bins > 1024. Refines the computed bin index against the
+ * exact returned float32 `edges` buffer so bin counts are 100% consistent
+ * with `edges`.
+ */
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf     { uint in_words[]; };
+layout(set = 0, binding = 1) readonly buffer EdgesBuf  { float edges[]; };
+layout(set = 0, binding = 2)          buffer CountsBuf { uint counts[]; };
+
+layout(push_constant) uniform Push {
+  uint n;
+  uint dtype;     /* 0 = f32, 1 = u8, 2 = u16, 3 = i32 */
+  uint bins;
+  uint group_off;
+  uint lo_bits;
+  uint hi_bits;
+} pc;
+
+shared uint local_hist[1024];
+
+float load_float(uint idx) {
+  if (pc.dtype == 0u) {
+    return uintBitsToFloat(in_words[idx]);
+  } else if (pc.dtype == 1u) {
+    return float((in_words[idx >> 2u] >> ((idx & 3u) << 3u)) & 0xFFu);
+  } else if (pc.dtype == 2u) {
+    return float((in_words[idx >> 1u] >> ((idx & 1u) << 4u)) & 0xFFFFu);
+  } else {
+    return float(int(in_words[idx]));
+  }
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint gid = (pc.group_off << 8u) + gl_GlobalInvocationID.x;
+  bool use_shared = pc.bins <= 1024u;
+
+  if (use_shared) {
+    for (uint k = lid; k < pc.bins; k += 256u) {
+      local_hist[k] = 0u;
+    }
+    barrier();
+  }
+
+  if (gid < pc.n) {
+    float v  = load_float(gid);
+    float lo = uintBitsToFloat(pc.lo_bits);
+    float hi = uintBitsToFloat(pc.hi_bits);
+    if (!isnan(v) && v >= lo && v <= hi) {
+      int b;
+      if (v == hi) {
+        b = int(pc.bins) - 1;
+      } else {
+        float span = hi - lo;
+        float t = span > 0.0 ? ((v - lo) / span) : 0.0;
+        b = clamp(int(floor(t * float(pc.bins))), 0, int(pc.bins) - 1);
+        /* Refine against exact returned float32 bin edges. */
+        while (b + 1 < int(pc.bins) && v >= edges[b + 1]) b++;
+        while (b > 0 && v < edges[b]) b--;
+      }
+      if (use_shared) {
+        atomicAdd(local_hist[b], 1u);
+      } else {
+        atomicAdd(counts[b], 1u);
+      }
+    }
+  }
+
+  if (use_shared) {
+    barrier();
+    for (uint k = lid; k < pc.bins; k += 256u) {
+      uint c = local_hist[k];
+      if (c != 0u) atomicAdd(counts[k], c);
+    }
+  }
+}

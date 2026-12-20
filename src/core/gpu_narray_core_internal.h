@@ -61,6 +61,9 @@ typedef enum {
   PIPE_FFTSHIFT,                               /* 2: circular shift along selected axes */
   PIPE_MATMUL,                                 /* 3: shared-memory tiled float32 matmul */
   PIPE_RNG,                                    /* 1: counter-based Philox-4x32-10 RNG */
+  PIPE_SCAN,                                   /* 3: hierarchical inclusive prefix scan */
+  PIPE_SORT,                                   /* 4: stable hybrid bitonic sort / argsort / median */
+  PIPE_HISTOGRAM,                              /* 3: privatized GPU histogram */
   PIPE_COUNT
 } PipeId;
 

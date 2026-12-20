@@ -2853,6 +2853,193 @@ end
 
 run_matmul_and_rng_tests
 
+# ---- #47: parallel primitives (cumsum, cumprod, sort, argsort, median, histogram) ----
+def run_parallel_primitives_tests
+  puts "\n== parallel primitives: cumsum, cumprod, sort, argsort, median, histogram =="
+  nan = 0.0 / 0.0
+  inf = 1.0 / 0.0
+
+  # ---- cumsum & cumprod ----
+  c2 = GPU::Int32[[1, 2, 3], [4, 5, 6]]
+  assert_eq("Int32 cumsum(axis: nil)", [GPU::Int32, [6], [1, 3, 6, 10, 15, 21]],
+            [c2.cumsum.class, c2.cumsum.shape, c2.cumsum.to_a])
+  assert_eq("Int32 cumsum(axis: 0)", [[1, 2, 3], [5, 7, 9]], c2.cumsum(axis: 0).to_a)
+  assert_eq("Int32 cumsum(axis: 1)", [[1, 3, 6], [4, 9, 15]], c2.cumsum(axis: 1).to_a)
+  assert_eq("Int32 cumsum(axis: -1)", [[1, 3, 6], [4, 9, 15]], c2.cumsum(axis: -1).to_a)
+  assert_eq("Int32 cumprod(axis: nil)", [1, 2, 6, 24, 120, 720], c2.cumprod.to_a)
+  assert_eq("Int32 cumprod(axis: 0)", [[1, 2, 3], [4, 10, 18]], c2.cumprod(axis: 0).to_a)
+  assert_eq("Int32 cumprod(axis: 1)", [[1, 2, 6], [4, 20, 120]], c2.cumprod(axis: 1).to_a)
+
+  # UInt8 / UInt16 promote to Int32 without 8-bit overflow; SFloat keeps SFloat
+  u8c = GPU::UInt8[200, 200, 200]
+  assert_eq("UInt8 cumsum -> Int32", [GPU::Int32, [200, 400, 600]], [u8c.cumsum.class, u8c.cumsum.to_a])
+  assert_eq("UInt16 cumprod -> Int32", [GPU::Int32, [100, 20000, 60000]],
+            [GPU::UInt16[100, 200, 3].cumprod.class, GPU::UInt16[100, 200, 3].cumprod.to_a])
+  assert_ary("SFloat cumsum", [0.5, 2.0, 2.25], GPU::SFloat[0.5, 1.5, 0.25].cumsum.to_a, 1e-6)
+  assert_ary("SFloat cumprod", [0.5, 1.0, 4.0], GPU::SFloat[0.5, 2.0, 4.0].cumprod.to_a, 1e-6)
+
+  # 3-D axis scan
+  c3 = GPU::Int32.ones(2, 3, 4)
+  assert_eq("3D cumsum(axis: 1)", [[[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]]] * 2, c3.cumsum(axis: 1).to_a)
+
+  # Multi-block recursive scan (> 256 and > 65536 elements, non-power-of-two)
+  [255, 256, 257, 600, 1000].each do |len|
+    cs = GPU::Int32.ones(len).cumsum
+    assert_eq("cumsum len=#{len} endpoints", [1, len], [cs[0], cs[len - 1]])
+  end
+  cs70k = GPU::Int32.ones(70_000).cumsum
+  assert_eq("3-level recursive cumsum len=70000", [1, 256, 257, 65536, 65537, 70_000],
+            [cs70k[0], cs70k[255], cs70k[256], cs70k[65535], cs70k[65536], cs70k[69999]])
+  cp300 = GPU::Int32.new(300).fill(-1).cumprod
+  assert_eq("multi-block cumprod alternating signs", [-1, 1, -1, 1],
+            [cp300[0], cp300[1], cp300[256], cp300[299]])
+  assert_eq("empty cumsum", [[0], []], [GPU::SFloat.new(0).cumsum.shape, GPU::SFloat.new(0).cumsum.to_a])
+  assert_eq("empty 2D cumprod(axis: 1)", [[2, 0], [[], []]],
+            [GPU::Int32.new(2, 0).cumprod(axis: 1).shape, GPU::Int32.new(2, 0).cumprod(axis: 1).to_a])
+
+  # ---- sort & argsort ----
+  s1 = GPU::Int32[5, 2, 5, 1, 2, 5]
+  assert_eq("Int32 sort", [GPU::Int32, [1, 2, 2, 5, 5, 5]], [s1.sort.class, s1.sort.to_a])
+  assert_eq("Int32 argsort stable on ties", [GPU::Int32, [3, 1, 4, 0, 2, 5]],
+            [s1.argsort.class, s1.argsort.to_a])
+
+  # UInt8 / UInt16 preserve dtype class
+  u8s = GPU::UInt8[200, 5, 255, 0, 5]
+  assert_eq("UInt8 sort keeps class", [GPU::UInt8, [0, 5, 5, 200, 255]], [u8s.sort.class, u8s.sort.to_a])
+  assert_eq("UInt8 argsort stable", [3, 1, 4, 0, 2], u8s.argsort.to_a)
+  u16s = GPU::UInt16[50000, 10, 65535, 10, 300]
+  assert_eq("UInt16 sort keeps class", [GPU::UInt16, [10, 10, 300, 50000, 65535]], [u16s.sort.class, u16s.sort.to_a])
+
+  # NaN, Inf, -0.0, +0.0 stability matching NumPy kind='stable'
+  sn = GPU::SFloat[3.0, nan, -0.0, 0.0, -inf, inf, 1.0, nan, 1.0]
+  sn_sorted = sn.sort.to_a
+  assert_true("SFloat sort NaN at end & -Inf first",
+              sn_sorted[0] == -inf && sn_sorted[1] == 0.0 && sn_sorted[2] == 0.0 &&
+              sn_sorted[3] == 1.0 && sn_sorted[4] == 1.0 && sn_sorted[5] == 3.0 &&
+              sn_sorted[6] == inf && sn_sorted[7].nan? && sn_sorted[8].nan?,
+              sn_sorted.inspect)
+  assert_eq("SFloat argsort matches NumPy kind='stable'", [4, 2, 3, 6, 8, 0, 5, 1, 7], sn.argsort.to_a)
+
+  # 2D & 3D axis sort / argsort, and axis: nil flattening
+  m2 = GPU::Int32[[9, 2, 7], [4, 8, 1]]
+  assert_eq("2D sort(axis: -1)", [[2, 7, 9], [1, 4, 8]], m2.sort.to_a)
+  assert_eq("2D sort(axis: 0)", [[4, 2, 1], [9, 8, 7]], m2.sort(axis: 0).to_a)
+  assert_eq("2D sort(axis: nil)", [1, 2, 4, 7, 8, 9], m2.sort(axis: nil).to_a)
+  assert_eq("2D argsort(axis: 1)", [[1, 2, 0], [2, 0, 1]], m2.argsort(axis: 1).to_a)
+  assert_eq("2D argsort(axis: 0)", [[1, 0, 1], [0, 1, 0]], m2.argsort(axis: 0).to_a)
+  assert_eq("2D argsort(axis: nil)", [5, 1, 3, 2, 4, 0], m2.argsort(axis: nil).to_a)
+
+  # Non-power-of-two lengths across BOTH local (<=512) and global (>512) paths
+  [0, 1, 2, 3, 17, 255, 511, 512, 513, 1000, 2050].each do |len|
+    if len == 0
+      assert_eq("empty sort", [[0], []], [GPU::SFloat.new(0).sort.shape, GPU::SFloat.new(0).sort.to_a])
+      next
+    end
+    r = GPU::SFloat.rand(len, seed: 100 + len)
+    got_s = r.sort.to_a
+    got_i = r.argsort.to_a
+    raw = r.to_a
+    want_s = raw.sort
+    gathered = got_i.map { |idx| raw[idx] }
+    assert_true("sort & argsort len=#{len} matches Ruby sort",
+                got_s == want_s && gathered == want_s,
+                "len=#{len} mismatch")
+  end
+
+  # Stability on global multi-pass path (len = 1000 with repeated keys 0..9)
+  rep = GPU::Int32.cast((0...1000).map { |i| (i * 7) % 10 })
+  rep_idx = rep.argsort.to_a
+  rep_raw = rep.to_a
+  stable_ok = true
+  (0...999).each do |k|
+    a_v = rep_raw[rep_idx[k]]
+    b_v = rep_raw[rep_idx[k + 1]]
+    if a_v > b_v || (a_v == b_v && rep_idx[k] > rep_idx[k + 1])
+      stable_ok = false
+      break
+    end
+  end
+  assert_true("global multi-pass argsort (len=1000) is strictly stable", stable_ok)
+
+  # ---- median ----
+  assert_near("SFloat odd median", 3.0, GPU::SFloat[3.0, 1.0, 4.0, 1.0, 5.0].median, 1e-6)
+  assert_near("SFloat even median", 2.5, GPU::SFloat[4.0, 1.0, 3.0, 2.0].median, 1e-6)
+  assert_true("SFloat median with NaN -> NaN", GPU::SFloat[1.0, nan, 3.0].median.nan?)
+  assert_true("empty median -> NaN", GPU::SFloat.new(0).median.nan?)
+  mm = GPU::Int32[[10, 7, 4], [3, 2, 1]]
+  assert_near("Int32 2D median", 3.5, mm.median, 1e-6)
+  assert_eq("Int32 median(axis: 0) -> SFloat", [GPU::SFloat, [6.5, 4.5, 2.5]],
+            [mm.median(axis: 0).class, mm.median(axis: 0).to_a])
+  assert_eq("Int32 median(axis: 1)", [7.0, 2.0], mm.median(axis: 1).to_a)
+  assert_eq("Int32 median(axis: 1, keepdims: true)", [[2, 1], [[7.0], [2.0]]],
+            [mm.median(axis: 1, keepdims: true).shape, mm.median(axis: 1, keepdims: true).to_a])
+  assert_eq("Int32 median(keepdims: true)", [[1, 1], [[3.5]]],
+            [mm.median(keepdims: true).shape, mm.median(keepdims: true).to_a])
+
+  # Multi-pass (>512) median and NaN propagation
+  big_seq = GPU::SFloat.new(1000).seq(1.0)
+  assert_near("global multi-pass even median (1..1000)", 500.5, big_seq.median, 1e-4)
+  big_odd = GPU::SFloat.new(1001).seq(1.0)
+  assert_near("global multi-pass odd median (1..1001)", 501.0, big_odd.median, 1e-4)
+  big_nan = GPU::SFloat.new(600).seq
+  big_nan[599] = nan
+  assert_true("global multi-pass median with NaN -> NaN", big_nan.median.nan?)
+
+  # ---- histogram ----
+  cnt, edg = GPU::Int32[1, 2, 1].histogram(bins: 3, range: [0, 3])
+  assert_eq("histogram basic classes", [GPU::Int32, GPU::SFloat], [cnt.class, edg.class])
+  assert_eq("histogram basic counts & edges", [[0, 2, 1], [0.0, 1.0, 2.0, 3.0]], [cnt.to_a, edg.to_a])
+  cnt2, edg2 = GPU.histogram(GPU::Int32[1, 2, 1], bins: 3, range: [0, 3])
+  assert_eq("GPU.histogram matches a.histogram", [cnt.to_a, edg.to_a], [cnt2.to_a, edg2.to_a])
+
+  # Constant values auto-range -> [v - 0.5, v + 0.5]
+  eq_c, eq_e = GPU::SFloat[5.0, 5.0, 5.0].histogram(bins: 4)
+  assert_eq("histogram constant auto-range", [[0, 0, 3, 0], [4.5, 4.75, 5.0, 5.25, 5.5]], [eq_c.to_a, eq_e.to_a])
+
+  # Empty array -> [0.0, 1.0]
+  em_c, em_e = GPU::SFloat.new(0).histogram(bins: 4)
+  assert_eq("histogram empty", [[0, 0, 0, 0], [0.0, 0.25, 0.5, 0.75, 1.0]], [em_c.to_a, em_e.to_a])
+
+  # Equal explicit range [5, 5] -> [4.5, 5.5]
+  re_c, re_e = GPU::SFloat[5.0, 5.0].histogram(bins: 2, range: [5.0, 5.0])
+  assert_eq("histogram equal range", [[0, 2], [4.5, 5.0, 5.5]], [re_c.to_a, re_e.to_a])
+
+  # Boundary, OOB, and NaN exclusion
+  nb_c, nb_e = GPU::SFloat[-1.0, 0.0, 0.5, 1.0, 1.5, nan].histogram(bins: 2, range: [0.0, 1.0])
+  assert_eq("histogram boundary/OOB/NaN", [[1, 2], [0.0, 0.5, 1.0]], [nb_c.to_a, nb_e.to_a])
+
+  # UInt8 256-bin histogram & large bins > 1024 (global atomic fallback)
+  u8h = GPU::UInt8.new(512).seq
+  h256_c, h256_e = u8h.histogram(bins: 256, range: [0, 256])
+  assert_eq("UInt8 256-bin histogram all counts == 2", [256, [2]], [h256_c.size, h256_c.to_a.uniq])
+  h2048_c, h2048_e = GPU::SFloat.rand(10_000, seed: 55).histogram(bins: 2048, range: [0.0, 1.0])
+  assert_eq("histogram bins=2048 (global fallback) total count", [2048, 2049, 10_000],
+            [h2048_c.size, h2048_e.size, h2048_c.sum])
+
+  # ---- Errors ----
+  cz = GPU::SComplex.cast([[1.0, 2.0], [3.0, 4.0]])
+  assert_raise("SComplex#cumsum -> NoMethodError", NoMethodError) { cz.cumsum }
+  assert_raise("SComplex#cumprod -> NoMethodError", NoMethodError) { cz.cumprod }
+  assert_raise("SComplex#sort -> NoMethodError", NoMethodError) { cz.sort }
+  assert_raise("SComplex#argsort -> NoMethodError", NoMethodError) { cz.argsort }
+  assert_raise("SComplex#median -> NoMethodError", NoMethodError) { cz.median }
+  assert_raise("SComplex#histogram -> NoMethodError", NoMethodError) { cz.histogram }
+  assert_raise("GPU.histogram non-NArray -> TypeError", TypeError) { GPU.histogram("bad") }
+  assert_raise("GPU.histogram SComplex -> TypeError", TypeError) { GPU.histogram(cz) }
+  assert_raise("cumsum OOB axis -> IndexError", IndexError) { c2.cumsum(axis: 3) }
+  assert_raise("sort bad axis -> TypeError", TypeError) { c2.sort(axis: "0") }
+  assert_raise("median OOB axis -> IndexError", IndexError) { c2.median(axis: -3) }
+  assert_raise("histogram bins=0 -> ArgumentError", ArgumentError) { c2.histogram(bins: 0) }
+  assert_raise("histogram bad bins -> TypeError", TypeError) { c2.histogram(bins: "10") }
+  assert_raise("histogram bad range type -> TypeError", TypeError) { c2.histogram(range: "bad") }
+  assert_raise("histogram bad range len -> ArgumentError", ArgumentError) { c2.histogram(range: [0]) }
+  assert_raise("histogram lo > hi -> ArgumentError", ArgumentError) { c2.histogram(range: [5, 1]) }
+  assert_raise("histogram non-finite range -> ArgumentError", ArgumentError) { c2.histogram(range: [0, inf]) }
+  assert_raise("histogram auto-range with NaN -> ArgumentError", ArgumentError) { GPU::SFloat[1.0, nan].histogram }
+end
+
+run_parallel_primitives_tests
+
 # ---- summary ----
 puts
 puts "#{$pass + $fail} tests, #{$pass} passed, #{$fail} failed"

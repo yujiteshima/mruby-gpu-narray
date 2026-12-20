@@ -1,0 +1,109 @@
+/* scan.comp -- hierarchical inclusive prefix scan (cumsum and cumprod)
+ * along an arbitrary axis [outer, len, inner] for SFloat, UInt8, UInt16, Int32.
+ *
+ * stage == 0 (BLOCK_SCAN):
+ *   Each workgroup of 256 threads scans one block of <= 256 elements along
+ *   the axis using double-buffered shared memory (2 KiB), writes the block's
+ *   inclusive prefix results to OutBuf (float32 or int32), and when
+ *   has_totals != 0 writes the block total (lid == 255) to TotalsBuf.
+ * stage == 1 (BLOCK_ADD):
+ *   Adds (op == 0, cumsum) or multiplies (op == 1, cumprod) the scanned total
+ *   of block (block_idx - 1) from TotalsBuf into every valid element of
+ *   block_idx > 0 in OutBuf.
+ *
+ * Works on any non-power-of-two length and any Vulkan 1.1 device (no
+ * subgroup extensions required).
+ */
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf     { uint in_words[]; };
+layout(set = 0, binding = 1)          buffer OutBuf    { uint out_words[]; };
+layout(set = 0, binding = 2)          buffer TotalsBuf { uint totals[]; };
+
+layout(push_constant) uniform Push {
+  uint op;          /* 0 = cumsum, 1 = cumprod */
+  uint in_dtype;    /* 0 = f32, 1 = u8, 2 = u16, 3 = i32 */
+  uint stage;       /* 0 = block scan, 1 = add/mul carried block totals */
+  uint has_totals;  /* 1 when nblocks > 1 in stage 0 */
+  uint len;
+  uint inner;
+  uint nblocks;
+  uint total_groups;
+  uint group_off;
+} pc;
+
+shared uint s0[256];
+shared uint s1[256];
+
+uint load_in(uint idx) {
+  if (pc.in_dtype == 1u) {
+    return (in_words[idx >> 2u] >> ((idx & 3u) << 3u)) & 0xFFu;
+  } else if (pc.in_dtype == 2u) {
+    return (in_words[idx >> 1u] >> ((idx & 1u) << 4u)) & 0xFFFFu;
+  }
+  return in_words[idx];
+}
+
+uint combine(uint a, uint b) {
+  if (pc.in_dtype == 0u) {
+    float fa = uintBitsToFloat(a);
+    float fb = uintBitsToFloat(b);
+    return floatBitsToUint(pc.op == 0u ? (fa + fb) : (fa * fb));
+  }
+  int sa = int(a);
+  int sb = int(b);
+  return uint(pc.op == 0u ? (sa + sb) : (sa * sb));
+}
+
+uint identity_val() {
+  if (pc.op == 0u) return 0u;
+  return pc.in_dtype == 0u ? floatBitsToUint(1.0) : 1u;
+}
+
+void main() {
+  uint g = pc.group_off + gl_WorkGroupID.x;
+  if (g >= pc.total_groups) return;
+
+  uint lid = gl_LocalInvocationID.x;
+  uint slice_idx = g / pc.nblocks;
+  uint block_idx = g - slice_idx * pc.nblocks;
+  uint o = slice_idx / pc.inner;
+  uint i = slice_idx - o * pc.inner;
+  uint pos = (block_idx << 8u) + lid;
+
+  if (pc.stage == 1u) {
+    if (block_idx == 0u || pos >= pc.len) return;
+    uint elem_idx = (o * pc.len + pos) * pc.inner + i;
+    uint carry = totals[slice_idx * pc.nblocks + (block_idx - 1u)];
+    out_words[elem_idx] = combine(carry, out_words[elem_idx]);
+    return;
+  }
+
+  uint val = identity_val();
+  if (pos < pc.len) {
+    uint elem_idx = (o * pc.len + pos) * pc.inner + i;
+    val = load_in(elem_idx);
+  }
+  s0[lid] = val;
+  barrier();
+
+  /* 8-step inclusive Hillis-Steele scan (offsets 1, 2, 4, 8, 16, 32, 64, 128). */
+  s1[lid] = (lid >= 1u)   ? combine(s0[lid - 1u],   s0[lid]) : s0[lid]; barrier();
+  s0[lid] = (lid >= 2u)   ? combine(s1[lid - 2u],   s1[lid]) : s1[lid]; barrier();
+  s1[lid] = (lid >= 4u)   ? combine(s0[lid - 4u],   s0[lid]) : s0[lid]; barrier();
+  s0[lid] = (lid >= 8u)   ? combine(s1[lid - 8u],   s1[lid]) : s1[lid]; barrier();
+  s1[lid] = (lid >= 16u)  ? combine(s0[lid - 16u],  s0[lid]) : s0[lid]; barrier();
+  s0[lid] = (lid >= 32u)  ? combine(s1[lid - 32u],  s1[lid]) : s1[lid]; barrier();
+  s1[lid] = (lid >= 64u)  ? combine(s0[lid - 64u],  s0[lid]) : s0[lid]; barrier();
+  s0[lid] = (lid >= 128u) ? combine(s1[lid - 128u], s1[lid]) : s1[lid]; barrier();
+
+  if (pos < pc.len) {
+    uint elem_idx = (o * pc.len + pos) * pc.inner + i;
+    out_words[elem_idx] = s0[lid];
+  }
+  if (pc.has_totals != 0u && lid == 255u) {
+    totals[slice_idx * pc.nblocks + block_idx] = s0[255u];
+  }
+}

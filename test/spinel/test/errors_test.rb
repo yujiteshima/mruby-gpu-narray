@@ -229,3 +229,22 @@ puts error_of { GPU::SFloat.rand(2, seed: "42") }
 puts error_of { GPU::SFloat.rand(2, seed: 2**70) }
 puts error_of { GPU::SFloat.rand_norm(2, seed: nil).shape }
 puts error_of { GPU::SFloat.rand_norm(2, seed: 1.5) }
+
+puts "== parallel primitives"
+puts error_of { c.cumsum }
+puts error_of { c.cumprod }
+puts error_of { c.sort }
+puts error_of { c.argsort }
+puts error_of { c.median }
+puts error_of { c.histogram }
+puts error_of { GPU.histogram("bad") }
+puts error_of { GPU.histogram(c) }
+puts error_of { a.cumsum(axis: 3) }
+puts error_of { a.sort(axis: "0") }
+puts error_of { a.median(axis: -3) }
+puts error_of { a.histogram(bins: 0) }
+puts error_of { a.histogram(bins: "10") }
+puts error_of { a.histogram(range: "bad") }
+puts error_of { a.histogram(range: [0]) }
+puts error_of { a.histogram(range: [5, 1]) }
+puts error_of { a.histogram(range: [0, Float::INFINITY]) }

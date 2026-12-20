@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 9    # (0 << 16) | 9
+    ffi_const :GPU_NA_API_VERSION, 10   # (0 << 16) | 10
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -165,6 +165,16 @@ module GPU
     ffi_const :GPU_NA_RAND_NORM,    1
     ffi_func :gpu_na_matmul, [:ptr, :ptr], :ptr
     ffi_func :gpu_na_rand,   [:long, :long, :int_array, :long, :int64], :ptr
+
+    # Parallel primitives (scan, sort, argsort, median, histogram)
+    ffi_func :gpu_na_cumsum,           [:ptr, :long, :int64], :ptr
+    ffi_func :gpu_na_cumprod,          [:ptr, :long, :int64], :ptr
+    ffi_func :gpu_na_sort,             [:ptr, :long, :int64], :ptr
+    ffi_func :gpu_na_argsort,          [:ptr, :long, :int64], :ptr
+    ffi_func :gpu_na_median_axis,      [:ptr, :long, :int64, :long], :ptr
+    ffi_func :gpu_na_median_all,       [:ptr, :ptr], :long
+    ffi_func :gpu_na_histogram_edges,  [:ptr, :int64, :long, :double, :double], :ptr
+    ffi_func :gpu_na_histogram_counts, [:ptr, :ptr], :ptr
 
     # .npy files
     ffi_const :GPU_NA_NPY_FLOAT32,        0
@@ -621,6 +631,31 @@ module GPU
       end
     end
 
+    # Parallel primitives: #cumsum, #cumprod, #sort, #argsort, #median, #histogram.
+    def cumsum(axis: nil)
+      NArray.scan_impl(self, checked_handle, 0, axis)
+    end
+
+    def cumprod(axis: nil)
+      NArray.scan_impl(self, checked_handle, 1, axis)
+    end
+
+    def sort(axis: -1)
+      NArray.sort_impl(self, checked_handle, 0, axis)
+    end
+
+    def argsort(axis: -1)
+      NArray.sort_impl(self, checked_handle, 1, axis)
+    end
+
+    def median(axis: nil, keepdims: false)
+      NArray.median_impl(self, checked_handle, axis, keepdims)
+    end
+
+    def histogram(bins: 10, range: nil)
+      NArray.histogram_impl(checked_handle, bins, range)
+    end
+
     # #save_npy(path): write this array as a version 1.0 .npy file and return
     # self. The path is used as given (no ".npy" is appended).
     def save_npy(path)
@@ -922,6 +957,122 @@ module GPU
         raise TypeError, "seed must be an Integer or nil, got #{seed.class}"
       end
       NArray.wrap(klass, GPU::NANative.gpu_na_rand(mode, extents.size, extents, has_seed, seed_val))
+    end
+
+    def self.scan_impl(a, h, op, axis)
+      has_axis = 0
+      ax = 0
+      if axis.nil?
+        has_axis = 0
+      elsif NArray.big?(axis)
+        ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
+        suffix = ndim == 1 ? "" : "s"
+        raise IndexError, "axis #{axis} is out of bounds for an array of #{ndim} dimension#{suffix}"
+      elsif axis.is_a?(Integer)
+        has_axis = 1
+        ax = axis
+      else
+        raise TypeError, "axis must be an Integer or nil, got #{axis.class}"
+      end
+      r = op == 0 ? GPU::NANative.gpu_na_cumsum(h, has_axis, ax)
+                  : GPU::NANative.gpu_na_cumprod(h, has_axis, ax)
+      GPU.raise_last if r == nil
+      out_dtype = GPU::Native.gpu_core_buffer_dtype(r)
+      klass = out_dtype == GPU::Native.gpu_core_buffer_dtype(h) ? a.class : NArray.dtype_class(out_dtype)
+      NArray.wrap(klass, r)
+    end
+
+    def self.sort_impl(a, h, mode, axis)
+      has_axis = 0
+      ax = 0
+      if axis.nil?
+        has_axis = 0
+      elsif NArray.big?(axis)
+        ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
+        suffix = ndim == 1 ? "" : "s"
+        raise IndexError, "axis #{axis} is out of bounds for an array of #{ndim} dimension#{suffix}"
+      elsif axis.is_a?(Integer)
+        has_axis = 1
+        ax = axis
+      else
+        raise TypeError, "axis must be an Integer or nil, got #{axis.class}"
+      end
+      if mode == 0
+        NArray.wrap(a.class, GPU::NANative.gpu_na_sort(h, has_axis, ax))
+      else
+        NArray.wrap(GPU::Int32, GPU::NANative.gpu_na_argsort(h, has_axis, ax))
+      end
+    end
+
+    def self.median_impl(a, h, axis, keepdims)
+      if axis.nil? && !keepdims
+        fout = IO::Buffer.new(8)
+        GPU.raise_last if GPU::NANative.gpu_na_median_all(h, fout) != 0
+        return fout.get_value(:f64, 0)
+      end
+      kd = keepdims ? 1 : 0
+      ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
+      suffix = ndim == 1 ? "" : "s"
+      has_axis = 0
+      ax = 0
+      all_axes = false
+      if axis.nil?
+        has_axis = 0
+        all_axes = true
+      elsif NArray.big?(axis)
+        raise IndexError, "axis #{axis} is out of bounds for an array of #{ndim} dimension#{suffix}"
+      elsif axis.is_a?(Integer)
+        has_axis = 1
+        ax = axis
+        all_axes = (ndim == 1 && (axis == 0 || axis == -1))
+      else
+        raise TypeError, "axis must be an Integer or nil, got #{axis.class}"
+      end
+      if all_axes && kd == 0
+        fout = IO::Buffer.new(8)
+        GPU.raise_last if GPU::NANative.gpu_na_median_all(h, fout) != 0
+        return fout.get_value(:f64, 0)
+      end
+      r = GPU::NANative.gpu_na_median_axis(h, has_axis, ax, kd)
+      GPU.raise_last if r == nil
+      klass = GPU::Native.gpu_core_buffer_dtype(h) == GPU::Native::GPU_CORE_DTYPE_FLOAT32 ? a.class : GPU::SFloat
+      NArray.wrap(klass, r)
+    end
+
+    def self.histogram_impl(h, bins, range)
+      nbins = 10
+      if NArray.big?(bins)
+        raise ArgumentError, "histogram: bins #{bins} is outside 1 .. 2147483646"
+      elsif bins.is_a?(Integer)
+        nbins = bins
+      else
+        raise TypeError, "bins must be an Integer, got #{bins.class}"
+      end
+      has_range = 0
+      rlo = 0.0
+      rhi = 0.0
+      if range.nil?
+        has_range = 0
+      elsif range.is_a?(Array)
+        if range.length != 2
+          raise ArgumentError, "range must be a 2-element Array [min, max], got length #{range.length}"
+        end
+        v0 = range[0]
+        v1 = range[1]
+        if (v0.is_a?(Integer) || v0.is_a?(Float)) && (v1.is_a?(Integer) || v1.is_a?(Float))
+          rlo = v0.to_f
+          rhi = v1.to_f
+          has_range = 1
+        else
+          bad = (v0.is_a?(Integer) || v0.is_a?(Float)) ? v1 : v0
+          raise TypeError, "range endpoints must be Numeric, got #{bad.class}"
+        end
+      else
+        raise TypeError, "range must be a 2-element Array or nil, got #{range.class}"
+      end
+      edges = NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_histogram_edges(h, nbins, has_range, rlo, rhi))
+      counts = NArray.wrap(GPU::Int32, GPU::NANative.gpu_na_histogram_counts(h, edges.handle))
+      [counts, edges]
     end
 
     def self.axis_arg(h, axis)
@@ -1619,6 +1770,14 @@ module GPU
 
   def self.rand_norm(*shape, seed: nil)
     GPU::SFloat.rand_norm(*shape, seed: seed)
+  end
+
+  def self.histogram(a, bins: 10, range: nil)
+    if a.is_a?(NArray) && NArray.buffer?(a)
+      NArray.histogram_impl(a.handle, bins, range)
+    else
+      raise TypeError, "GPU.histogram expects a GPU::NArray, got #{a.class}"
+    end
   end
 
   # GPU.unravel_index(indices, shape): row-major coordinates of flat indices.
