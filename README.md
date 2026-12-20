@@ -104,8 +104,9 @@ for the details and what happens when a feature is missing. The same source runs
 on Linux and macOS; on macOS, `build_config.rb` points at Homebrew's Vulkan
 include/lib paths.
 
-Scalar arithmetic is supported with the **array on the left** (`a * 2`). The reverse
-(`2 * a`) raises `TypeError` — full numeric coercion is future work (see Roadmap).
+Scalar arithmetic and comparisons work with the scalar on either side (`a * 2` or
+`2.0 * a`, `1.0 - a`, `1.0 / a`, `1 < a`) via Ruby's `coerce` protocol, on both
+mruby and Spinel.
 
 ## Examples
 
@@ -304,7 +305,31 @@ Float arithmetic is IEEE float32, as before.
 | integer array with a Float | `SFloat` (Numo and NumPy give float64, which this gem does not have) |
 | `SFloat` with any number | `SFloat` |
 
-The scalar goes on the right: `a * 2`, not `2 * a` (`TypeError`).
+Scalars work on either side (`a * 2` or `2.0 * a`, `1 + a`, `1.0 - a`, `1.0 / a`,
+including `GPU::SComplex`) via `#coerce`.
+
+### Element-wise math, comparisons, and `GPU.where`
+
+- **Math methods on real arrays**: `a.sin`, `a.cos`, `a.sqrt`, `a.exp`, `a.log`
+  return a `GPU::SFloat` of the same shape (converting integer arrays to float32
+  first), handling IEEE-754 special values (`NaN`, `±Inf`, `±0.0`, negative inputs
+  to `sqrt`/`log`) consistently with NumPy across Vulkan drivers.
+- **`a.abs`**: returns `GPU::SFloat` (`hypot(re, im)`) on `GPU::SComplex`, and
+  keeps the receiver's dtype on real arrays (`SFloat`, `Int32` with `INT32_MIN`
+  wrapping as in NumPy, `UInt8`, `UInt16`).
+- **Element-wise comparisons**: `a.eq(b)`, `a.ne(b)`, `a.lt(b)`/`a < b`,
+  `a.le(b)`/`a <= b`, `a.gt(b)`/`a > b`, `a.ge(b)`/`a >= b` (with NumPy
+  broadcasting, mixed real dtypes, and scalars on either side via `#coerce`) return
+  a `GPU::UInt8` mask (`0` or `1`). Floating-point comparisons follow IEEE-754 /
+  NumPy `NaN` rules (`NaN != x` is `1`, all other comparisons with `NaN` are `0`).
+  Ruby's `==` and `!=` stay object identity so `Array`, `Hash`, and `case` equality
+  continue to work as expected (the same convention as Numo::NArray).
+- **`GPU.where(cond, a, b)`**: element-wise `cond ? a : b` with 3-way NumPy
+  broadcasting across `cond`, `a`, and `b`, where `a` and `b` may each be a real
+  `GPU::NArray` or a scalar (`Integer`/`Float`). Non-zero elements of `cond`
+  (including `NaN` for `SFloat`; `±0.0` is false) select `a`, zero selects `b`.
+  Output dtype promotes from `a` and `b` (`Int32` when both are Integer scalars,
+  `SFloat` when either is Float).
 
 These are Numo's results, except for the Float scalar. `Int32` with `SFloat` gives
 `SFloat`, as in Numo, where NumPy gives float64: integers above 2<sup>24</sup> lose

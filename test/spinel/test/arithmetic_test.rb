@@ -85,3 +85,47 @@ show((f.mean * 2).to_i)
 show a.mean.class
 show((a.mean * 2).to_i)
 show((GPU::SFloat.new(1024).fill(0.25).sum * 4).to_i)
+
+puts "== math functions"
+mf = GPU::SFloat[0.0, 1.0, 4.0, 9.0]
+show [mf.sqrt.class, mf.sqrt.cast_to(GPU::Int32).to_a]
+show((GPU::SFloat[0.0].sin * 1000).cast_to(GPU::Int32).to_a)
+show((GPU::SFloat[0.0].cos * 1000).cast_to(GPU::Int32).to_a)
+show((GPU::SFloat[0.0].exp * 1000).cast_to(GPU::Int32).to_a)
+show((GPU::SFloat[1.0].log * 1000).cast_to(GPU::Int32).to_a)
+show [GPU::Int32[-5, 0, 7].abs.class, GPU::Int32[-5, 0, 7].abs.to_a]
+show [GPU::UInt8[0, 255].abs.class, GPU::UInt8[0, 255].abs.to_a]
+show [GPU::SFloat[-2.0, 3.0].abs.class, GPU::SFloat[-2.0, 3.0].abs.cast_to(GPU::Int32).to_a]
+
+puts "== comparisons and GPU.where"
+c1 = GPU::Int32[1, 2, 3, 4]
+c2 = GPU::Int32[2, 2, 1, 4]
+show [c1.eq(c2).class, c1.eq(c2).to_a]
+show c1.ne(c2).to_a
+show((c1 < c2).to_a)
+show((c1 <= c2).to_a)
+show((c1 > c2).to_a)
+show((c1 >= c2).to_a)
+show((c1 > 2).to_a)
+show [c1 == c1, c1 == c2, c1 != c2]
+show [GPU.where(c1 > 2, c1, 0).class, GPU.where(c1 > 2, c1, 0).to_a]
+show [GPU.where(c1 > 2, 10, c1).class, GPU.where(c1 > 2, 10, c1).to_a]
+show [GPU.where(c1 > 2, 1, -1).class, GPU.where(c1 > 2, 1, -1).to_a]
+show [GPU.where(GPU::UInt8[[1], [0]], GPU::Int32[10, 20], GPU::Int32[[100, 200], [300, 400]]).to_a]
+
+puts "== left-hand scalar coerce"
+ls = GPU::SFloat[1.0, 2.0, 4.0]
+show [((2.0 * ls).class), (2.0 * ls).cast_to(GPU::Int32).to_a]
+show((1 + ls).cast_to(GPU::Int32).to_a)
+show((5.0 - ls).cast_to(GPU::Int32).to_a)
+show((8.0 / ls).cast_to(GPU::Int32).to_a)
+show [(10 - GPU::Int32[1, 2, 3]).class, (10 - GPU::Int32[1, 2, 3]).to_a]
+show [(10 / GPU::Int32[3, -3, 0]).class, (10 / GPU::Int32[3, -3, 0]).to_a]
+show [(1 - GPU::UInt8[2, 0]).class, (1 - GPU::UInt8[2, 0]).to_a]
+show((2 < ls).to_a)
+show((2 <= ls).to_a)
+show((2 > ls).to_a)
+show((2 >= ls).to_a)
+cz = GPU::SComplex.cast([[1.0, 2.0]])
+show [(1.0 - cz).class, (1.0 - cz).real.cast_to(GPU::Int32).to_a, (1.0 - cz).imag.cast_to(GPU::Int32).to_a]
+show [(5.0 / cz).class, (5.0 / cz).real.cast_to(GPU::Int32).to_a, (5.0 / cz).imag.cast_to(GPU::Int32).to_a]

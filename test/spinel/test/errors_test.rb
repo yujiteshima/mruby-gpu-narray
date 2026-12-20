@@ -180,3 +180,22 @@ puts error_of { GPU::UInt8.frombuffer("ab", offset: 3) }
 puts error_of { GPU::SFloat.frombuffer("abc") }
 puts error_of { GPU::SComplex.frombuffer("abcd") }
 puts error_of { GPU::UInt16.frombuffer("abcd", count: 3) }
+
+puts "== math, comparisons, where, and coerce"
+puts error_of { c.sin }
+puts error_of { c.cos }
+puts error_of { c.sqrt }
+puts error_of { c.exp }
+puts error_of { c.log }
+puts error_of { c < 1 }
+puts error_of { c.eq(1) }
+puts error_of { a < "1" }
+puts error_of { a.eq(c) }
+puts error_of { a < GPU::Int32.new(3, 2) }
+puts error_of { GPU.where("bad", 1, 0) }
+puts error_of { GPU.where(GPU::UInt8[1], "bad", 0) }
+puts error_of { GPU.where(GPU::UInt8[1], 1, nil) }
+puts error_of { GPU.where(c, 1, 0) }
+puts error_of { GPU.where(GPU::UInt8[1, 0], GPU::Int32[1, 2, 3], 0) }
+puts error_of { a.coerce("x") }
+puts error_of { 2**40 - a }

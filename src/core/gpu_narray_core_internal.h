@@ -48,6 +48,8 @@ typedef enum {
   PIPE_ELEMENTWISE_I32,                        /* 3: writes int32 */
   PIPE_COMPLEX,                                /* 3: complex arithmetic, conj, abs */
   PIPE_REDUCE,                                 /* 2: sum, mean, max, min, argmax, argmin along an axis */
+  PIPE_COMPARE,                                /* 3: element-wise comparisons -> packed uint8 */
+  PIPE_WHERE,                                  /* 4: ternary selection cond ? a : b */
   PIPE_SUM,                                    /* 2: float partial sums   */
   PIPE_SUM_INT,                                /* 2: 64-bit integer partial sums */
   PIPE_FFT_BITREV,                             /* 2: real or complex -> bit-reversed complex */
@@ -60,35 +62,54 @@ typedef enum {
   PIPE_COUNT
 } PipeId;
 
-/* The modules come first: PIPE_ELEMENTWISE_F32 to PIPE_REDUCE. */
-enum { PIPE_MODULE_COUNT = PIPE_REDUCE + 1 };
+/* The modules come first: PIPE_ELEMENTWISE_F32 to PIPE_WHERE. */
+enum { PIPE_MODULE_COUNT = PIPE_WHERE + 1 };
 
 /* What one element-wise pipeline does. Each field but `out` is a
  * specialization constant of elementwise.comp and complex.comp, with its
  * index here as its constant_id; `out` chooses the module: the element-wise
- * build that writes that dtype, ELEMENTWISE_OUT_COMPLEX for complex.comp, or
- * ELEMENTWISE_OUT_REDUCE for reduce.comp, whose six constants are its own
- * (op, in, stage, split, axis, pow2: see ReducePush). The shaders test none
- * of this while they run: see the comment at the top of elementwise.comp. */
-enum { ELEMENTWISE_OP_COPY = 4 };   /* after GPU_NA_ADD .. GPU_NA_DIV */
-enum { ELEMENTWISE_OP_CONJ = 5, ELEMENTWISE_OP_ABS = 6 };   /* complex.comp only */
-enum { ELEMENTWISE_B_NONE = 0, ELEMENTWISE_B_SCALAR, ELEMENTWISE_B_ARRAY };
+ * build that writes that dtype, ELEMENTWISE_OUT_COMPLEX for complex.comp,
+ * ELEMENTWISE_OUT_REDUCE for reduce.comp, ELEMENTWISE_OUT_COMPARE for
+ * compare.comp, or ELEMENTWISE_OUT_WHERE for where.comp. The shaders test
+ * none of this while they run: see the comment at the top of elementwise.comp. */
+enum {
+  ELEMENTWISE_OP_COPY = 4,    /* after GPU_NA_ADD .. GPU_NA_DIV */
+  ELEMENTWISE_OP_ABS  = 5,    /* real abs in elementwise.comp */
+  ELEMENTWISE_OP_SIN  = 6,    /* elementwise.comp (OUT_F32) */
+  ELEMENTWISE_OP_COS  = 7,
+  ELEMENTWISE_OP_SQRT = 8,
+  ELEMENTWISE_OP_EXP  = 9,
+  ELEMENTWISE_OP_LOG  = 10
+};
+enum { ELEMENTWISE_OP_CONJ = 5, ELEMENTWISE_OP_COMPLEX_ABS = 6 };   /* complex.comp only */
+enum { ELEMENTWISE_B_NONE = 0, ELEMENTWISE_B_SCALAR, ELEMENTWISE_B_ARRAY, ELEMENTWISE_B_LSCALAR };
 enum { ELEMENTWISE_SPEC_COUNT = 6 };
 /* The module of complex.comp, as `out`; and in complex.comp, the value of
  * adtype or bdtype that stands for a complex operand. */
 enum { ELEMENTWISE_OUT_COMPLEX = PIPE_COMPLEX - PIPE_ELEMENTWISE_F32, ELEMENTWISE_DTYPE_COMPLEX = 4 };
-/* The module of reduce.comp, as `out`. */
-enum { ELEMENTWISE_OUT_REDUCE = PIPE_REDUCE - PIPE_ELEMENTWISE_F32 };
+/* The module of reduce.comp, compare.comp, and where.comp, as `out`. */
+enum {
+  ELEMENTWISE_OUT_REDUCE  = PIPE_REDUCE  - PIPE_ELEMENTWISE_F32,
+  ELEMENTWISE_OUT_COMPARE = PIPE_COMPARE - PIPE_ELEMENTWISE_F32,
+  ELEMENTWISE_OUT_WHERE   = PIPE_WHERE   - PIPE_ELEMENTWISE_F32
+};
+enum { WHERE_SCALAR = 4 };
 typedef struct {
   uint32_t spec[ELEMENTWISE_SPEC_COUNT];   /* op, adtype, bdtype, bkind, rank, pow2 */
   uint32_t out;
 } ElementwiseVariant;
 
-/* The push-constant block of elementwise.comp and complex.comp. */
+/* The push-constant block of elementwise.comp, complex.comp, and compare.comp. */
 typedef struct {
   uint32_t n, scalar, aoff, pad;
   uint32_t oshape[4], astr[4], bstr[4];
 } ElementwisePush;
+
+/* The push-constant block of where.comp (80 bytes). */
+typedef struct {
+  uint32_t n, ascalar, bscalar, pad;
+  uint32_t oshape[4], cstr[4], astr[4], bstr[4];
+} WherePush;
 
 /* The push-constant block of reduce.comp (its comment says what a pass
  * does): M outputs, `len` elements along the axis, one every `inner`, up to
@@ -180,6 +201,10 @@ long na_check_complex_partner(uint32_t ndim);
  * float32. A new complex array, or NULL. */
 gpu_core_buffer *na_complex_binop(long op, gpu_core_buffer *a, gpu_core_buffer *b, const char *label);
 gpu_core_buffer *na_complex_scalar(long op, gpu_core_buffer *a, uint32_t scalar, const char *label);
+gpu_core_buffer *na_complex_lscalar(long op, uint32_t scalar, gpu_core_buffer *a, const char *label);
+
+/* Real element-wise abs (gpu_narray_core.c), called by gpu_na_abs for non-complex arrays. */
+gpu_core_buffer *na_real_abs(gpu_core_buffer *a);
 
 /* ---- Spectra (gpu_narray_fft.c) ---- */
 

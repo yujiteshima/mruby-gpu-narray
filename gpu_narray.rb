@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 6    # (0 << 16) | 6
+    ffi_const :GPU_NA_API_VERSION, 7    # (0 << 16) | 7
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -65,10 +65,37 @@ module GPU
     ffi_const :GPU_NA_SUB, 1
     ffi_const :GPU_NA_MUL, 2
     ffi_const :GPU_NA_DIV, 3
-    ffi_func :gpu_na_binop,       [:long, :ptr, :ptr], :ptr
-    ffi_func :gpu_na_binop_int,   [:long, :ptr, :int64], :ptr
-    ffi_func :gpu_na_binop_float, [:long, :ptr, :double], :ptr
-    ffi_func :gpu_na_neg,         [:ptr], :ptr
+    ffi_func :gpu_na_binop,        [:long, :ptr, :ptr], :ptr
+    ffi_func :gpu_na_binop_int,    [:long, :ptr, :int64], :ptr
+    ffi_func :gpu_na_binop_float,  [:long, :ptr, :double], :ptr
+    ffi_func :gpu_na_rbinop_int,   [:long, :int64, :ptr], :ptr
+    ffi_func :gpu_na_rbinop_float, [:long, :double, :ptr], :ptr
+    ffi_func :gpu_na_neg,          [:ptr], :ptr
+
+    # Element-wise math
+    ffi_const :GPU_NA_MATH_SIN,  0
+    ffi_const :GPU_NA_MATH_COS,  1
+    ffi_const :GPU_NA_MATH_SQRT, 2
+    ffi_const :GPU_NA_MATH_EXP,  3
+    ffi_const :GPU_NA_MATH_LOG,  4
+    ffi_func :gpu_na_math, [:long, :ptr], :ptr
+
+    # Comparisons
+    ffi_const :GPU_NA_CMP_EQ, 0
+    ffi_const :GPU_NA_CMP_NE, 1
+    ffi_const :GPU_NA_CMP_LT, 2
+    ffi_const :GPU_NA_CMP_LE, 3
+    ffi_const :GPU_NA_CMP_GT, 4
+    ffi_const :GPU_NA_CMP_GE, 5
+    ffi_func :gpu_na_cmp,       [:long, :ptr, :ptr], :ptr
+    ffi_func :gpu_na_cmp_int,   [:long, :ptr, :int64], :ptr
+    ffi_func :gpu_na_cmp_float, [:long, :ptr, :double], :ptr
+
+    # Selection (GPU.where)
+    ffi_func :gpu_na_where_bb, [:ptr, :ptr, :ptr], :ptr
+    ffi_func :gpu_na_where_bs, [:ptr, :ptr, :long, :int64, :double], :ptr
+    ffi_func :gpu_na_where_sb, [:ptr, :long, :int64, :double, :ptr], :ptr
+    ffi_func :gpu_na_where_ss, [:ptr, :long, :int64, :double, :long, :int64, :double], :ptr
 
     # Copies
     ffi_func :gpu_na_cast,    [:ptr, :long], :ptr
@@ -362,9 +389,85 @@ module GPU
       NArray.binop(self, GPU::NANative::GPU_NA_DIV, "/", other)
     end
 
+    def __rsub__(scalar)
+      NArray.rbinop(self, GPU::NANative::GPU_NA_SUB, "-", scalar)
+    end
+
+    def __rdiv__(scalar)
+      NArray.rbinop(self, GPU::NANative::GPU_NA_DIV, "/", scalar)
+    end
+
     # #-@: negation, as a * -1. On the unsigned dtypes it wraps around.
     def -@
       NArray.wrap(self.class, GPU::NANative.gpu_na_neg(checked_handle))
+    end
+
+    # Element-wise math on real arrays -> GPU::SFloat.
+    def sin
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_math(GPU::NANative::GPU_NA_MATH_SIN, checked_handle))
+    end
+
+    def cos
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_math(GPU::NANative::GPU_NA_MATH_COS, checked_handle))
+    end
+
+    def sqrt
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_math(GPU::NANative::GPU_NA_MATH_SQRT, checked_handle))
+    end
+
+    def exp
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_math(GPU::NANative::GPU_NA_MATH_EXP, checked_handle))
+    end
+
+    def log
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_math(GPU::NANative::GPU_NA_MATH_LOG, checked_handle))
+    end
+
+    def abs
+      h = checked_handle
+      klass = GPU::NANative.gpu_na_is_complex(h) != 0 ? GPU::SFloat : self.class
+      NArray.wrap(klass, GPU::NANative.gpu_na_abs(h))
+    end
+
+    # Element-wise comparisons -> GPU::UInt8 (0 or 1).
+    def eq(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_EQ, "eq", other)
+    end
+
+    def ne(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_NE, "ne", other)
+    end
+
+    def lt(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_LT, "<", other)
+    end
+
+    def le(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_LE, "<=", other)
+    end
+
+    def gt(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_GT, ">", other)
+    end
+
+    def ge(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_GE, ">=", other)
+    end
+
+    def <(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_LT, "<", other)
+    end
+
+    def <=(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_LE, "<=", other)
+    end
+
+    def >(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_GT, ">", other)
+    end
+
+    def >=(other)
+      NArray.cmp(self, GPU::NANative::GPU_NA_CMP_GE, ">=", other)
     end
 
     # #reshape(2, 3), #reshape([2, 3]): a new array with the same elements in
@@ -1066,8 +1169,131 @@ module GPU
         return NArray.wrap(klass, GPU::NANative.gpu_na_binop_float(op, a.handle, other.to_f))
       end
       raise TypeError,
-            "GPU::NArray##{sym} expects an NArray or a Numeric on the right " \
-            "(write `narray #{sym} scalar`, not `scalar #{sym} narray`); got #{other.class}"
+            "GPU::NArray##{sym} expects a GPU::NArray or a Numeric, got #{other.class}"
+    end
+
+    def self.rbinop(a, op, sym, scalar)
+      ah = a.handle
+      float32 = GPU::Native.gpu_core_buffer_dtype(ah) == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+      if scalar.is_a?(Integer)
+        if !float32
+          raise RangeError, "integer scalar #{scalar} does not fit in 32 bits" if NArray.big?(scalar)
+          return NArray.wrap(a.class, GPU::NANative.gpu_na_rbinop_int(op, scalar, ah))
+        end
+        return NArray.wrap(a.class, GPU::NANative.gpu_na_rbinop_float(op, scalar.to_f, ah))
+      elsif scalar.is_a?(Float)
+        klass = float32 ? a.class : GPU::SFloat
+        return NArray.wrap(klass, GPU::NANative.gpu_na_rbinop_float(op, scalar, ah))
+      end
+      raise TypeError,
+            "GPU::NArray##{sym} expects a GPU::NArray or a Numeric, got #{scalar.class}"
+    end
+
+    def self.cmp(a, op, sym, other)
+      ah = a.handle
+      if NArray.buffer?(other)
+        return NArray.wrap(GPU::UInt8, GPU::NANative.gpu_na_cmp(op, ah, other.handle))
+      end
+      float32 = GPU::Native.gpu_core_buffer_dtype(ah) == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+      if other.is_a?(Integer)
+        if !float32
+          raise RangeError, "integer scalar #{other} does not fit in 32 bits" if NArray.big?(other)
+          return NArray.wrap(GPU::UInt8, GPU::NANative.gpu_na_cmp_int(op, ah, other))
+        end
+        return NArray.wrap(GPU::UInt8, GPU::NANative.gpu_na_cmp_float(op, ah, other.to_f))
+      elsif other.is_a?(Float)
+        return NArray.wrap(GPU::UInt8, GPU::NANative.gpu_na_cmp_float(op, ah, other))
+      end
+      raise TypeError,
+            "GPU::NArray##{sym} expects a GPU::NArray or a Numeric, got #{other.class}"
+    end
+
+    def self.dtype_class_for(dtype)
+      if dtype == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+        GPU::SFloat
+      elsif dtype == GPU::Native::GPU_CORE_DTYPE_UINT8
+        GPU::UInt8
+      elsif dtype == GPU::Native::GPU_CORE_DTYPE_UINT16
+        GPU::UInt16
+      else
+        GPU::Int32
+      end
+    end
+
+    def self.where_impl(cond, a, b)
+      unless NArray.buffer?(cond)
+        raise TypeError, "GPU.where expects a GPU::NArray condition, got #{cond.class}"
+      end
+      ch = cond.handle
+      a_buf = NArray.buffer?(a)
+      b_buf = NArray.buffer?(b)
+      unless a_buf || a.is_a?(Integer) || a.is_a?(Float)
+        raise TypeError, "GPU.where expects a GPU::NArray or a Numeric, got #{a.class}"
+      end
+      unless b_buf || b.is_a?(Integer) || b.is_a?(Float)
+        raise TypeError, "GPU.where expects a GPU::NArray or a Numeric, got #{b.class}"
+      end
+
+      if a_buf && b_buf
+        ah = a.handle
+        bh = b.handle
+        out = GPU::NANative.gpu_na_where_bb(ch, ah, bh)
+        GPU.raise_last if out == nil
+        odt = GPU::Native.gpu_core_buffer_dtype(out)
+        klass = odt == GPU::Native.gpu_core_buffer_dtype(ah) ? a.class : b.class
+        return NArray.wrap(klass, out)
+      elsif a_buf
+        ah = a.handle
+        adt = GPU::Native.gpu_core_buffer_dtype(ah)
+        out = nil
+        if b.is_a?(Float)
+          out = GPU::NANative.gpu_na_where_bs(ch, ah, 1, 0, b)
+        elsif b.is_a?(Integer)
+          if adt == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+            out = GPU::NANative.gpu_na_where_bs(ch, ah, 1, 0, b.to_f)
+          else
+            raise RangeError, "integer scalar #{b} does not fit in 32 bits" if NArray.big?(b)
+            out = GPU::NANative.gpu_na_where_bs(ch, ah, 0, b, 0.0)
+          end
+        end
+        GPU.raise_last if out == nil
+        odt = GPU::Native.gpu_core_buffer_dtype(out)
+        klass = odt == adt ? a.class : NArray.dtype_class_for(odt)
+        return NArray.wrap(klass, out)
+      elsif b_buf
+        bh = b.handle
+        bdt = GPU::Native.gpu_core_buffer_dtype(bh)
+        out = nil
+        if a.is_a?(Float)
+          out = GPU::NANative.gpu_na_where_sb(ch, 1, 0, a, bh)
+        elsif a.is_a?(Integer)
+          if bdt == GPU::Native::GPU_CORE_DTYPE_FLOAT32
+            out = GPU::NANative.gpu_na_where_sb(ch, 1, 0, a.to_f, bh)
+          else
+            raise RangeError, "integer scalar #{a} does not fit in 32 bits" if NArray.big?(a)
+            out = GPU::NANative.gpu_na_where_sb(ch, 0, a, 0.0, bh)
+          end
+        end
+        GPU.raise_last if out == nil
+        odt = GPU::Native.gpu_core_buffer_dtype(out)
+        klass = odt == bdt ? b.class : NArray.dtype_class_for(odt)
+        return NArray.wrap(klass, out)
+      else
+        out = nil
+        if a.is_a?(Float) && b.is_a?(Float)
+          out = GPU::NANative.gpu_na_where_ss(ch, 1, 0, a, 1, 0, b)
+        elsif a.is_a?(Float) && b.is_a?(Integer)
+          out = GPU::NANative.gpu_na_where_ss(ch, 1, 0, a, 1, 0, b.to_f)
+        elsif a.is_a?(Integer) && b.is_a?(Float)
+          out = GPU::NANative.gpu_na_where_ss(ch, 1, 0, a.to_f, 1, 0, b)
+        elsif a.is_a?(Integer) && b.is_a?(Integer)
+          raise RangeError, "integer scalar #{a} does not fit in 32 bits" if NArray.big?(a)
+          raise RangeError, "integer scalar #{b} does not fit in 32 bits" if NArray.big?(b)
+          out = GPU::NANative.gpu_na_where_ss(ch, 0, a, 0.0, 0, b, 0.0)
+        end
+        GPU.raise_last if out == nil
+        return NArray.wrap(NArray.dtype_class_for(GPU::Native.gpu_core_buffer_dtype(out)), out)
+      end
     end
   end
 
@@ -1238,6 +1464,11 @@ module GPU
       n = NArray.integer_arg(count)
       NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_power_spectrum(checked_handle, n))
     end
+  end
+
+  # GPU.where(cond, a, b): element-wise selection with 3-way broadcasting.
+  def self.where(cond, a, b)
+    NArray.where_impl(cond, a, b)
   end
 
   # GPU.unravel_index(indices, shape): row-major coordinates of flat indices.

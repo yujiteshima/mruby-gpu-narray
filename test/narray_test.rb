@@ -179,9 +179,7 @@ end
 assert_raise("shape mismatch -> GPU::ShapeError", GPU::ShapeError) do
   GPU::SFloat[1, 2, 3] + GPU::SFloat[1, 2]
 end
-assert_raise("scalar * narray -> TypeError", TypeError) do
-  2 * GPU::SFloat[1, 2, 3]
-end
+assert_ary("left-hand scalar * narray via coerce", [2.0, 4.0, 6.0], (2 * GPU::SFloat[1, 2, 3]).to_a)
 assert_raise("narray * String -> TypeError", TypeError) do
   GPU::SFloat[1, 2, 3] * "nope"
 end
@@ -2284,6 +2282,221 @@ def run_3d_slice_assign_frombuffer_tests
 end
 
 run_3d_slice_assign_frombuffer_tests
+
+def run_math_compare_where_coerce_tests
+  puts "\n== element-wise math, comparisons, GPU.where, and coerce =="
+  inf = 1.0 / 0.0
+  ninf = -1.0 / 0.0
+  nan = 0.0 / 0.0
+
+  # ---- Element-wise math: sin, cos, sqrt, exp, log, abs ----
+  xs = GPU::SFloat[-3.0, -1.5, -0.5, 0.0, 0.25, 1.0, 2.0, 4.0, 10.0]
+  # Reference values computed with NumPy float32
+  assert_ary("SFloat#sin vs NumPy",
+             [-0.14112000, -0.99749500, -0.47942555, 0.0, 0.24740396, 0.84147102, 0.90929741, -0.75680250, -0.54402107],
+             xs.sin.to_a, 1e-4)
+  assert_ary("SFloat#cos vs NumPy",
+             [-0.98999250, 0.07073720, 0.87758255, 1.0, 0.96891242, 0.54030228, -0.41614681, -0.65364361, -0.83907151],
+             xs.cos.to_a, 1e-4)
+  assert_ary("SFloat#exp vs NumPy",
+             [0.04978707, 0.22313017, 0.60653067, 1.0, 1.28402543, 2.71828175, 7.38905621, 54.598148, 22026.465],
+             xs.exp.to_a, 1e-2)
+
+  sq = xs.sqrt.to_a
+  assert_true("SFloat#sqrt negative -> NaN", sq[0].nan? && sq[1].nan? && sq[2].nan?, sq.inspect)
+  assert_ary("SFloat#sqrt non-negative vs NumPy",
+             [0.0, 0.5, 1.0, 1.41421354, 2.0, 3.16227770], sq[3..8], 1e-5)
+
+  lg = xs.log.to_a
+  assert_true("SFloat#log negative -> NaN, 0 -> -Inf",
+              lg[0].nan? && lg[1].nan? && lg[2].nan? && lg[3] == ninf, lg.inspect)
+  assert_ary("SFloat#log positive vs NumPy",
+             [-1.38629436, 0.0, 0.69314718, 1.38629436, 2.30258512], lg[4..8], 1e-4)
+
+  # Special IEEE-754 inputs for math functions
+  sp = GPU::SFloat[nan, inf, ninf, 0.0, -0.0, 100.0, -200.0]
+  sp_sin = sp.sin.to_a
+  assert_true("sin(NaN, +Inf, -Inf) -> NaN", sp_sin[0].nan? && sp_sin[1].nan? && sp_sin[2].nan?, sp_sin.inspect)
+  sp_cos = sp.cos.to_a
+  assert_true("cos(NaN, +Inf, -Inf) -> NaN", sp_cos[0].nan? && sp_cos[1].nan? && sp_cos[2].nan?, sp_cos.inspect)
+  sp_sqrt = sp.sqrt.to_a
+  assert_true("sqrt(NaN, +Inf, -Inf, +0, -0)",
+              sp_sqrt[0].nan? && sp_sqrt[1] == inf && sp_sqrt[2].nan? && sp_sqrt[3] == 0.0 && sp_sqrt[4] == 0.0,
+              sp_sqrt.inspect)
+  sp_exp = sp.exp.to_a
+  assert_true("exp(NaN, +Inf, -Inf, 100, -200)",
+              sp_exp[0].nan? && sp_exp[1] == inf && sp_exp[2] == 0.0 && sp_exp[5] == inf && sp_exp[6] == 0.0,
+              sp_exp.inspect)
+  sp_log = sp.log.to_a
+  assert_true("log(NaN, +Inf, -Inf, +0, -0)",
+              sp_log[0].nan? && sp_log[1] == inf && sp_log[2].nan? && sp_log[3] == ninf && sp_log[4] == ninf,
+              sp_log.inspect)
+
+  # Math on integer dtypes promotes to GPU::SFloat and preserves multi-dim shape
+  u8m = GPU::UInt8[[0, 1], [4, 9]]
+  assert_eq("UInt8#sqrt class & shape", [GPU::SFloat, [2, 2]], [u8m.sqrt.class, u8m.sqrt.shape])
+  assert_ary("UInt8#sqrt values", [0.0, 1.0, 2.0, 3.0], u8m.sqrt.to_a.flatten, 1e-5)
+  assert_ary("UInt16#exp", [1.0, 2.7182817], GPU::UInt16[0, 1].exp.to_a, 1e-4)
+  assert_ary("Int32#cos", [1.0, 0.5403023], GPU::Int32[0, 1].cos.to_a, 1e-4)
+  assert_ary("Int32#sin", [0.0, 0.8414710], GPU::Int32[0, 1].sin.to_a, 1e-4)
+  assert_ary("Int32#log", [0.0, 0.6931472], GPU::Int32[1, 2].log.to_a, 1e-4)
+
+  # Real #abs keeps dtype (SFloat, Int32, UInt8, UInt16)
+  fa = GPU::SFloat[-3.5, -0.0, 0.0, 2.25, ninf, inf, nan].abs
+  assert_eq("SFloat#abs class", GPU::SFloat, fa.class)
+  fat = fa.to_a
+  assert_true("SFloat#abs values + special",
+              fat[0] == 3.5 && fat[1] == 0.0 && fat[2] == 0.0 && fat[3] == 2.25 &&
+              fat[4] == inf && fat[5] == inf && fat[6].nan?, fat.inspect)
+  ia = GPU::Int32[-5, 0, 7, -2147483648].abs
+  assert_eq("Int32#abs class & values (INT32_MIN wraps)", [GPU::Int32, [5, 0, 7, -2147483648]], [ia.class, ia.to_a])
+  u8a = GPU::UInt8[0, 1, 255].abs
+  assert_eq("UInt8#abs class & values", [GPU::UInt8, [0, 1, 255]], [u8a.class, u8a.to_a])
+  u16a = GPU::UInt16[0, 42, 65535].abs
+  assert_eq("UInt16#abs class & values", [GPU::UInt16, [0, 42, 65535]], [u16a.class, u16a.to_a])
+  assert_eq("empty array math", [GPU::SFloat, [0], []], [GPU::SFloat.new(0).sin.class, GPU::SFloat.new(0).sin.shape, GPU::SFloat.new(0).sin.to_a])
+
+  # ---- Element-wise comparisons -> GPU::UInt8 (0/1) ----
+  ca = GPU::SFloat[1.0, 2.0, 3.0, 4.0]
+  cb = GPU::SFloat[2.0, 2.0, 1.0, 4.0]
+  assert_eq("eq class & values", [GPU::UInt8, [0, 1, 0, 1]], [ca.eq(cb).class, ca.eq(cb).to_a])
+  assert_eq("ne values", [1, 0, 1, 0], ca.ne(cb).to_a)
+  assert_eq("< values", [1, 0, 0, 0], (ca < cb).to_a)
+  assert_eq("<= values", [1, 1, 0, 1], (ca <= cb).to_a)
+  assert_eq("> values", [0, 0, 1, 0], (ca > cb).to_a)
+  assert_eq(">= values", [0, 1, 1, 1], (ca >= cb).to_a)
+  assert_eq("lt/le/gt/ge aliases", [[1, 0, 0, 0], [1, 1, 0, 1], [0, 0, 1, 0], [0, 1, 1, 1]],
+            [ca.lt(cb).to_a, ca.le(cb).to_a, ca.gt(cb).to_a, ca.ge(cb).to_a])
+
+  # Comparisons with scalars, broadcasting, and mixed dtypes
+  assert_eq("SFloat > scalar", [0, 0, 1, 1], (ca > 2.0).to_a)
+  assert_eq("SFloat <= int scalar", [1, 1, 0, 0], (ca <= 2).to_a)
+  assert_eq("Int32 eq scalar", [0, 1, 0], GPU::Int32[-1, 0, 1].eq(0).to_a)
+  assert_eq("UInt8 < UInt16", [1, 0, 0], (GPU::UInt8[10, 200, 255] < GPU::UInt16[100, 200, 100]).to_a)
+  assert_eq("UInt8 > Int32 negative", [1, 1, 0], (GPU::UInt8[0, 5, 10] > GPU::Int32[-1, 0, 10]).to_a)
+  assert_eq("Int32 == SFloat", [1, 0, 1], GPU::Int32[1, 2, 3].eq(GPU::SFloat[1.0, 2.5, 3.0]).to_a)
+  assert_eq("broadcast 2D cmp exact", [[1, 0, 0], [1, 0, 0]],
+            (GPU::Int32[[1, 2, 3], [4, 5, 6]] < GPU::Int32[[2], [5]]).to_a)
+  assert_eq("comparison empty array", [GPU::UInt8, [0], []],
+            [(GPU::SFloat.new(0) < 1.0).class, (GPU::SFloat.new(0) < 1.0).shape, (GPU::SFloat.new(0) < 1.0).to_a])
+
+  # NaN and -0.0 comparison semantics (IEEE-754 / NumPy)
+  cn = GPU::SFloat[nan, 1.0, -0.0, inf]
+  cm = GPU::SFloat[nan, nan, 0.0, inf]
+  assert_eq("NaN eq", [0, 0, 1, 1], cn.eq(cm).to_a)
+  assert_eq("NaN ne", [1, 1, 0, 0], cn.ne(cm).to_a)
+  assert_eq("NaN <", [0, 0, 0, 0], (cn < cm).to_a)
+  assert_eq("NaN <=", [0, 0, 1, 1], (cn <= cm).to_a)
+  assert_eq("NaN >", [0, 0, 0, 0], (cn > cm).to_a)
+  assert_eq("NaN >=", [0, 0, 1, 1], (cn >= cm).to_a)
+  assert_eq("NaN ne scalar", [1, 0, 1, 1], cn.ne(1.0).to_a)
+  assert_eq("NaN < scalar", [0, 0, 1, 0], (cn < 1.0).to_a)
+
+  # Ruby == / != preserved so Array/Hash equality never breaks
+  assert_true("== is identity (same)", ca == ca)
+  assert_true("== is identity (distinct)", !(ca == cb))
+  assert_true("!= is identity", ca != cb)
+  assert_true("Array == works", [ca, cb] == [ca, cb] && !([ca] == [cb]))
+  assert_true("== nil is false", !(ca == nil))
+
+  # ---- GPU.where(cond, a, b) ----
+  w_x = GPU::SFloat[-2.0, -0.5, 0.0, 1.5, 3.0]
+  relu = GPU.where(w_x > 0.0, w_x, 0.0)
+  assert_eq("GPU.where ReLU (array, scalar)", [GPU::SFloat, [0.0, 0.0, 0.0, 1.5, 3.0]], [relu.class, relu.to_a])
+  assert_eq("GPU.where (scalar, array)", [GPU::SFloat, [10.0, 10.0, 0.0, 1.5, 3.0]],
+            [GPU.where(w_x < 0.0, 10.0, w_x).class, GPU.where(w_x < 0.0, 10.0, w_x).to_a])
+  assert_eq("GPU.where (int scalar, int scalar) -> Int32", [GPU::Int32, [1, 1, 0, 0, 0]],
+            [GPU.where(w_x < 0.0, 1, 0).class, GPU.where(w_x < 0.0, 1, 0).to_a])
+  assert_eq("GPU.where (float scalar, int scalar) -> SFloat", [GPU::SFloat, [1.5, 1.5, 0.0, 0.0, 0.0]],
+            [GPU.where(w_x < 0.0, 1.5, 0).class, GPU.where(w_x < 0.0, 1.5, 0).to_a])
+  assert_eq("GPU.where (array, array) promotion U8/I32 -> I32", [GPU::Int32, [1, -20, 3, -40]],
+            [GPU.where(GPU::UInt8[1, 0, 2, 0], GPU::UInt8[1, 2, 3, 4], GPU::Int32[-10, -20, -30, -40]).class,
+             GPU.where(GPU::UInt8[1, 0, 2, 0], GPU::UInt8[1, 2, 3, 4], GPU::Int32[-10, -20, -30, -40]).to_a])
+  assert_eq("GPU.where (UInt8, int scalar) keeps UInt8", [GPU::UInt8, [10, 99, 30]],
+            [GPU.where(GPU::UInt8[1, 0, 1], GPU::UInt8[10, 20, 30], 99).class,
+             GPU.where(GPU::UInt8[1, 0, 1], GPU::UInt8[10, 20, 30], 99).to_a])
+  assert_eq("GPU.where (UInt16, int scalar) keeps UInt16", [GPU::UInt16, [500, 1000, 700]],
+            [GPU.where(GPU::UInt8[1, 0, 1], GPU::UInt16[500, 600, 700], 1000).class,
+             GPU.where(GPU::UInt8[1, 0, 1], GPU::UInt16[500, 600, 700], 1000).to_a])
+  assert_eq("GPU.where (UInt8, float scalar) -> SFloat", [GPU::SFloat, [10.0, 0.5, 30.0]],
+            [GPU.where(GPU::UInt8[1, 0, 1], GPU::UInt8[10, 20, 30], 0.5).class,
+             GPU.where(GPU::UInt8[1, 0, 1], GPU::UInt8[10, 20, 30], 0.5).to_a])
+
+  # 3-way broadcasting across cond, a, b
+  wc = GPU::UInt8[[1], [0]]                  # [2, 1]
+  wa = GPU::Int32[10, 20, 30]                # [3]
+  wb = GPU::Int32[[100, 200, 300], [400, 500, 600]] # [2, 3]
+  assert_eq("GPU.where 3-way broadcast", [[10, 20, 30], [400, 500, 600]], GPU.where(wc, wa, wb).to_a)
+
+  # SFloat cond truthiness: +/-0.0 is false, non-zero and NaN are true (NumPy)
+  assert_eq("GPU.where float cond truthiness (NaN true, -0.0 false)", [0, 0, 1, 1, 1],
+            GPU.where(GPU::SFloat[0.0, -0.0, 0.5, -1.0, nan], 1, 0).to_a)
+  assert_eq("GPU.where empty", [GPU::SFloat, [0], []],
+            [GPU.where(GPU::UInt8.new(0), 1.0, 0.0).class, GPU.where(GPU::UInt8.new(0), 1.0, 0.0).shape,
+             GPU.where(GPU::UInt8.new(0), 1.0, 0.0).to_a])
+
+  # ---- Left-hand scalar arithmetic & comparisons via coerce ----
+  sf = GPU::SFloat[1.0, 2.0, 4.0]
+  assert_ary("2.0 * SFloat", [2.0, 4.0, 8.0], (2.0 * sf).to_a)
+  assert_ary("1 + SFloat", [2.0, 3.0, 5.0], (1 + sf).to_a)
+  assert_ary("1.0 - SFloat", [0.0, -1.0, -3.0], (1.0 - sf).to_a)
+  assert_ary("1.0 / SFloat", [1.0, 0.5, 0.25], (1.0 / sf).to_a)
+  assert_ary("8 / SFloat", [8.0, 4.0, 2.0], (8 / sf).to_a)
+  assert_ary("5 - SFloat", [4.0, 3.0, 1.0], (5 - sf).to_a)
+
+  # Integer arrays with left-hand Integer vs Float scalars
+  iv = GPU::Int32[2, -3, 0]
+  assert_eq("1 + Int32 keeps Int32", [GPU::Int32, [3, -2, 1]], [(1 + iv).class, (1 + iv).to_a])
+  assert_eq("10 - Int32 keeps Int32", [GPU::Int32, [8, 13, 10]], [(10 - iv).class, (10 - iv).to_a])
+  assert_eq("3 * Int32 keeps Int32", [GPU::Int32, [6, -9, 0]], [(3 * iv).class, (3 * iv).to_a])
+  assert_eq("10 / Int32 floor div & /0=0", [GPU::Int32, [5, -4, 0]], [(10 / iv).class, (10 / iv).to_a])
+  assert_eq("1.0 - Int32 -> SFloat", [GPU::SFloat, [-1.0, 4.0, 1.0]], [(1.0 - iv).class, (1.0 - iv).to_a])
+  assert_ary("1.0 / Int32 -> SFloat", [0.5, -1.0 / 3.0], (1.0 / GPU::Int32[2, -3]).to_a, 1e-6)
+  assert_eq("1 - UInt8 wraps", [GPU::UInt8, [255, 1, 2]], [(1 - GPU::UInt8[2, 0, 255]).class, (1 - GPU::UInt8[2, 0, 255]).to_a])
+  assert_eq("2 * UInt16 keeps UInt16", [GPU::UInt16, [2, 65534]], [(2 * GPU::UInt16[1, 32767]).class, (2 * GPU::UInt16[1, 32767]).to_a])
+
+  # Left-hand scalar on GPU::SComplex
+  cz = GPU::SComplex.cast([[1.0, 2.0], [3.0, -4.0]])
+  assert_eq("2.0 * SComplex", [GPU::SComplex, [[2.0, 4.0], [6.0, -8.0]]], [(2.0 * cz).class, (2.0 * cz).to_a])
+  assert_eq("1 + SComplex", [GPU::SComplex, [[2.0, 2.0], [4.0, -4.0]]], [(1 + cz).class, (1 + cz).to_a])
+  assert_eq("1.0 - SComplex", [GPU::SComplex, [[0.0, -2.0], [-2.0, 4.0]]], [(1.0 - cz).class, (1.0 - cz).to_a])
+  cdiv = (5.0 / cz).to_a
+  assert_ary("5.0 / SComplex[0]", [1.0, -2.0], cdiv[0], 1e-5)
+  assert_ary("5.0 / SComplex[1]", [0.6, 0.8], cdiv[1], 1e-5)
+
+  # Left-hand scalar comparisons via coerce
+  assert_eq("2 < SFloat", [0, 0, 1], (2 < sf).to_a)
+  assert_eq("2 <= SFloat", [0, 1, 1], (2 <= sf).to_a)
+  assert_eq("2 > SFloat", [1, 0, 0], (2 > sf).to_a)
+  assert_eq("2 >= SFloat", [1, 1, 0], (2 >= sf).to_a)
+  assert_eq("1.5 < Int32", [1, 0, 0], (1.5 < iv).to_a)
+
+  # Big integer on the left
+  assert_eq("2**40 + SFloat", [2.0**40], (2**40 + GPU::SFloat[0.0]).to_a)
+  assert_raise("2**40 - Int32 -> RangeError", RangeError) { 2**40 - GPU::Int32[1] }
+
+  # Errors
+  assert_raise("SComplex#sin -> NoMethodError", NoMethodError) { cz.sin }
+  assert_raise("SComplex#cos -> NoMethodError", NoMethodError) { cz.cos }
+  assert_raise("SComplex#sqrt -> NoMethodError", NoMethodError) { cz.sqrt }
+  assert_raise("SComplex#exp -> NoMethodError", NoMethodError) { cz.exp }
+  assert_raise("SComplex#log -> NoMethodError", NoMethodError) { cz.log }
+  assert_raise("SComplex#< -> NoMethodError", NoMethodError) { cz < 1 }
+  assert_raise("SComplex#eq -> NoMethodError", NoMethodError) { cz.eq(1) }
+  assert_raise("1 < SComplex -> NoMethodError", NoMethodError) { 1 < cz }
+  assert_raise("cmp wrong type -> TypeError", TypeError) { sf < "x" }
+  assert_raise("cmp bad shape -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat[1, 2] < GPU::SFloat[1, 2, 3] }
+  assert_raise("cmp complex RHS -> TypeError", TypeError) { sf.eq(cz) }
+  assert_raise("where non-NArray cond -> TypeError", TypeError) { GPU.where([1], 1, 0) }
+  assert_raise("where bad a -> TypeError", TypeError) { GPU.where(GPU::UInt8[1], "x", 0) }
+  assert_raise("where bad b -> TypeError", TypeError) { GPU.where(GPU::UInt8[1], 1, nil) }
+  assert_raise("where complex cond -> TypeError", TypeError) { GPU.where(cz, 1, 0) }
+  assert_raise("where complex a -> TypeError", TypeError) { GPU.where(GPU::UInt8[1, 0], cz, 0) }
+  assert_raise("where broadcast mismatch -> GPU::ShapeError", GPU::ShapeError) { GPU.where(GPU::UInt8[1, 0], GPU::SFloat[1, 2, 3], 0.0) }
+  assert_raise("coerce non-Numeric -> TypeError", TypeError) { sf.coerce("x") }
+end
+
+run_math_compare_where_coerce_tests
 
 # ---- summary ----
 puts

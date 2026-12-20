@@ -67,9 +67,12 @@ extern "C" {
  *   0.6  .npy file I/O: gpu_na_save_npy, gpu_na_load_npy,
  *        gpu_na_npy_error_status, gpu_na_npy_error_message,
  *        gpu_na_npy_file_dtype, gpu_na_npy_dtype_name,
- *        gpu_na_npy_dtype_descr */
+ *        gpu_na_npy_dtype_descr
+ *   0.7  element-wise math (sin, cos, sqrt, exp, log, real abs),
+ *        comparisons (eq, ne, lt, le, gt, ge), GPU.where, and left-hand
+ *        scalar arithmetic (gpu_na_rbinop_int, gpu_na_rbinop_float) */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 6
+#define GPU_NA_API_VERSION_MINOR 7
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -185,8 +188,63 @@ gpu_core_buffer *gpu_na_binop_int(long op, gpu_core_buffer *a, int64_t value);
 /* a (op) a float, as a float32: the result is float32. */
 gpu_core_buffer *gpu_na_binop_float(long op, gpu_core_buffer *a, double value);
 
+/* scalar (op) a: left-hand scalar arithmetic (used by coerce for - and /;
+ * + and * delegate to gpu_na_binop_int / gpu_na_binop_float). Same dtype,
+ * range, and complex rules as gpu_na_binop_int / gpu_na_binop_float. */
+gpu_core_buffer *gpu_na_rbinop_int(long op, int64_t value, gpu_core_buffer *a);
+gpu_core_buffer *gpu_na_rbinop_float(long op, double value, gpu_core_buffer *a);
+
 /* -a, as a * -1: on the unsigned dtypes it wraps around. */
 gpu_core_buffer *gpu_na_neg(gpu_core_buffer *a);
+
+/* ---- Element-wise math ----
+ *
+ * sin, cos, sqrt, exp, log on a real array, returning a float32 array of the
+ * same shape. GPU_CORE_TYPE for a complex array. */
+enum {
+  GPU_NA_MATH_SIN = 0,
+  GPU_NA_MATH_COS,
+  GPU_NA_MATH_SQRT,
+  GPU_NA_MATH_EXP,
+  GPU_NA_MATH_LOG
+};
+gpu_core_buffer *gpu_na_math(long op, gpu_core_buffer *a);
+
+/* ---- Element-wise comparisons ----
+ *
+ * Compare two real arrays (broadcast by NumPy's rules) or a real array and
+ * a scalar, returning a GPU_CORE_DTYPE_UINT8 array (0 or 1). Floating-point
+ * comparisons follow IEEE-754 / NumPy NaN rules (NaN != x is 1; all other
+ * comparisons with NaN are 0). Integer comparisons use exact 32-bit signed
+ * arithmetic. GPU_CORE_TYPE for a complex operand. */
+enum {
+  GPU_NA_CMP_EQ = 0,
+  GPU_NA_CMP_NE,
+  GPU_NA_CMP_LT,
+  GPU_NA_CMP_LE,
+  GPU_NA_CMP_GT,
+  GPU_NA_CMP_GE
+};
+gpu_core_buffer *gpu_na_cmp(long op, gpu_core_buffer *a, gpu_core_buffer *b);
+gpu_core_buffer *gpu_na_cmp_int(long op, gpu_core_buffer *a, int64_t value);
+gpu_core_buffer *gpu_na_cmp_float(long op, gpu_core_buffer *a, double value);
+
+/* ---- Selection: GPU.where(cond, a, b) ----
+ *
+ * Element-wise cond ? a : b with 3-way NumPy broadcasting across cond, a,
+ * and b. Non-zero elements of cond (including NaN for float32; -0.0 is
+ * falsy) pick a; zero picks b. Result dtype is promoted from a and b
+ * (Int32 when both are integer scalars, float32 when either is float).
+ * GPU_CORE_TYPE for a complex operand; GPU_CORE_SHAPE on broadcast mismatch. */
+gpu_core_buffer *gpu_na_where_bb(gpu_core_buffer *cond, gpu_core_buffer *a, gpu_core_buffer *b);
+gpu_core_buffer *gpu_na_where_bs(gpu_core_buffer *cond, gpu_core_buffer *a,
+                                 long b_is_float, int64_t b_int, double b_float);
+gpu_core_buffer *gpu_na_where_sb(gpu_core_buffer *cond,
+                                 long a_is_float, int64_t a_int, double a_float,
+                                 gpu_core_buffer *b);
+gpu_core_buffer *gpu_na_where_ss(gpu_core_buffer *cond,
+                                 long a_is_float, int64_t a_int, double a_float,
+                                 long b_is_float, int64_t b_int, double b_float);
 
 /* ---- Complex arrays ----
  *
@@ -213,9 +271,10 @@ gpu_core_buffer *gpu_na_neg(gpu_core_buffer *a);
  * GPU_CORE_TYPE for a real array. */
 gpu_core_buffer *gpu_na_conj(gpu_core_buffer *a);
 
-/* |z| as numpy.abs computes it, hypot(re, im): no overflow or underflow on
- * the way, and +inf for an infinite part even next to a NaN. A float32 array
- * of the complex array's shape. GPU_CORE_TYPE for a real array. */
+/* |a|: for a complex array, hypot(re, im) as float32 (no overflow or
+ * underflow, +inf for an infinite part even next to NaN); for a real array,
+ * element-wise absolute value in a's dtype (Int32 wraps INT32_MIN as NumPy
+ * does; unsigned dtypes return a copy). */
 gpu_core_buffer *gpu_na_abs(gpu_core_buffer *a);
 
 /* ---- Copies ---- */
