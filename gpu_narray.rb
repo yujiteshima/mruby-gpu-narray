@@ -614,7 +614,7 @@ module GPU
     # #matmul(other): tiled float32 matrix multiplication (2-D or batched 3-D).
     def matmul(other)
       h = checked_handle
-      if NArray.buffer?(other)
+      if other.is_a?(NArray) && NArray.buffer?(other)
         NArray.wrap(self.class, GPU::NANative.gpu_na_matmul(h, other.handle))
       else
         raise TypeError, "GPU::NArray#matmul expects a GPU::NArray, got #{other.class}"
@@ -1602,8 +1602,8 @@ module GPU
 
   # GPU.matmul(a, b): tiled float32 matrix multiplication (2-D or batched 3-D).
   def self.matmul(a, b)
-    if NArray.buffer?(a)
-      if NArray.buffer?(b)
+    if a.is_a?(NArray) && NArray.buffer?(a)
+      if b.is_a?(NArray) && NArray.buffer?(b)
         NArray.wrap(a.class, GPU::NANative.gpu_na_matmul(a.handle, b.handle))
       else
         raise TypeError, "GPU.matmul expects a GPU::NArray, got #{b.class}"
