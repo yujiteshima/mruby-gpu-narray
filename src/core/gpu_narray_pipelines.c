@@ -35,6 +35,9 @@
 #include "shader/fftshift_spv.h"
 #include "shader/matmul_spv.h"
 #include "shader/rng_spv.h"
+#include "shader/scan_spv.h"
+#include "shader/sort_spv.h"
+#include "shader/histogram_spv.h"
 
 /* Why a pipeline cannot be used: what the runtime's core said when the
  * driver rejected it. `kind` is the kind that the binding raises, as
@@ -78,6 +81,9 @@ static const struct {
   [PIPE_FFTSHIFT]        = { 2, 48 },   /* FftshiftPush (gpu_narray_fft.c) */
   [PIPE_MATMUL]          = { 3, 36 },   /* MatmulPush (gpu_narray_linalg.c) */
   [PIPE_RNG]             = { 1, 20 },   /* RngPush (gpu_narray_linalg.c) */
+  [PIPE_SCAN]            = { 3, 36 },   /* ScanPush (gpu_narray_primitives.c) */
+  [PIPE_SORT]            = { 4, 44 },   /* SortPush (gpu_narray_primitives.c) */
+  [PIPE_HISTOGRAM]       = { 3, 24 },   /* HistPush (gpu_narray_primitives.c) */
 };
 
 /* The name and the SPIR-V of each pipeline. The name is the header's
@@ -107,6 +113,9 @@ static const struct {
   [PIPE_FFTSHIFT]        = { "fftshift",        narray_fftshift_spv,        sizeof(narray_fftshift_spv) },
   [PIPE_MATMUL]          = { "matmul",          narray_matmul_spv,          sizeof(narray_matmul_spv) },
   [PIPE_RNG]             = { "rng",             narray_rng_spv,             sizeof(narray_rng_spv) },
+  [PIPE_SCAN]            = { "scan",            narray_scan_spv,            sizeof(narray_scan_spv) },
+  [PIPE_SORT]            = { "sort",            narray_sort_spv,            sizeof(narray_sort_spv) },
+  [PIPE_HISTOGRAM]       = { "histogram",       narray_histogram_spv,       sizeof(narray_histogram_spv) },
 };
 
 /* The kind to report a rejected pipeline with later, from the kind that the

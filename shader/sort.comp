@@ -1,0 +1,305 @@
+/* sort.comp -- stable index-paired hybrid local/global bitonic sort along an
+ * arbitrary axis [outer, len, inner], supporting sort, argsort, and median
+ * across SFloat, UInt8, UInt16, and Int32 on any (including non-power-of-two)
+ * axis length.
+ *
+ * Ties preserve original index order (stable sort matching NumPy kind='stable').
+ * NaN values sort to the end (greater than +Inf), and median returns NaN if
+ * the last sorted element is NaN (matching np.median).
+ * Padding slots (pos >= len, up to P = next_pow2(len)) carry sentinel index
+ * 0xFFFFFFFFu which compares strictly greater than all valid elements (even
+ * NaN), keeping valid elements strictly in [0 .. len - 1].
+ *
+ * Stages:
+ *   0 (LOCAL_SINGLE):     P <= 512, entire sort + write OutBuf in 1 dispatch.
+ *   1 (LOCAL_BLOCK_INIT): P > 512, load & sort each 512-element block into
+ *                         WorkVal/WorkIdx with alternating bitonic direction.
+ *   2 (GLOBAL_STEP):      global compare-swap for (k, j) with j >= 512.
+ *   3 (LOCAL_MERGE):      finish j = 256..1 inside shared memory per 512-block.
+ *   4 (UNPACK_GLOBAL):    write final sorted values / indices / median to OutBuf.
+ */
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf   { uint in_words[]; };
+layout(set = 0, binding = 1)          buffer OutBuf  { uint out_words[]; };
+layout(set = 0, binding = 2)          buffer WorkVal { uint wval[]; };
+layout(set = 0, binding = 3)          buffer WorkIdx { uint widx[]; };
+
+layout(push_constant) uniform Push {
+  uint stage;      /* 0..4 */
+  uint mode;       /* 0 = sort values, 1 = argsort indices, 2 = median float32 */
+  uint dtype;      /* 0 = f32, 1 = u8, 2 = u16, 3 = i32 */
+  uint len;
+  uint P;          /* next power of two >= max(len, 2) */
+  uint inner;
+  uint slices;     /* outer * inner */
+  uint k;          /* bitonic merge size (stages 2, 3) */
+  uint j;          /* bitonic compare stride (stage 2) */
+  uint group_off;
+  uint total_work; /* slices (0), slices*(P/512) (1,3), slices*(P/2) (2), slices*len (4) */
+} pc;
+
+shared uint sv[512];
+shared uint si[512];
+
+const uint SENTINEL = 0xFFFFFFFFu;
+
+uint load_in(uint idx) {
+  if (pc.dtype == 1u) {
+    return (in_words[idx >> 2u] >> ((idx & 3u) << 3u)) & 0xFFu;
+  } else if (pc.dtype == 2u) {
+    return (in_words[idx >> 1u] >> ((idx & 1u) << 4u)) & 0xFFFFu;
+  }
+  return in_words[idx];
+}
+
+float to_float_val(uint raw) {
+  if (pc.dtype == 0u) return uintBitsToFloat(raw);
+  if (pc.dtype == 3u) return float(int(raw));
+  return float(raw);
+}
+
+/* True if (va, ia) > (vb, ib) in ascending stable order (NaN at end,
+ * SENTINEL after NaN). */
+bool cmp_gt(uint va, uint ia, uint vb, uint ib) {
+  if (ia == SENTINEL) return ib != SENTINEL;
+  if (ib == SENTINEL) return false;
+  if (pc.dtype == 0u) {
+    float fa = uintBitsToFloat(va);
+    float fb = uintBitsToFloat(vb);
+    bool na = isnan(fa);
+    bool nb = isnan(fb);
+    if (na != nb) return na;
+    if (na && nb) return ia > ib;
+    if (fa != fb) return fa > fb;
+    return ia > ib;
+  } else if (pc.dtype == 3u) {
+    int sa = int(va);
+    int sb = int(vb);
+    if (sa != sb) return sa > sb;
+    return ia > ib;
+  } else {
+    if (va != vb) return va > vb;
+    return ia > ib;
+  }
+}
+
+void local_compare_swap(uint idx0, uint idx1, bool ascending) {
+  uint va = sv[idx0], ia = si[idx0];
+  uint vb = sv[idx1], ib = si[idx1];
+  bool do_swap = ascending ? cmp_gt(va, ia, vb, ib) : cmp_gt(vb, ib, va, ia);
+  if (do_swap) {
+    sv[idx0] = vb; si[idx0] = ib;
+    sv[idx1] = va; si[idx1] = ia;
+  }
+}
+
+uint compute_median_bits(uint v_lo, uint v_hi, uint v_last) {
+  if (pc.dtype == 0u && isnan(uintBitsToFloat(v_last))) {
+    return v_last;
+  }
+  if ((pc.len & 1u) != 0u) {
+    return floatBitsToUint(to_float_val(v_hi));
+  }
+  float a = to_float_val(v_lo);
+  float b = to_float_val(v_hi);
+  return floatBitsToUint(0.5 * (a + b));
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+
+  if (pc.stage == 0u) {
+    /* LOCAL_SINGLE: P <= 512, one workgroup per slice. */
+    uint slice_idx = pc.group_off + gl_WorkGroupID.x;
+    if (slice_idx >= pc.slices) return;
+    uint o = slice_idx / pc.inner;
+    uint i = slice_idx - o * pc.inner;
+    uint half_p = pc.P >> 1u;
+
+    uint p0 = lid;
+    uint p1 = lid + 256u;
+    if (p0 < pc.P) {
+      if (p0 < pc.len) {
+        sv[p0] = load_in((o * pc.len + p0) * pc.inner + i);
+        si[p0] = p0;
+      } else {
+        sv[p0] = 0u;
+        si[p0] = SENTINEL;
+      }
+    }
+    if (p1 < pc.P) {
+      if (p1 < pc.len) {
+        sv[p1] = load_in((o * pc.len + p1) * pc.inner + i);
+        si[p1] = p1;
+      } else {
+        sv[p1] = 0u;
+        si[p1] = SENTINEL;
+      }
+    }
+    barrier();
+
+    for (uint k = 2u; k <= pc.P; k <<= 1u) {
+      for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+        if (lid < half_p) {
+          uint low_mask = j - 1u;
+          uint idx0 = ((lid & ~low_mask) << 1u) | (lid & low_mask);
+          uint idx1 = idx0 | j;
+          bool ascending = ((idx0 & k) == 0u);
+          local_compare_swap(idx0, idx1, ascending);
+        }
+        barrier();
+      }
+    }
+
+    if (pc.mode == 2u) {
+      if (lid == 0u) {
+        uint mid = pc.len >> 1u;
+        uint lo  = mid > 0u ? (mid - 1u) : 0u;
+        out_words[slice_idx] = compute_median_bits(sv[lo], sv[mid], sv[pc.len - 1u]);
+      }
+      return;
+    }
+
+    if (p0 < pc.len) {
+      uint out_pos = (o * pc.len + p0) * pc.inner + i;
+      out_words[out_pos] = (pc.mode == 1u) ? si[p0] : sv[p0];
+    }
+    if (p1 < pc.len) {
+      uint out_pos = (o * pc.len + p1) * pc.inner + i;
+      out_words[out_pos] = (pc.mode == 1u) ? si[p1] : sv[p1];
+    }
+    return;
+  }
+
+  if (pc.stage == 1u) {
+    /* LOCAL_BLOCK_INIT: P > 512, one workgroup per 512-element block. */
+    uint blk_global = pc.group_off + gl_WorkGroupID.x;
+    if (blk_global >= pc.total_work) return;
+    uint blocks_per_slice = pc.P >> 9u;
+    uint slice_idx = blk_global / blocks_per_slice;
+    uint block_idx = blk_global - slice_idx * blocks_per_slice;
+    uint o = slice_idx / pc.inner;
+    uint i = slice_idx - o * pc.inner;
+    uint base = block_idx << 9u;
+
+    uint p0 = base + lid;
+    uint p1 = base + lid + 256u;
+    if (p0 < pc.len) {
+      sv[lid] = load_in((o * pc.len + p0) * pc.inner + i);
+      si[lid] = p0;
+    } else {
+      sv[lid] = 0u;
+      si[lid] = SENTINEL;
+    }
+    if (p1 < pc.len) {
+      sv[lid + 256u] = load_in((o * pc.len + p1) * pc.inner + i);
+      si[lid + 256u] = p1;
+    } else {
+      sv[lid + 256u] = 0u;
+      si[lid + 256u] = SENTINEL;
+    }
+    barrier();
+
+    /* Sort each 512-element block using standard global bitonic direction so
+     * adjacent blocks form 1024-element bitonic sequences for k = 1024. */
+    for (uint k = 2u; k <= 512u; k <<= 1u) {
+      for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+        uint low_mask = j - 1u;
+        uint idx0 = ((lid & ~low_mask) << 1u) | (lid & low_mask);
+        uint idx1 = idx0 | j;
+        bool ascending = (((base + idx0) & k) == 0u);
+        local_compare_swap(idx0, idx1, ascending);
+        barrier();
+      }
+    }
+
+    uint wbase = slice_idx * pc.P + base;
+    wval[wbase + lid]        = sv[lid];
+    widx[wbase + lid]        = si[lid];
+    wval[wbase + lid + 256u] = sv[lid + 256u];
+    widx[wbase + lid + 256u] = si[lid + 256u];
+    return;
+  }
+
+  if (pc.stage == 2u) {
+    /* GLOBAL_STEP: one thread per pair across slices * (P / 2). */
+    uint pair = (pc.group_off << 8u) + gl_GlobalInvocationID.x;
+    if (pair >= pc.total_work) return;
+    uint half_p = pc.P >> 1u;
+    uint slice_idx = pair / half_p;
+    uint t = pair - slice_idx * half_p;
+    uint low_mask = pc.j - 1u;
+    uint idx0 = ((t & ~low_mask) << 1u) | (t & low_mask);
+    uint idx1 = idx0 | pc.j;
+    bool ascending = ((idx0 & pc.k) == 0u);
+
+    uint wbase = slice_idx * pc.P;
+    uint va = wval[wbase + idx0], ia = widx[wbase + idx0];
+    uint vb = wval[wbase + idx1], ib = widx[wbase + idx1];
+    bool do_swap = ascending ? cmp_gt(va, ia, vb, ib) : cmp_gt(vb, ib, va, ia);
+    if (do_swap) {
+      wval[wbase + idx0] = vb; widx[wbase + idx0] = ib;
+      wval[wbase + idx1] = va; widx[wbase + idx1] = ia;
+    }
+    return;
+  }
+
+  if (pc.stage == 3u) {
+    /* LOCAL_MERGE: P > 512, finish j = 256..1 for current k >= 1024. */
+    uint blk_global = pc.group_off + gl_WorkGroupID.x;
+    if (blk_global >= pc.total_work) return;
+    uint blocks_per_slice = pc.P >> 9u;
+    uint slice_idx = blk_global / blocks_per_slice;
+    uint block_idx = blk_global - slice_idx * blocks_per_slice;
+    uint base = block_idx << 9u;
+    uint wbase = slice_idx * pc.P + base;
+
+    sv[lid]        = wval[wbase + lid];
+    si[lid]        = widx[wbase + lid];
+    sv[lid + 256u] = wval[wbase + lid + 256u];
+    si[lid + 256u] = widx[wbase + lid + 256u];
+    barrier();
+
+    /* Since k >= 1024 and base is a multiple of 512, ((base + idx0) & k) is
+     * constant across the entire 512-element block. */
+    bool ascending = ((base & pc.k) == 0u);
+    for (uint j = 256u; j > 0u; j >>= 1u) {
+      uint low_mask = j - 1u;
+      uint idx0 = ((lid & ~low_mask) << 1u) | (lid & low_mask);
+      uint idx1 = idx0 | j;
+      local_compare_swap(idx0, idx1, ascending);
+      barrier();
+    }
+
+    wval[wbase + lid]        = sv[lid];
+    widx[wbase + lid]        = si[lid];
+    wval[wbase + lid + 256u] = sv[lid + 256u];
+    widx[wbase + lid + 256u] = si[lid + 256u];
+    return;
+  }
+
+  /* stage == 4: UNPACK_GLOBAL */
+  uint gid = (pc.group_off << 8u) + gl_GlobalInvocationID.x;
+  if (gid >= pc.total_work) return;
+
+  if (pc.mode == 2u) {
+    uint slice_idx = gid;
+    uint wbase = slice_idx * pc.P;
+    uint mid = pc.len >> 1u;
+    uint lo  = mid > 0u ? (mid - 1u) : 0u;
+    out_words[slice_idx] = compute_median_bits(wval[wbase + lo], wval[wbase + mid],
+                                               wval[wbase + pc.len - 1u]);
+    return;
+  }
+
+  uint slice_idx = gid / pc.len;
+  uint pos = gid - slice_idx * pc.len;
+  uint o = slice_idx / pc.inner;
+  uint i = slice_idx - o * pc.inner;
+  uint out_pos = (o * pc.len + pos) * pc.inner + i;
+  uint wpos = slice_idx * pc.P + pos;
+  out_words[out_pos] = (pc.mode == 1u) ? widx[wpos] : wval[wpos];
+}

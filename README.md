@@ -64,7 +64,8 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Element-wise (array ⊗ array) | `+  -  *  /`, broadcast by NumPy's rules |
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
 | Shape | `#reshape(2, 3)`, `#[]` and `#[]=` with a Range, an Integer or `true` per dimension (1D–4D real; 1D–3D complex) |
-| Reduction | `#sum`, `#mean`, `#max`, `#min`, `#prod`, `#ptp`, `#var`, `#std`, `#argmax`, `#argmin`, over every element or along `axis:` (single or multi-axis `axis: [0, 1]`, with `keepdims:` and `ddof:`); `GPU.unravel_index` |
+| Reduction | `#sum`, `#mean`, `#max`, `#min`, `#prod`, `#ptp`, `#var`, `#std`, `#median`, `#argmax`, `#argmin`, over every element or along `axis:` (single or multi-axis `axis: [0, 1]`, with `keepdims:` and `ddof:`); `GPU.unravel_index` |
+| Parallel primitives | `#cumsum(axis:)`, `#cumprod(axis:)`, `#sort(axis:)`, `#argsort(axis:)`, `#median(axis:, keepdims:)`, `#histogram(bins:, range:)` / `GPU.histogram` |
 | Linear algebra | `#matmul(other)` / `GPU.matmul(a, b)` — shared-memory tiled float32 2-D `[M, K] × [K, N]` and batched 3-D `[B, M, K] × [B, K, N]` (with batch broadcasting) |
 | Spectral | `#fft(axis:)`, `#ifft(axis:)`, `#rfft(axis:)`, `#irfft(axis:, n:)`, `#fft2`, `#ifft2` → `GPU::SComplex` / `GPU::SFloat`; `SComplex#real`; `#fftshift(axes:)`, `#ifftshift(axes:)`; `GPU.fftfreq(n, d)`, `GPU.rfftfreq(n, d)`; `GPU.hanning(m)` / `hann(m)`, `hamming(m)`, `blackman(m)`; `#magnitude(k)`, `#power_spectrum(k)` |
 | Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs`, `#angle` |
@@ -359,6 +360,34 @@ their low bits.
   devices, and mruby/Spinel bindings; omitting `seed:` selects a fresh seed per
   call.
 
+### Parallel primitives: `cumsum`, `cumprod`, `sort`, `argsort`, `median`, and `histogram`
+
+- **`a.cumsum(axis: nil)` / `a.cumprod(axis: nil)`**: hierarchical inclusive
+  prefix scan (`shader/scan.comp`) working on any length (including
+  non-power-of-two lengths and lengths > 256). With `axis: nil`, flattens to
+  1-D `[a.size]` (matching NumPy); with an Integer `axis:`, preserves `a.shape`.
+  Returns `GPU::SFloat` for `SFloat` and `GPU::Int32` (wrapping at 32 bits) for
+  integer arrays.
+- **`a.sort(axis: -1)` / `a.argsort(axis: -1)`**: stable hybrid local/global
+  bitonic sort (`shader/sort.comp`, 1 dispatch in shared memory for axis length
+  `<= 512`, multi-pass bitonic merge for longer axes) supporting any
+  non-power-of-two length across all 4 real dtypes. Returns a new sorted array
+  of `a.class` (`sort`) or `GPU::Int32` indices (`argsort`); `axis: nil`
+  flattens to 1-D `[a.size]`. **Tie and NaN semantics**: equal elements (and
+  `-0.0`/`+0.0`, and multiple `NaN`s) preserve original index order (matching
+  `np.argsort(..., kind='stable')`), and `NaN` sorts to the end after `+Inf`.
+- **`a.median(axis: nil, keepdims: false)`**: built on the GPU sort, returning
+  a `Float` scalar (when all elements are reduced with `keepdims: false`) or a
+  `GPU::SFloat` array. Propagates `NaN` if any element in the slice is `NaN`,
+  and returns `NaN` on empty arrays/axes (matching `np.median` without warning).
+- **`a.histogram(bins: 10, range: nil)` / `GPU.histogram(a, bins: 10, range: nil)`**:
+  returns `[counts, edges]` (`[GPU::Int32 [bins], GPU::SFloat [bins + 1]]`) via
+  a shared-memory privatized GPU histogram (`shader/histogram.comp` for
+  `bins <= 1024`, direct atomic fallback for larger bin counts). Matches NumPy
+  boundary rules (`[edges[k], edges[k + 1])` with closed last bin
+  `[edges[-2], edges[-1]]`, out-of-range and `NaN` ignored, equal `min == max`
+  expanded to `[v - 0.5, v + 0.5]`, empty arrays using `[0.0, 1.0]`).
+
 ### Cast
 
 `GPU::SFloat.cast(a)` and `a.cast_to(GPU::SFloat)` convert on the GPU, in one dispatch,
@@ -589,7 +618,7 @@ Where it differs from NumPy:
   1e-6, about 8 · 2⁻²³ (`test/fixtures/complex_numpy.txt`, written by
   `tools/complex_reference.py`).
 
-`sum`, `mean`, `max`, `min`, `prod`, `ptp`, `var`, `std`, `argmax`, `argmin`, `reshape`, `[]`, `[]=`, `fill` and `seq` are
+`sum`, `mean`, `max`, `min`, `prod`, `ptp`, `var`, `std`, `median`, `cumsum`, `cumprod`, `sort`, `argsort`, `histogram`, `argmax`, `argmin`, `reshape`, `[]`, `[]=`, `fill` and `seq` are
 not defined on a complex array yet (`NoMethodError`). `GPU::SComplex` is limited to
 1 to 3 dimensions because `GPU_CORE_MAX_DIMS` is 4 and the buffer stores `(re, im)`
 as the last dimension; 4-D real arrays cannot be combined with complex arrays or

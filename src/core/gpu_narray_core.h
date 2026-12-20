@@ -75,9 +75,13 @@ extern "C" {
  *        keepdims:, multi-axis reductions (gpu_na_reduce_axes,
  *        gpu_na_reduce_all_ex), and gpu_na_angle
  *   0.9  tiled float32 matmul (2-D and batched 3-D) and reproducible GPU
- *        RNG (Philox-4x32-10): gpu_na_matmul, gpu_na_rand */
+ *        RNG (Philox-4x32-10): gpu_na_matmul, gpu_na_rand
+ *   0.10 parallel primitives: sort, argsort, median, cumsum, cumprod,
+ *        and histogram (gpu_na_cumsum, gpu_na_cumprod, gpu_na_sort,
+ *        gpu_na_argsort, gpu_na_median_axis, gpu_na_median_all,
+ *        gpu_na_histogram_edges, gpu_na_histogram_counts) */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 9
+#define GPU_NA_API_VERSION_MINOR 10
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -574,6 +578,34 @@ enum {
 };
 gpu_core_buffer *gpu_na_rand(long mode, long ndim, const int64_t *shape,
                              long has_seed, int64_t seed);
+
+/* ---- Parallel primitives (gpu_narray_primitives.c) ---- */
+
+/* Inclusive prefix sum / product along `axis` (when has_axis != 0) or over
+ * the flattened 1-D array (when has_axis == 0). Returns SFloat for SFloat
+ * input and Int32 for integer inputs (wrapping at 32 bits). */
+gpu_core_buffer *gpu_na_cumsum(gpu_core_buffer *a, long has_axis, int64_t axis);
+gpu_core_buffer *gpu_na_cumprod(gpu_core_buffer *a, long has_axis, int64_t axis);
+
+/* Stable ascending sort / argsort along `axis` (or flattened 1-D when
+ * has_axis == 0). Ties preserve original index order; NaN sorts to the end.
+ * sort preserves the input dtype; argsort returns Int32 indices. */
+gpu_core_buffer *gpu_na_sort(gpu_core_buffer *a, long has_axis, int64_t axis);
+gpu_core_buffer *gpu_na_argsort(gpu_core_buffer *a, long has_axis, int64_t axis);
+
+/* Median along `axis` (or over all elements when has_axis == 0). Always
+ * returns float32 (SFloat array from _axis, double scalar from _all).
+ * Propagates NaN; empty returns NaN. */
+gpu_core_buffer *gpu_na_median_axis(gpu_core_buffer *a, long has_axis, int64_t axis,
+                                    long keepdims);
+long             gpu_na_median_all(gpu_core_buffer *a, double *fout);
+
+/* GPU histogram into `bins` equal-width bins over `[lo, hi]` (or autodetected
+ * `[min, max]` when has_range == 0). Returns edges (SFloat [bins + 1]) and
+ * counts (Int32 [bins]) via two single-buffer calls for clean FFI. */
+gpu_core_buffer *gpu_na_histogram_edges(gpu_core_buffer *a, int64_t bins,
+                                        long has_range, double lo, double hi);
+gpu_core_buffer *gpu_na_histogram_counts(gpu_core_buffer *a, gpu_core_buffer *edges);
 
 #ifdef __cplusplus
 }

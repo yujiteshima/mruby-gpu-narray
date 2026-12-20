@@ -195,3 +195,21 @@ TypeError: seed must be an Integer or nil, got String
 RangeError: seed 1180591620717411303424 is outside 64-bit integer range
 nothing raised
 TypeError: seed must be an Integer or nil, got Float
+== parallel primitives
+NoMethodError: GPU::SComplex#cumsum is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#cumprod is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#sort is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#argsort is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#median is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#histogram is not defined yet; use #real, #imag or #abs
+TypeError: GPU.histogram expects a GPU::NArray, got String
+TypeError: histogram of a complex array is not defined; use its real, imag or abs
+IndexError: axis 3 is out of bounds for an array of 2 dimensions
+TypeError: axis must be an Integer or nil, got String
+IndexError: axis -3 is out of bounds for an array of 2 dimensions
+ArgumentError: histogram: bins must be a positive Integer, got 0
+TypeError: bins must be an Integer, got String
+TypeError: range must be a 2-element Array or nil, got String
+ArgumentError: range must be a 2-element Array [min, max], got length 1
+ArgumentError: histogram: max must be larger than min in range parameter
+ArgumentError: histogram: supplied range of [0, inf] is not finite
