@@ -70,9 +70,12 @@ extern "C" {
  *        gpu_na_npy_dtype_descr
  *   0.7  element-wise math (sin, cos, sqrt, exp, log, real abs),
  *        comparisons (eq, ne, lt, le, gt, ge), GPU.where, and left-hand
- *        scalar arithmetic (gpu_na_rbinop_int, gpu_na_rbinop_float) */
+ *        scalar arithmetic (gpu_na_rbinop_int, gpu_na_rbinop_float)
+ *   0.8  more reductions and complex phase: prod, ptp, var, std (ddof:),
+ *        keepdims:, multi-axis reductions (gpu_na_reduce_axes,
+ *        gpu_na_reduce_all_ex), and gpu_na_angle */
 #define GPU_NA_API_VERSION_MAJOR 0
-#define GPU_NA_API_VERSION_MINOR 7
+#define GPU_NA_API_VERSION_MINOR 8
 #define GPU_NA_API_VERSION ((GPU_NA_API_VERSION_MAJOR << 16) | GPU_NA_API_VERSION_MINOR)
 
 long gpu_na_api_version(void);
@@ -277,6 +280,10 @@ gpu_core_buffer *gpu_na_conj(gpu_core_buffer *a);
  * does; unsigned dtypes return a copy). */
 gpu_core_buffer *gpu_na_abs(gpu_core_buffer *a);
 
+/* Phase angle atan2(im, re) in radians [-pi, pi] as a float32 array of the
+ * complex array's shape, matching numpy.angle. GPU_CORE_TYPE for a real array. */
+gpu_core_buffer *gpu_na_angle(gpu_core_buffer *a);
+
 /* ---- Copies ---- */
 
 /* The elements of `a` as a new array of `dtype`, converted on the GPU (an
@@ -380,8 +387,24 @@ long gpu_na_sum_int(gpu_core_buffer *a, int64_t *out);
  * ValueError); sum is 0 and mean NaN. A complex array is GPU_CORE_TYPE. */
 enum {
   GPU_NA_REDUCE_SUM = 0, GPU_NA_REDUCE_MEAN, GPU_NA_REDUCE_MAX, GPU_NA_REDUCE_MIN,
-  GPU_NA_REDUCE_ARGMAX, GPU_NA_REDUCE_ARGMIN
+  GPU_NA_REDUCE_ARGMAX, GPU_NA_REDUCE_ARGMIN,
+  GPU_NA_REDUCE_PROD, GPU_NA_REDUCE_PTP, GPU_NA_REDUCE_VAR, GPU_NA_REDUCE_STD
 };
+
+/* Multi-axis reduction returning a new array. `naxes == -1` reduces all
+ * axes (used with keepdims != 0); `naxes >= 0` reduces the listed axes
+ * (negative counts from the end; duplicates fail with GPU_CORE_ARGUMENT;
+ * out of bounds fails with GPU_CORE_INDEX). `keepdims != 0` retains reduced
+ * axes with extent 1. `ddof` is the delta degrees of freedom for VAR and STD. */
+gpu_core_buffer *gpu_na_reduce_axes(gpu_core_buffer *a, long op,
+                                    long naxes, const int64_t *axes,
+                                    long keepdims, double ddof);
+
+/* Scalar reduction over every element (supports all ops including PROD, PTP,
+ * VAR, STD with `ddof`). Returns 0 if *fout was written, 1 if *iout was
+ * written, or -1 on error. */
+long gpu_na_reduce_all_ex(gpu_core_buffer *a, long op, double ddof,
+                          double *fout, int64_t *iout);
 
 /* Along `axis`, which counts from the end when negative: a new array of a's
  * shape without that axis (GPU_CORE_INDEX for an axis out of bounds). A

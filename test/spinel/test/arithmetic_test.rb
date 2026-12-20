@@ -129,3 +129,32 @@ show((ls <= 2).to_a)
 cz = GPU::SComplex.cast([[1.0, 2.0]])
 show [(1.0 - cz).class, (1.0 - cz).real.cast_to(GPU::Int32).to_a, (1.0 - cz).imag.cast_to(GPU::Int32).to_a]
 show [(5.0 / cz).class, (5.0 / cz).real.cast_to(GPU::Int32).to_a, (5.0 / cz).imag.cast_to(GPU::Int32).to_a]
+
+puts "== prod, ptp, var, std, keepdims, and multi-axis"
+show GPU::Int32[1, 2, 3, 4].prod
+show GPU::Int32[100000, 100000].prod
+show GPU::UInt8.new(0).prod
+show [a.prod(axis: 0).class, a.prod(axis: 0).to_a]
+show a.prod(axis: 1).to_a
+show GPU::UInt8[10, 255, 40].ptp
+show [GPU::UInt8[[1, 30, 5], [10, 10, 20]].ptp(axis: 0).class, GPU::UInt8[[1, 30, 5], [10, 10, 20]].ptp(axis: 0).to_a]
+v1 = GPU::SFloat[1.0, 2.0, 3.0]
+show (v1.var * 300).round
+show (v1.var(ddof: 1) * 100).round
+show (v1.std(ddof: 1) * 100).round
+u8v = GPU::UInt8[[1, 2], [3, 4]]
+show [u8v.var(axis: 0).class, (u8v.var(axis: 0) * 100).cast_to(GPU::Int32).to_a]
+a3 = GPU::SFloat.new(2, 3, 4).seq
+show a3.sum(axis: [0, 2]).cast_to(GPU::Int32).to_a
+show a3.sum(axis: [-1, 0]).cast_to(GPU::Int32).to_a
+kd = a3.sum(axis: [0, 2], keepdims: true)
+show [kd.shape, kd.cast_to(GPU::Int32).to_a]
+show (a3.var(axis: [0, 2]) * 100).cast_to(GPU::Int32).to_a
+show (a3.std(axis: 1, ddof: 1) * 100).cast_to(GPU::Int32).to_a
+show a3.ptp(axis: [0, 2]).cast_to(GPU::Int32).to_a
+show [a3.argmax(axis: 1, keepdims: true).shape, a3.argmax(axis: 1, keepdims: true).to_a]
+show [a3.argmax(keepdims: true).shape, a3.argmax(keepdims: true).to_a]
+show a.sum(axis: []).to_a
+show [v1.sum(axis: 0, keepdims: true).shape, v1.sum(axis: 0, keepdims: true).cast_to(GPU::Int32).to_a]
+mat = GPU::SFloat[[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]]
+show((mat - mat.mean(axis: 1, keepdims: true)).cast_to(GPU::Int32).to_a)

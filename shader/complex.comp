@@ -60,8 +60,9 @@ const uint OP_ADD  = 0u;
 const uint OP_SUB  = 1u;
 const uint OP_MUL  = 2u;
 const uint OP_DIV  = 3u;
-const uint OP_CONJ = 5u;   // a complex; b is not read
-const uint OP_ABS  = 6u;   // a complex; b is not read; one word out
+const uint OP_CONJ  = 5u;   // a complex; b is not read
+const uint OP_ABS   = 6u;   // a complex; b is not read; one word out
+const uint OP_ANGLE = 7u;   // a complex; b is not read; one word out (atan2(im, re))
 
 const uint B_NONE    = 0u;  // conj, abs
 const uint B_SCALAR  = 1u;  // a (op) real number pc.scalar
@@ -183,6 +184,26 @@ uint complex_abs(uvec2 w) {
     return floatBitsToUint(h);
 }
 
+// atan2(im, re) in radians [-pi, pi], matching numpy.angle across special
+// values (+/-0, +/-inf, NaN) where GLSL atan(y, x) is undefined.
+uint complex_angle(uvec2 w) {
+    const uint PI_BITS      = 0x40490fdbu;
+    const uint HALF_PI_BITS = 0x3fc90fdbu;
+    const uint QTR_PI_BITS  = 0x3f490fdbu;
+    const uint TQTR_PI_BITS = 0x4016cbe4u;
+    uint sr = w.x & SIGN, si = w.y & SIGN;
+    uint mr = w.x & MAGNITUDE, mi = w.y & MAGNITUDE;
+    if (mr > INF || mi > INF) return QNAN;
+    if (mi == 0u) return sr != 0u ? (si | PI_BITS) : si;
+    if (mr == 0u) return si | HALF_PI_BITS;
+    if (mi == INF) {
+        if (mr == INF) return si | (sr != 0u ? TQTR_PI_BITS : QTR_PI_BITS);
+        return si | HALF_PI_BITS;
+    }
+    if (mr == INF) return sr != 0u ? (si | PI_BITS) : si;
+    return floatBitsToUint(atan(uintBitsToFloat(w.y), uintBitsToFloat(w.x)));
+}
+
 // Take the index along dimension D off the flat index r, and step a and b by
 // it, as elementwise.comp does.
 #define PEEL(D)                                                                 \
@@ -220,6 +241,10 @@ void main() {
     uvec2 x = load_a(ADTYPE, ia);
     if (OP == OP_ABS) {
         c[i] = complex_abs(x);
+        return;
+    }
+    if (OP == OP_ANGLE) {
+        c[i] = complex_angle(x);
         return;
     }
     uvec2 z;

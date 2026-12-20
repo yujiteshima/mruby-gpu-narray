@@ -62,9 +62,11 @@ const uint OP_MAX    = 2u;
 const uint OP_MIN    = 3u;
 const uint OP_ARGMAX = 4u;
 const uint OP_ARGMIN = 5u;
+const uint OP_PROD   = 6u;
 
 const uint ST_PAIRS = 1u;   // the input holds partials of two words each
 const uint ST_LAST  = 2u;   // the output is the result
+const uint ST_WIDE  = 4u;   // OP_PROD: 64-bit integer product written as two words (lo, hi)
 
 const uint SPLIT_ONE_CHUNK = 0u;   // nchunks is 1: g is m
 const uint SPLIT_ONE_ROW   = 1u;   // M is 1: g is the chunk
@@ -101,6 +103,7 @@ layout(push_constant) uniform PushConstants {
 const bool ARG = OP == OP_ARGMAX || OP == OP_ARGMIN;
 const bool PAIRS = (STAGE & ST_PAIRS) != 0u;
 const bool LAST = (STAGE & ST_LAST) != 0u;
+const bool WIDE = (STAGE & ST_WIDE) != 0u;
 
 // Element e of the input: a float's bits or an integer, UInt8 and UInt16
 // zero-extended. In a partial of two words, the first word.
@@ -233,6 +236,33 @@ void main() {
             c[2u * g] = lo;
             c[2u * g + 1u] = hi;
         }
+    } else if (OP == OP_PROD && IN == DT_F32) {
+        precise float p = 1.0;
+        for (uint j = j0; j < j1; j++) {
+            p *= uintBitsToFloat(value_word(e));
+            e += step;
+        }
+        c[g] = floatBitsToUint(p);
+    } else if (OP == OP_PROD && WIDE) {
+        uint lo = 1u, hi = 0u;
+        for (uint j = j0; j < j1; j++) {
+            uint w = value_word(e);
+            uint h = PAIRS ? second_word(e) : ((IN == DT_I32 && int(w) < 0) ? 0xffffffffu : 0u);
+            uint p_hi, p_lo;
+            umulExtended(lo, w, p_hi, p_lo);
+            hi = p_hi + lo * h + hi * w;
+            lo = p_lo;
+            e += step;
+        }
+        c[2u * g] = lo;
+        c[2u * g + 1u] = hi;
+    } else if (OP == OP_PROD) {
+        uint p = 1u;
+        for (uint j = j0; j < j1; j++) {
+            p *= value_word(e);
+            e += step;
+        }
+        c[g] = p;
     } else {
         uint best = value_word(e);
         uint at = PAIRS ? second_word(e) : j0;
