@@ -34,7 +34,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module NANative
     # The version of gpu_narray_core.h that this file was written against.
-    ffi_const :GPU_NA_API_VERSION, 7    # (0 << 16) | 7
+    ffi_const :GPU_NA_API_VERSION, 8    # (0 << 16) | 8
     ffi_func :gpu_na_api_version, [], :long
     ffi_func :gpu_na_check_core,  [], :long
     ffi_func :gpu_na_init,        [], :long
@@ -125,9 +125,15 @@ module GPU
     ffi_const :GPU_NA_REDUCE_MIN,    3
     ffi_const :GPU_NA_REDUCE_ARGMAX, 4
     ffi_const :GPU_NA_REDUCE_ARGMIN, 5
+    ffi_const :GPU_NA_REDUCE_PROD,   6
+    ffi_const :GPU_NA_REDUCE_PTP,    7
+    ffi_const :GPU_NA_REDUCE_VAR,    8
+    ffi_const :GPU_NA_REDUCE_STD,    9
     ffi_const :GPU_NA_UNRAVEL_MAX_DIMS, 64
     ffi_func :gpu_na_reduce,        [:ptr, :long, :long], :ptr
+    ffi_func :gpu_na_reduce_axes,   [:ptr, :long, :long, :int_array, :long, :double], :ptr
     ffi_func :gpu_na_reduce_all,    [:ptr, :long, :ptr, :ptr], :long
+    ffi_func :gpu_na_reduce_all_ex, [:ptr, :long, :double, :ptr, :ptr], :long
     ffi_func :gpu_na_unravel_index, [:int64, :long, :int_array, :ptr], :long
 
     # Spectra
@@ -147,6 +153,7 @@ module GPU
     ffi_func :gpu_na_imag,           [:ptr], :ptr
     ffi_func :gpu_na_conj,           [:ptr], :ptr
     ffi_func :gpu_na_abs,            [:ptr], :ptr
+    ffi_func :gpu_na_angle,          [:ptr], :ptr
     ffi_func :gpu_na_magnitude,      [:ptr, :int64], :ptr
     ffi_func :gpu_na_power_spectrum, [:ptr, :int64], :ptr
     ffi_func :gpu_na_fftfreq,        [:int64, :double], :ptr
@@ -547,29 +554,45 @@ module GPU
       rhs
     end
 
-    # #sum, #mean, #max, #min, #argmax and #argmin, each with optional axis:.
-    def sum(axis: nil)
-      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_SUM, axis)
+    # #sum, #mean, #max, #min, #argmax, #argmin, #prod, #ptp, #var, #std.
+    def sum(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_SUM, axis, keepdims, 0.0)
     end
 
-    def mean(axis: nil)
-      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MEAN, axis)
+    def mean(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MEAN, axis, keepdims, 0.0)
     end
 
-    def max(axis: nil)
-      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MAX, axis)
+    def max(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MAX, axis, keepdims, 0.0)
     end
 
-    def min(axis: nil)
-      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MIN, axis)
+    def min(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_MIN, axis, keepdims, 0.0)
     end
 
-    def argmax(axis: nil)
-      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMAX, axis)
+    def argmax(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMAX, axis, keepdims, 0.0)
     end
 
-    def argmin(axis: nil)
-      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMIN, axis)
+    def argmin(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_ARGMIN, axis, keepdims, 0.0)
+    end
+
+    def prod(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_PROD, axis, keepdims, 0.0)
+    end
+
+    def ptp(axis: nil, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_PTP, axis, keepdims, 0.0)
+    end
+
+    def var(axis: nil, ddof: 0, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_VAR, axis, keepdims, NArray.ddof_arg(ddof))
+    end
+
+    def std(axis: nil, ddof: 0, keepdims: false)
+      NArray.reduce(self, checked_handle, GPU::NANative::GPU_NA_REDUCE_STD, axis, keepdims, NArray.ddof_arg(ddof))
     end
 
     # #fftshift(axes: nil) / #ifftshift(axes: nil): circular shift of the
@@ -782,32 +805,90 @@ module GPU
                                                          c, off))
     end
 
-    def self.reduce(a, h, op, axis)
-      all = axis.nil?
-      unless all
-        ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
-        if NArray.big?(axis)
-          suffix = ndim == 1 ? "" : "s"
-          raise IndexError, "axis #{axis} is out of bounds for an array of #{ndim} dimension#{suffix}"
+    def self.ddof_arg(ddof)
+      if ddof.is_a?(Float)
+        return ddof
+      elsif ddof.is_a?(Integer)
+        return ddof.to_f
+      end
+      raise TypeError, "ddof must be an Integer or a Float, got #{ddof.class}"
+    end
+
+    def self.reduce(a, h, op, axis, keepdims, ddof)
+      if axis.nil? && !keepdims
+        fout = IO::Buffer.new(8)
+        iout = IO::Buffer.new(8)
+        kind = GPU::NANative.gpu_na_reduce_all_ex(h, op, ddof, fout, iout)
+        GPU.raise_last if kind < 0
+        return fout.get_value(:f64, 0) if kind == 0
+        return iout.get_value(:s64, 0)
+      end
+
+      kd = keepdims ? true : false
+      is_arg = (op == GPU::NANative::GPU_NA_REDUCE_ARGMAX || op == GPU::NANative::GPU_NA_REDUCE_ARGMIN)
+      ndim = GPU::Native.gpu_core_buffer_ndim(h) - (GPU::NANative.gpu_na_is_complex(h) != 0 ? 1 : 0)
+      suffix = ndim == 1 ? "" : "s"
+      naxes = -1
+      list = []
+      all_axes = false
+
+      if axis.nil?
+        naxes = -1
+        all_axes = true
+      elsif NArray.big?(axis)
+        raise IndexError, "axis #{axis} is out of bounds for an array of #{ndim} dimension#{suffix}"
+      elsif axis.is_a?(Integer)
+        naxes = 1
+        list = [axis]
+        all_axes = (ndim == 1 && (axis == 0 || axis == -1))
+      elsif !is_arg && axis.is_a?(Array)
+        naxes = axis.length
+        seen = [false, false, false, false]
+        uniq = 0
+        valid_all = true
+        k = 0
+        while k < naxes
+          item = axis[k]
+          if NArray.big?(item)
+            raise IndexError, "axis #{item} is out of bounds for an array of #{ndim} dimension#{suffix}"
+          elsif item.is_a?(Integer)
+            list << item
+            norm = item < 0 ? item + ndim : item
+            if norm < 0 || norm >= ndim || seen[norm]
+              valid_all = false
+            else
+              seen[norm] = true
+              uniq += 1
+            end
+          else
+            raise TypeError, "axis must be an Integer, an Array of Integers, or nil, got #{item.class}"
+          end
+          k += 1
         end
-        unless axis.is_a?(Integer)
+        all_axes = (valid_all && uniq == ndim)
+      else
+        if is_arg
           raise TypeError, "axis must be an Integer or nil, got #{axis.class}"
-        end
-        all = (ndim == 1 && (axis == 0 || axis == -1))
-        unless all
-          r = GPU::NANative.gpu_na_reduce(h, op, axis)
-          GPU.raise_last if r == nil
-          out_dtype = GPU::Native.gpu_core_buffer_dtype(r)
-          klass = out_dtype == GPU::Native.gpu_core_buffer_dtype(h) ? a.class : NArray.dtype_class(out_dtype)
-          return NArray.wrap(klass, r)
+        else
+          raise TypeError, "axis must be an Integer, an Array of Integers, or nil, got #{axis.class}"
         end
       end
-      fout = IO::Buffer.new(8)
-      iout = IO::Buffer.new(8)
-      kind = GPU::NANative.gpu_na_reduce_all(h, op, fout, iout)
-      GPU.raise_last if kind < 0
-      return fout.get_value(:f64, 0) if kind == 0
-      iout.get_value(:s64, 0)
+
+      if all_axes && !kd
+        fout = IO::Buffer.new(8)
+        iout = IO::Buffer.new(8)
+        kind = GPU::NANative.gpu_na_reduce_all_ex(h, op, ddof, fout, iout)
+        GPU.raise_last if kind < 0
+        return fout.get_value(:f64, 0) if kind == 0
+        return iout.get_value(:s64, 0)
+      end
+
+      list = [0] if list.empty?
+      r = GPU::NANative.gpu_na_reduce_axes(h, op, naxes, list, kd ? 1 : 0, ddof)
+      GPU.raise_last if r == nil
+      out_dtype = GPU::Native.gpu_core_buffer_dtype(r)
+      klass = out_dtype == GPU::Native.gpu_core_buffer_dtype(h) ? a.class : NArray.dtype_class(out_dtype)
+      NArray.wrap(klass, r)
     end
 
     def self.axis_arg(h, axis)
@@ -1450,6 +1531,11 @@ module GPU
     # #abs: hypot(re, im) as a GPU::SFloat of the complex array's shape.
     def abs
       NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_abs(checked_handle))
+    end
+
+    # #angle: phase atan2(im, re) in radians [-pi, pi] as a GPU::SFloat.
+    def angle
+      NArray.wrap(GPU::SFloat, GPU::NANative.gpu_na_angle(checked_handle))
     end
 
     # #magnitude(count = size / 2): sqrt(re^2 + im^2) of the first count bins.

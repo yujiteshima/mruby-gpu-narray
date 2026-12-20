@@ -168,3 +168,16 @@ TypeError: GPU.where works on real arrays; use #real and #imag for GPU::SComplex
 GPU::ShapeError: shapes [2] and [3] do not broadcast (where)
 TypeError: String can't be coerced into GPU::Int32
 RangeError: integer scalar 1099511627776 does not fit in 32 bits
+== reductions ext
+NoMethodError: GPU::SComplex#prod is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#ptp is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#var is not defined yet; use #real, #imag or #abs
+NoMethodError: GPU::SComplex#std is not defined yet; use #real, #imag or #abs
+ArgumentError: duplicate axis 0 in sum
+ArgumentError: duplicate axis 0 in sum
+IndexError: axis 2 is out of bounds for an array of 2 dimensions
+TypeError: axis must be an Integer, an Array of Integers, or nil, got String
+TypeError: axis must be an Integer or nil, got Array
+TypeError: ddof must be an Integer or a Float, got String
+GPU::ShapeError: ptp needs an element, and shape [0] has none
+GPU::ShapeError: ptp needs an element along axis 1, and shape [2, 0] has none

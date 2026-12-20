@@ -1607,8 +1607,10 @@ assert_eq("a negative axis out of bounds -> IndexError",
           "IndexError: axis -3 is out of bounds for an array of 2 dimensions", message_of { m2.argmax(axis: -3) })
 assert_eq("an axis of a one-dimensional array out of bounds",
           "IndexError: axis 1 is out of bounds for an array of 1 dimension", message_of { GPU::SFloat[1].max(axis: 1) })
-assert_eq("a Float axis -> TypeError", "TypeError: axis must be an Integer or nil, got Float",
+assert_eq("a Float axis -> TypeError", "TypeError: axis must be an Integer, an Array of Integers, or nil, got Float",
           message_of { m2.mean(axis: 1.0) })
+assert_eq("a Float axis on argmax -> TypeError", "TypeError: axis must be an Integer or nil, got Float",
+          message_of { m2.argmax(axis: 1.0) })
 assert_raise("an axis given without its keyword -> ArgumentError", ArgumentError) { m2.min(1) }
 assert_raise("an unknown keyword -> ArgumentError", ArgumentError) { m2.max(axes: 0) }
 assert_eq("max along an empty axis -> GPU::ShapeError",
@@ -2497,6 +2499,184 @@ def run_math_compare_where_coerce_tests
 end
 
 run_math_compare_where_coerce_tests
+
+# ---- #45: prod, ptp, var, std, keepdims:, multi-axis reductions, and SComplex#angle ----
+def run_reduction_ext_and_angle_tests
+  nan = 0.0 / 0.0
+  inf = 1.0 / 0.0
+  pi  = Math::PI
+
+  # ---- prod ----
+  assert_near("SFloat 1D prod", 24.0, GPU::SFloat[1.0, 2.0, 3.0, 4.0].prod, 1e-6)
+  assert_eq("SFloat empty prod -> 1.0", [Float, 1.0], [GPU::SFloat.new(0).prod.class, GPU::SFloat.new(0).prod])
+  assert_eq("Int32 empty prod -> 1", [Integer, 1], [GPU::Int32.new(0).prod.class, GPU::Int32.new(0).prod])
+  assert_eq("UInt8 1D prod", 120, GPU::UInt8[1, 2, 3, 4, 5].prod)
+  assert_eq("Int32 64-bit exact scalar prod", 10_000_000_000, GPU::Int32[100_000, 100_000].prod)
+  assert_eq("Int32 negative 64-bit scalar prod", -12_000_000_000, GPU::Int32[-100_000, 120_000].prod)
+  assert_eq("UInt16 64-bit exact scalar prod", 1_000_000_000_000, GPU::UInt16[10_000, 10_000, 10_000].prod)
+  assert_eq("UInt8 long prod of ones (multi-pass)", 1, GPU::UInt8.new(5000).fill(1).prod)
+  assert_near("SFloat multi-pass prod (2**20)", 1048576.0, GPU::SFloat.new(20).fill(2.0).prod, 1e-3)
+  assert_eq("Int32 prod with zero", 0, GPU::Int32[3, 4, 0, 5].prod)
+
+  p2 = GPU::Int32[[1, 2, 3], [4, 5, 6]]
+  assert_eq("Int32 prod(axis: 0)", [GPU::Int32, [4, 10, 18]], [p2.prod(axis: 0).class, p2.prod(axis: 0).to_a])
+  assert_eq("Int32 prod(axis: 1)", [GPU::Int32, [6, 120]], [p2.prod(axis: 1).class, p2.prod(axis: 1).to_a])
+  assert_eq("UInt8 prod(axis: 1) -> Int32", [GPU::Int32, [6, 120]],
+            [GPU::UInt8[[1, 2, 3], [4, 5, 6]].prod(axis: 1).class, GPU::UInt8[[1, 2, 3], [4, 5, 6]].prod(axis: 1).to_a])
+  assert_eq("SFloat prod along empty axis -> 1.0", [1.0, 1.0, 1.0], GPU::SFloat.new(3, 0).prod(axis: 1).to_a)
+  assert_eq("Int32 prod along empty axis -> 1", [1, 1], GPU::Int32.new(2, 0).prod(axis: 1).to_a)
+
+  # ---- ptp (max - min) ----
+  assert_near("SFloat 1D ptp", 8.5, GPU::SFloat[1.5, 10.0, 3.0].ptp, 1e-6)
+  assert_eq("UInt8 1D ptp", [Integer, 245], [GPU::UInt8[10, 255, 40].ptp.class, GPU::UInt8[10, 255, 40].ptp])
+  assert_eq("UInt16 1D ptp", 60000, GPU::UInt16[5000, 65000, 12345].ptp)
+  assert_eq("Int32 1D ptp", 15, GPU::Int32[-5, 10, 3].ptp)
+  assert_eq("UInt8 ptp(axis: 0) keeps UInt8", [GPU::UInt8, [9, 20, 15]],
+            [GPU::UInt8[[1, 30, 5], [10, 10, 20]].ptp(axis: 0).class,
+             GPU::UInt8[[1, 30, 5], [10, 10, 20]].ptp(axis: 0).to_a])
+  assert_eq("UInt16 ptp(axis: 1) keeps UInt16", [GPU::UInt16, [500, 1000]],
+            [GPU::UInt16[[100, 600], [2000, 1000]].ptp(axis: 1).class,
+             GPU::UInt16[[100, 600], [2000, 1000]].ptp(axis: 1).to_a])
+  assert_true("SFloat ptp with NaN -> NaN", GPU::SFloat[1.0, nan, 5.0].ptp.nan?)
+  assert_true("SFloat ptp with [Inf, Inf] -> NaN", GPU::SFloat[inf, inf].ptp.nan?)
+  assert_eq("SFloat ptp with [1.0, Inf] -> Inf", inf, GPU::SFloat[1.0, inf].ptp)
+
+  # ---- var and std ----
+  v1 = GPU::SFloat[1.0, 2.0, 3.0]
+  assert_near("SFloat var ddof: 0", 2.0 / 3.0, v1.var, 1e-6)
+  assert_near("SFloat var ddof: 1", 1.0, v1.var(ddof: 1), 1e-6)
+  assert_near("SFloat var ddof: 0.5", 0.8, v1.var(ddof: 0.5), 1e-6)
+  assert_near("SFloat var ddof: -1", 0.5, v1.var(ddof: -1), 1e-6)
+  assert_near("SFloat std ddof: 0", Math.sqrt(2.0 / 3.0), v1.std, 1e-6)
+  assert_near("SFloat std ddof: 1", 1.0, v1.std(ddof: 1), 1e-6)
+  assert_true("SFloat var ddof == n -> NaN", v1.var(ddof: 3).nan?)
+  assert_true("SFloat std ddof > n -> NaN", v1.std(ddof: 5).nan?)
+  assert_true("SFloat empty var -> NaN", GPU::SFloat.new(0).var.nan?)
+  assert_true("SFloat empty std -> NaN", GPU::SFloat.new(0).std.nan?)
+  assert_true("SFloat var with Inf -> NaN", GPU::SFloat[1.0, inf].var.nan?)
+  assert_true("SFloat std with NaN -> NaN", GPU::SFloat[1.0, nan].std.nan?)
+
+  # Two-pass centered variance avoids catastrophic cancellation on shifted values
+  shifted = GPU::SFloat[1_000_000.0, 1_000_001.0, 1_000_002.0]
+  assert_near("shifted SFloat var avoids cancellation", 2.0 / 3.0, shifted.var, 1e-5)
+  assert_near("shifted SFloat std ddof: 1 avoids cancellation", 1.0, shifted.std(ddof: 1), 1e-5)
+
+  # Integer inputs for var / std -> Float scalar or GPU::SFloat array
+  u8v = GPU::UInt8[[1, 2], [3, 4]]
+  assert_eq("UInt8 var scalar class", Float, u8v.var.class)
+  assert_near("UInt8 var scalar value", 1.25, u8v.var, 1e-6)
+  assert_eq("UInt8 var(axis: 0) class & values", [GPU::SFloat, [1.0, 1.0]], [u8v.var(axis: 0).class, u8v.var(axis: 0).to_a])
+  assert_eq("UInt8 std(axis: 1, ddof: 1)", [GPU::SFloat, [Math.sqrt(0.5), Math.sqrt(0.5)].map { |x| (x * 10000).round }],
+            [u8v.std(axis: 1, ddof: 1).class, u8v.std(axis: 1, ddof: 1).to_a.map { |x| (x * 10000).round }])
+  assert_eq("SFloat var along empty axis -> NaN", 2, GPU::SFloat.new(2, 0).var(axis: 1).to_a.count { |x| x.nan? })
+  assert_eq("SFloat var axis with ddof >= len -> NaN", 2, GPU::SFloat.new(2, 1).fill(5.0).var(axis: 1, ddof: 1).to_a.count { |x| x.nan? })
+
+  # ---- Multi-axis reductions and keepdims: true (NumPy-verified fixtures) ----
+  a3 = GPU::SFloat.new(2, 3, 4).seq
+  assert_ary("3D sum(axis: [0, 2])", [60.0, 92.0, 124.0], a3.sum(axis: [0, 2]).to_a, 1e-5)
+  assert_ary("3D sum(axis: [-1, 0]) order-independent", [60.0, 92.0, 124.0], a3.sum(axis: [-1, 0]).to_a, 1e-5)
+  kd_sum = a3.sum(axis: [0, 2], keepdims: true)
+  assert_eq("3D sum(axis: [0, 2], keepdims: true) shape & values",
+            [[1, 3, 1], [[[60.0], [92.0], [124.0]]]], [kd_sum.shape, kd_sum.to_a])
+  assert_ary("3D mean(axis: [0, 2])", [7.5, 11.5, 15.5], a3.mean(axis: [0, 2]).to_a, 1e-5)
+  assert_ary("3D var(axis: [0, 2], ddof: 0)", [37.25, 37.25, 37.25], a3.var(axis: [0, 2]).to_a, 1e-4)
+  assert_ary("3D var(axis: [0, 2], ddof: 1)", [42.57143, 42.57143, 42.57143], a3.var(axis: [0, 2], ddof: 1).to_a, 1e-4)
+  assert_ary("3D std(axis: 1, ddof: 1) row 0", [4.0, 4.0, 4.0, 4.0], a3.std(axis: 1, ddof: 1).to_a[0], 1e-5)
+  assert_ary("3D std(axis: 1, ddof: 1) row 1", [4.0, 4.0, 4.0, 4.0], a3.std(axis: 1, ddof: 1).to_a[1], 1e-5)
+  assert_ary("3D prod(axis: [0, 1])", [208845.0, 665280.0, 1514205.0, 2949120.0], (a3 + 1.0).prod(axis: [0, 1]).to_a, 1.0)
+  assert_ary("3D ptp(axis: [0, 2])", [15.0, 15.0, 15.0], a3.ptp(axis: [0, 2]).to_a, 1e-5)
+  assert_eq("3D max(axis: [0, 1, 2]) -> scalar", 23.0, a3.max(axis: [0, 1, 2]))
+  assert_eq("3D max(axis: [0, 1, 2], keepdims: true)", [[1, 1, 1], [[[23.0]]]],
+            [a3.max(axis: [0, 1, 2], keepdims: true).shape, a3.max(axis: [0, 1, 2], keepdims: true).to_a])
+  assert_eq("3D min(keepdims: true) (axis: nil)", [[1, 1, 1], [[[0.0]]]],
+            [a3.min(keepdims: true).shape, a3.min(keepdims: true).to_a])
+  assert_eq("3D argmax(axis: 1, keepdims: true)", [[2, 1, 4], [[[2, 2, 2, 2]], [[2, 2, 2, 2]]]],
+            [a3.argmax(axis: 1, keepdims: true).shape, a3.argmax(axis: 1, keepdims: true).to_a])
+  assert_eq("3D argmax(keepdims: true)", [[1, 1, 1], [[[23]]]],
+            [a3.argmax(keepdims: true).shape, a3.argmax(keepdims: true).to_a])
+  assert_eq("3D argmin(keepdims: true)", [[1, 1, 1], [[[0]]]],
+            [a3.argmin(keepdims: true).shape, a3.argmin(keepdims: true).to_a])
+  assert_eq("1D sum(axis: 0, keepdims: true)", [[1], [6.0]],
+            [v1.sum(axis: 0, keepdims: true).shape, v1.sum(axis: 0, keepdims: true).to_a])
+  assert_eq("1D var(keepdims: true)", [1], v1.var(keepdims: true).shape)
+  assert_eq("4D sum(axis: [0, 2], keepdims: true) shape", [1, 2, 1, 4],
+            GPU::SFloat.new(2, 2, 3, 4).seq.sum(axis: [0, 2], keepdims: true).shape)
+
+  # keepdims: true enables broadcast normalization (a - a.mean(axis: 1, keepdims: true))
+  mat = GPU::SFloat[[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]]
+  centered = mat - mat.mean(axis: 1, keepdims: true)
+  assert_ary("centered row 0", [-1.0, 0.0, 1.0], centered.to_a[0], 1e-6)
+  assert_ary("centered row 1", [-10.0, 0.0, 10.0], centered.to_a[1], 1e-5)
+
+  # axis: [] (zero axes reduced) matches NumPy
+  assert_eq("sum(axis: []) returns copy", [GPU::Int32, [2, 3], [[1, 2, 3], [4, 5, 6]]],
+            [p2.sum(axis: []).class, p2.sum(axis: []).shape, p2.sum(axis: []).to_a])
+  assert_eq("ptp(axis: []) returns zeros", [[0, 0, 0], [0, 0, 0]], p2.ptp(axis: []).to_a)
+  assert_eq("var(axis: [], ddof: 0) returns zeros", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], mat.var(axis: []).to_a)
+  assert_true("var(axis: [], ddof: 1) returns NaNs", mat.var(axis: [], ddof: 1).to_a.flatten.all? { |x| x.nan? })
+
+  # ---- GPU::SComplex#angle ----
+  z_card = GPU::SComplex.cast([
+    [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0],
+    [1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]
+  ])
+  ang_card = z_card.angle
+  assert_eq("SComplex#angle class & shape", [GPU::SFloat, [8]], [ang_card.class, ang_card.shape])
+  assert_ary("SComplex#angle 8 directions",
+             [0.0, pi / 2, pi, -pi / 2, pi / 4, 3 * pi / 4, -3 * pi / 4, -pi / 4],
+             ang_card.to_a, 1e-5)
+
+  # 2D and 3D SComplex#angle
+  z2 = GPU::SComplex.cast([[[1.0, 0.0], [0.0, 1.0]], [[-1.0, 0.0], [0.0, -1.0]]])
+  assert_eq("2D SComplex#angle shape", [2, 2], z2.angle.shape)
+  assert_ary("2D SComplex#angle row 0", [0.0, pi / 2], z2.angle.to_a[0], 1e-5)
+  assert_ary("2D SComplex#angle row 1", [pi, -pi / 2], z2.angle.to_a[1], 1e-5)
+  z3 = GPU::SComplex.cast([[[[1.0, 1.0], [-1.0, -1.0]]]])
+  assert_eq("3D SComplex#angle shape", [1, 1, 2], z3.angle.shape)
+  assert_ary("3D SComplex#angle values", [pi / 4, -3 * pi / 4], z3.angle.to_a[0][0], 1e-5)
+
+  # IEEE-754 special values for SComplex#angle (matching np.angle)
+  z_spec = GPU::SComplex.cast([
+    [0.0, 0.0], [-0.0, 0.0], [0.0, -0.0], [-0.0, -0.0],
+    [inf, 0.0], [-inf, 0.0], [0.0, inf], [0.0, -inf],
+    [inf, inf], [-inf, inf], [-inf, -inf], [inf, -inf],
+    [nan, 1.0], [1.0, nan], [nan, inf]
+  ])
+  as = z_spec.angle.to_a
+  assert_true("angle(+0+0i) == +0.0", as[0] == 0.0 && (1.0 / as[0]) > 0)
+  assert_near("angle(-0+0i) == +pi", pi, as[1], 1e-5)
+  assert_true("angle(+0-0i) == -0.0", as[2] == 0.0 && (1.0 / as[2]) < 0)
+  assert_near("angle(-0-0i) == -pi", -pi, as[3], 1e-5)
+  assert_true("angle(+inf+0i) == +0.0", as[4] == 0.0 && (1.0 / as[4]) > 0)
+  assert_near("angle(-inf+0i) == +pi", pi, as[5], 1e-5)
+  assert_near("angle(0+inf*i) == +pi/2", pi / 2, as[6], 1e-5)
+  assert_near("angle(0-inf*i) == -pi/2", -pi / 2, as[7], 1e-5)
+  assert_near("angle(+inf+inf*i) == +pi/4", pi / 4, as[8], 1e-5)
+  assert_near("angle(-inf+inf*i) == +3pi/4", 3 * pi / 4, as[9], 1e-5)
+  assert_near("angle(-inf-inf*i) == -3pi/4", -3 * pi / 4, as[10], 1e-5)
+  assert_near("angle(+inf-inf*i) == -pi/4", -pi / 4, as[11], 1e-5)
+  assert_true("angle(NaN, 1), (1, NaN), (NaN, Inf) -> NaN",
+              as[12].nan? && as[13].nan? && as[14].nan?)
+
+  # ---- Errors ----
+  assert_raise("duplicate axis [0, 0] -> ArgumentError", ArgumentError) { mat.sum(axis: [0, 0]) }
+  assert_raise("duplicate axis [0, -2] -> ArgumentError", ArgumentError) { mat.sum(axis: [0, -2]) }
+  assert_raise("too many axes [0, 1, 0, 1, 0] -> ArgumentError", ArgumentError) { mat.sum(axis: [0, 1, 0, 1, 0]) }
+  assert_raise("multi-axis OOB [0, 3] -> IndexError", IndexError) { mat.sum(axis: [0, 3]) }
+  assert_raise("multi-axis non-int [0, '1'] -> TypeError", TypeError) { mat.sum(axis: [0, "1"]) }
+  assert_raise("argmax multi-axis -> TypeError", TypeError) { mat.argmax(axis: [0, 1]) }
+  assert_raise("argmin multi-axis -> TypeError", TypeError) { mat.argmin(axis: [0, 1]) }
+  assert_raise("var bad ddof -> TypeError", TypeError) { mat.var(ddof: "1") }
+  assert_raise("std bad ddof -> TypeError", TypeError) { mat.std(ddof: nil) }
+  assert_raise("empty ptp -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(0).ptp }
+  assert_raise("empty axis ptp -> GPU::ShapeError", GPU::ShapeError) { GPU::SFloat.new(2, 0).ptp(axis: 1) }
+  assert_raise("SComplex#prod -> NoMethodError", NoMethodError) { z2.prod }
+  assert_raise("SComplex#ptp -> NoMethodError", NoMethodError) { z2.ptp }
+  assert_raise("SComplex#var -> NoMethodError", NoMethodError) { z2.var }
+  assert_raise("SComplex#std -> NoMethodError", NoMethodError) { z2.std }
+end
+
+run_reduction_ext_and_angle_tests
 
 # ---- summary ----
 puts

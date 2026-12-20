@@ -199,3 +199,17 @@ puts error_of { GPU.where(c, 1, 0) }
 puts error_of { GPU.where(GPU::UInt8[1, 0], GPU::Int32[1, 2, 3], 0) }
 puts error_of { a.coerce("x") }
 puts error_of { 2**40 - a }
+
+puts "== reductions ext"
+puts error_of { c.prod }
+puts error_of { c.ptp }
+puts error_of { c.var }
+puts error_of { c.std }
+puts error_of { a.sum(axis: [0, 0]) }
+puts error_of { a.sum(axis: [0, -2]) }
+puts error_of { a.sum(axis: [0, 1, 2]) }
+puts error_of { a.sum(axis: [0, "1"]) }
+puts error_of { a.argmax(axis: [0, 1]) }
+puts error_of { a.var(ddof: "1") }
+puts error_of { GPU::SFloat.new(0).ptp }
+puts error_of { GPU::SFloat.new(2, 0).ptp(axis: 1) }

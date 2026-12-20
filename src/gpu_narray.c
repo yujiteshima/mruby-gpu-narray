@@ -927,64 +927,145 @@ static mrb_value narray_aset(mrb_state *mrb, mrb_value self) {
   return rhs;
 }
 
-/* #sum, #mean, #max, #min, #argmax and #argmin, each with the keyword
- * axis: (gpu_narray_core.h, "Reductions").
- *
- * Without an axis, over every element: a Float or an Integer, as
- * gpu_na_reduce_all says. An integer sum too large for mrb_int is a Float.
- * With an Integer axis (negative counts from the end), an array of the
- * shape without it, but for a one-dimensional array, which gives what no
- * axis gives, as NumPy gives a scalar there. */
-static mrb_value reduce_method(mrb_state *mrb, mrb_value self, long op) {
-  mrb_sym kw_names[1] = { mrb_intern_lit(mrb, "axis") };
-  mrb_value kw_values[1];
-  const mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
+/* #sum, #mean, #max, #min, #prod, #ptp, #var, #std, #argmax, #argmin
+ * with axis: (Integer, Array of Integers, or nil), keepdims: (default false),
+ * and ddof: (for #var and #std, default 0). */
+static mrb_value reduce_method_ex(mrb_state *mrb, mrb_value self, long op, mrb_bool has_ddof) {
+  mrb_sym kw_names[3] = {
+    mrb_intern_lit(mrb, "axis"),
+    mrb_intern_lit(mrb, "keepdims"),
+    mrb_intern_lit(mrb, "ddof")
+  };
+  mrb_value kw_values[3];
+  const mrb_kwargs kwargs = { has_ddof ? 3u : 2u, 0, kw_names, kw_values, NULL };
   mrb_get_args(mrb, ":", &kwargs);
   gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
   mrb_value axis = kw_values[0];
+  mrb_bool keepdims = !mrb_undef_p(kw_values[1]) && mrb_test(kw_values[1]);
 
-  int all = mrb_undef_p(axis) || mrb_nil_p(axis);
-  if (!all) {
-    const long ndim = gpu_core_buffer_ndim(a) - (gpu_na_is_complex(a) ? 1 : 0);
-    if (big_integer_p(mrb, axis)) {
-      mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
-                 axis, (mrb_int)ndim, ndim == 1 ? "" : "s");
+  double ddof = 0.0;
+  if (has_ddof && !mrb_undef_p(kw_values[2])) {
+    mrb_value dv = kw_values[2];
+    if (!mrb_integer_p(dv) && !mrb_float_p(dv) && !big_integer_p(mrb, dv)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "ddof must be an Integer or a Float, got %C",
+                 mrb_obj_class(mrb, dv));
     }
-    if (!mrb_integer_p(axis)) {
-      mrb_raisef(mrb, E_TYPE_ERROR, "axis must be an Integer or nil, got %C", mrb_obj_class(mrb, axis));
-    }
+    ddof = number_to_double(mrb, dv);
+  }
+
+  const mrb_bool is_arg = (op == GPU_NA_REDUCE_ARGMAX || op == GPU_NA_REDUCE_ARGMIN);
+  const long ndim = gpu_core_buffer_ndim(a) - (gpu_na_is_complex(a) ? 1 : 0);
+  int64_t axes[GPU_CORE_MAX_DIMS];
+  long naxes = -1;
+  mrb_bool all_axes = FALSE;
+
+  if (mrb_undef_p(axis) || mrb_nil_p(axis)) {
+    naxes = -1;
+    all_axes = TRUE;
+  } else if (big_integer_p(mrb, axis)) {
+    mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+               axis, (mrb_int)ndim, ndim == 1 ? "" : "s");
+  } else if (mrb_integer_p(axis)) {
     const mrb_int k = mrb_integer(axis);
-    /* A one-dimensional array along its axis gives what no axis gives; the
-     * core reports any other axis of it, before it records anything. */
-    all = ndim == 1 && (k == 0 || k == -1);
-    if (!all) {
-      gpu_mrb_collect_for(mrb);
-      gpu_core_buffer *r = gpu_na_reduce(a, op, (long)k);
-      if (!r) gpu_mrb_raise_last(mrb);
-      /* The receiver's class when the dtype stays, as for arithmetic. */
-      const long dtype = gpu_core_buffer_dtype(r);
-      struct RClass *klass = dtype == gpu_core_buffer_dtype(a) ? mrb_obj_class(mrb, self)
-                                                               : dtype_class(mrb, dtype);
-      return wrap(mrb, klass, r);
+    axes[0] = (int64_t)k;
+    naxes = 1;
+    all_axes = (ndim == 1 && (k == 0 || k == -1));
+  } else if (!is_arg && mrb_array_p(axis)) {
+    const mrb_int len = RARRAY_LEN(axis);
+    if (len > GPU_CORE_MAX_DIMS) {
+      /* Could contain out-of-bounds or duplicates; scan to report the first error cleanly. */
+      uint8_t seen[GPU_CORE_MAX_DIMS] = {0};
+      for (mrb_int j = 0; j < len; j++) {
+        mrb_value item = RARRAY_PTR(axis)[j];
+        if (big_integer_p(mrb, item)) {
+          mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+                     item, (mrb_int)ndim, ndim == 1 ? "" : "s");
+        }
+        if (!mrb_integer_p(item)) {
+          mrb_raisef(mrb, E_TYPE_ERROR,
+                     "axis must be an Integer, an Array of Integers, or nil, got %C",
+                     mrb_obj_class(mrb, item));
+        }
+        int64_t raw = (int64_t)mrb_integer(item);
+        int64_t k = raw < 0 ? raw + ndim : raw;
+        if (k < 0 || k >= ndim) {
+          mrb_raisef(mrb, E_INDEX_ERROR, "axis %i is out of bounds for an array of %i dimension%s",
+                     (mrb_int)raw, (mrb_int)ndim, ndim == 1 ? "" : "s");
+        }
+        if (seen[k]) {
+          static const char *const op_names[] = {
+            "sum", "mean", "max", "min", "argmax", "argmin", "prod", "ptp", "var", "std"
+          };
+          const char *oname = (op >= 0 && op <= GPU_NA_REDUCE_STD) ? op_names[op] : "reduce";
+          mrb_raisef(mrb, E_ARGUMENT_ERROR, "duplicate axis %i in %s", (mrb_int)k, oname);
+        }
+        seen[k] = 1;
+      }
+    }
+    uint8_t seen[GPU_CORE_MAX_DIMS] = {0};
+    long uniq = 0;
+    mrb_bool valid_all = TRUE;
+    for (mrb_int j = 0; j < len; j++) {
+      mrb_value item = RARRAY_PTR(axis)[j];
+      if (big_integer_p(mrb, item)) {
+        mrb_raisef(mrb, E_INDEX_ERROR, "axis %v is out of bounds for an array of %i dimension%s",
+                   item, (mrb_int)ndim, ndim == 1 ? "" : "s");
+      }
+      if (!mrb_integer_p(item)) {
+        mrb_raisef(mrb, E_TYPE_ERROR,
+                   "axis must be an Integer, an Array of Integers, or nil, got %C",
+                   mrb_obj_class(mrb, item));
+      }
+      int64_t raw = (int64_t)mrb_integer(item);
+      axes[j] = raw;
+      int64_t k = raw < 0 ? raw + ndim : raw;
+      if (k < 0 || k >= ndim || seen[k]) valid_all = FALSE;
+      else { seen[k] = 1; uniq++; }
+    }
+    naxes = (long)len;
+    all_axes = (valid_all && uniq == ndim);
+  } else {
+    if (is_arg) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "axis must be an Integer or nil, got %C",
+                 mrb_obj_class(mrb, axis));
+    } else {
+      mrb_raisef(mrb, E_TYPE_ERROR,
+                 "axis must be an Integer, an Array of Integers, or nil, got %C",
+                 mrb_obj_class(mrb, axis));
     }
   }
 
+  if (all_axes && !keepdims) {
+    gpu_mrb_collect_for(mrb);
+    double f;
+    int64_t i;
+    const long kind = gpu_na_reduce_all_ex(a, op, ddof, &f, &i);
+    if (kind < 0) gpu_mrb_raise_last(mrb);
+    if (kind == 0) return mrb_float_value(mrb, (mrb_float)f);
+    return (i >= (int64_t)MRB_INT_MIN && i <= (int64_t)MRB_INT_MAX)
+      ? mrb_int_value(mrb, (mrb_int)i) : mrb_float_value(mrb, (mrb_float)i);
+  }
+
   gpu_mrb_collect_for(mrb);
-  double f;
-  int64_t i;
-  const long kind = gpu_na_reduce_all(a, op, &f, &i);
-  if (kind < 0) gpu_mrb_raise_last(mrb);
-  if (kind == 0) return mrb_float_value(mrb, (mrb_float)f);
-  return (i >= (int64_t)MRB_INT_MIN && i <= (int64_t)MRB_INT_MAX)
-    ? mrb_int_value(mrb, (mrb_int)i) : mrb_float_value(mrb, (mrb_float)i);
+  gpu_core_buffer *r = gpu_na_reduce_axes(a, op, naxes, naxes > 0 ? axes : NULL,
+                                          keepdims ? 1 : 0, ddof);
+  if (!r) gpu_mrb_raise_last(mrb);
+  const long dtype = gpu_core_buffer_dtype(r);
+  struct RClass *klass = dtype == gpu_core_buffer_dtype(a) ? mrb_obj_class(mrb, self)
+                                                           : dtype_class(mrb, dtype);
+  return wrap(mrb, klass, r);
 }
 
-static mrb_value narray_sum(mrb_state *mrb, mrb_value self)    { return reduce_method(mrb, self, GPU_NA_REDUCE_SUM); }
-static mrb_value narray_mean(mrb_state *mrb, mrb_value self)   { return reduce_method(mrb, self, GPU_NA_REDUCE_MEAN); }
-static mrb_value narray_max(mrb_state *mrb, mrb_value self)    { return reduce_method(mrb, self, GPU_NA_REDUCE_MAX); }
-static mrb_value narray_min(mrb_state *mrb, mrb_value self)    { return reduce_method(mrb, self, GPU_NA_REDUCE_MIN); }
-static mrb_value narray_argmax(mrb_state *mrb, mrb_value self) { return reduce_method(mrb, self, GPU_NA_REDUCE_ARGMAX); }
-static mrb_value narray_argmin(mrb_state *mrb, mrb_value self) { return reduce_method(mrb, self, GPU_NA_REDUCE_ARGMIN); }
+static mrb_value narray_sum(mrb_state *mrb, mrb_value self)    { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_SUM, FALSE); }
+static mrb_value narray_mean(mrb_state *mrb, mrb_value self)   { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_MEAN, FALSE); }
+static mrb_value narray_max(mrb_state *mrb, mrb_value self)    { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_MAX, FALSE); }
+static mrb_value narray_min(mrb_state *mrb, mrb_value self)    { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_MIN, FALSE); }
+static mrb_value narray_argmax(mrb_state *mrb, mrb_value self) { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_ARGMAX, FALSE); }
+static mrb_value narray_argmin(mrb_state *mrb, mrb_value self) { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_ARGMIN, FALSE); }
+static mrb_value narray_prod(mrb_state *mrb, mrb_value self)   { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_PROD, FALSE); }
+static mrb_value narray_ptp(mrb_state *mrb, mrb_value self)    { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_PTP, FALSE); }
+static mrb_value narray_var(mrb_state *mrb, mrb_value self)    { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_VAR, TRUE); }
+static mrb_value narray_std(mrb_state *mrb, mrb_value self)    { return reduce_method_ex(mrb, self, GPU_NA_REDUCE_STD, TRUE); }
 
 /* The coordinates of one index, as an Array of Integers. `dims` is the
  * shape as given, for a message. */
@@ -1263,6 +1344,13 @@ static mrb_value complex_abs(mrb_state *mrb, mrb_value self) {
   return wrap(mrb, sfloat, gpu_na_abs(a));
 }
 
+static mrb_value complex_angle(mrb_state *mrb, mrb_value self) {
+  gpu_rt_buffer *a = gpu_rt_buffer_get(mrb, self);
+  struct RClass *sfloat = gpu_class(mrb, "SFloat");
+  gpu_mrb_collect_for(mrb);
+  return wrap(mrb, sfloat, gpu_na_angle(a));
+}
+
 /* GPU.fftfreq(n, d = 1.0), GPU::SFloat.fftfreq(n, d = 1.0) -> the sample
  * frequencies of an n-point DFT as a GPU::SFloat, like numpy.fft.fftfreq:
  * [0, 1, ..., (n - 1) / 2, -(n / 2), ..., -1] / (d * n). Computed on the
@@ -1398,12 +1486,16 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, narray, "<=",      narray_le,      MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, ">",       narray_gt,      MRB_ARGS_REQ(1));
   mrb_define_method(mrb, narray, ">=",      narray_ge,      MRB_ARGS_REQ(1));
-  mrb_define_method(mrb, narray, "sum",     narray_sum,     MRB_ARGS_KEY(1, 0));
-  mrb_define_method(mrb, narray, "mean",    narray_mean,    MRB_ARGS_KEY(1, 0));
-  mrb_define_method(mrb, narray, "max",     narray_max,     MRB_ARGS_KEY(1, 0));
-  mrb_define_method(mrb, narray, "min",     narray_min,     MRB_ARGS_KEY(1, 0));
-  mrb_define_method(mrb, narray, "argmax",    narray_argmax,    MRB_ARGS_KEY(1, 0));
-  mrb_define_method(mrb, narray, "argmin",    narray_argmin,    MRB_ARGS_KEY(1, 0));
+  mrb_define_method(mrb, narray, "sum",       narray_sum,       MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "mean",      narray_mean,      MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "max",       narray_max,       MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "min",       narray_min,       MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "argmax",    narray_argmax,    MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "argmin",    narray_argmin,    MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "prod",      narray_prod,      MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "ptp",       narray_ptp,       MRB_ARGS_KEY(2, 0));
+  mrb_define_method(mrb, narray, "var",       narray_var,       MRB_ARGS_KEY(3, 0));
+  mrb_define_method(mrb, narray, "std",       narray_std,       MRB_ARGS_KEY(3, 0));
   mrb_define_method(mrb, narray, "fftshift",  narray_fftshift,  MRB_ARGS_KEY(1, 0));
   mrb_define_method(mrb, narray, "ifftshift", narray_ifftshift, MRB_ARGS_KEY(1, 0));
 
@@ -1451,6 +1543,7 @@ void mrb_mruby_gpu_narray_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, scomplex, "imag",  complex_imag, MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "conj",  complex_conj, MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "abs",   complex_abs,  MRB_ARGS_NONE());
+  mrb_define_method(mrb, scomplex, "angle", complex_angle, MRB_ARGS_NONE());
   mrb_define_method(mrb, scomplex, "magnitude", complex_magnitude, MRB_ARGS_OPT(1));
   mrb_define_method(mrb, scomplex, "power_spectrum",
                     complex_power_spectrum, MRB_ARGS_OPT(1));

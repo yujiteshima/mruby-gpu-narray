@@ -114,3 +114,10 @@ show ints(GPU.hanning(3), 100)
 show ints(GPU.hann(3), 100)
 show ints(GPU::SFloat.hamming(3), 100)
 show ints(GPU.blackman(5), 100)
+
+puts "== angle"
+za = GPU::SComplex.cast([[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, -1]])
+show [za.angle.class, za.angle.shape]
+show ints(za.angle, 1000)
+za2 = GPU::SComplex.cast([[[1, 0], [0, 1]], [[-1, 0], [0, -1]]])
+show [za2.angle.shape, ints(za2.angle, 1000)]

@@ -174,36 +174,56 @@ module GPU
     # inherited reductions are withdrawn rather than left to mislead.
     # NoMethodError (not NotImplementedError) so that an ordinary
     # `rescue => e` catches it -- NotImplementedError is a ScriptError.
-    def sum(axis: nil)
+    def sum(axis: nil, keepdims: false)
       raise NoMethodError,
             "#{self.class}#sum is not defined yet; use #real, #imag or #abs"
     end
 
-    def mean(axis: nil)
+    def mean(axis: nil, keepdims: false)
       raise NoMethodError,
             "#{self.class}#mean is not defined yet; use #real, #imag or #abs"
     end
 
     # NumPy orders complex numbers by their real parts, then their imaginary
     # parts. Not written yet.
-    def max(axis: nil)
+    def max(axis: nil, keepdims: false)
       raise NoMethodError,
             "#{self.class}#max is not defined yet; use #real, #imag or #abs"
     end
 
-    def min(axis: nil)
+    def min(axis: nil, keepdims: false)
       raise NoMethodError,
             "#{self.class}#min is not defined yet; use #real, #imag or #abs"
     end
 
-    def argmax(axis: nil)
+    def argmax(axis: nil, keepdims: false)
       raise NoMethodError,
             "#{self.class}#argmax is not defined yet; use #real, #imag or #abs"
     end
 
-    def argmin(axis: nil)
+    def argmin(axis: nil, keepdims: false)
       raise NoMethodError,
             "#{self.class}#argmin is not defined yet; use #real, #imag or #abs"
+    end
+
+    def prod(axis: nil, keepdims: false)
+      raise NoMethodError,
+            "#{self.class}#prod is not defined yet; use #real, #imag or #abs"
+    end
+
+    def ptp(axis: nil, keepdims: false)
+      raise NoMethodError,
+            "#{self.class}#ptp is not defined yet; use #real, #imag or #abs"
+    end
+
+    def var(axis: nil, ddof: 0, keepdims: false)
+      raise NoMethodError,
+            "#{self.class}#var is not defined yet; use #real, #imag or #abs"
+    end
+
+    def std(axis: nil, ddof: 0, keepdims: false)
+      raise NoMethodError,
+            "#{self.class}#std is not defined yet; use #real, #imag or #abs"
     end
 
     # Not written for complex arrays yet: the inherited ones would treat the

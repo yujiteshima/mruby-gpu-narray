@@ -106,12 +106,17 @@ Each issue that adds an API adds its rows here.
 | `a.sum(axis=0)` | the same | `a.sum(axis: 0)` | `axis` is a keyword only. An array without that axis, and a number for a one-dimensional `a`. Integers give `Int32`, which wraps around at 32 bits, where NumPy gives int64 (uint64 for unsigned). 0 along an empty axis. |
 | `a.mean(axis=1)` | the same | `a.mean(axis: 1)` | `SFloat`, where NumPy gives float64 for integers: the sum (exact for integers) times 1 / n as a float32. NaN along an empty axis, without NumPy's warning. |
 | `a.max(axis=0)`, `a.min(axis=0)` | the same | `a.max(axis: 0)`, `a.min(axis: 0)` | The class of `a`. |
-| `np.argmax(a, axis=1)`, `a.argmin(axis=1)` | the same | `a.argmax(axis: 1)`, `a.argmin(axis: 1)` | `Int32`, where NumPy gives int64. |
+| `a.prod(axis=...)` | the same | `a.prod(axis: ..., keepdims: ...)` | Over every element: exact 64-bit Integer for integers, Float for `SFloat`. Along axis(es): `Int32` for integers (wraps at 32 bits), `SFloat` for `SFloat`. 1 (`1.0`) for empty. |
+| `np.ptp(a, axis=...)` | `cp.ptp(a, axis=...)` | `a.ptp(axis: ..., keepdims: ...)` | `max - min`. Keeps the class of `a`. Empty raises `GPU::ShapeError` (NumPy: `ValueError`). |
+| `a.var(axis=..., ddof=0, keepdims=False)` | the same | `a.var(axis: nil, ddof: 0, keepdims: false)` | Two-pass centered variance (`Float` scalar or `GPU::SFloat`). Returns `NaN` when empty or `count - ddof <= 0` without warning. |
+| `a.std(axis=..., ddof=0, keepdims=False)` | the same | `a.std(axis: nil, ddof: 0, keepdims: false)` | `sqrt(var)`. `Float` scalar or `GPU::SFloat`. |
+| `a.sum(axis=(0, 1))`, `keepdims=True` | the same | `a.sum(axis: [0, 1], keepdims: true)` | Multi-axis `axis: [...]` and `keepdims: true` work across `sum`, `mean`, `max`, `min`, `prod`, `ptp`, `var`, `std`. `argmax` and `argmin` support `keepdims: true` (single axis or `nil`). |
+| `np.argmax(a, axis=1)`, `a.argmin(axis=1)` | the same | `a.argmax(axis: 1, keepdims: false)`, `a.argmin(axis: 1, keepdims: false)` | `Int32`, where NumPy gives int64. |
 | `a.sum(axis=-1)` | the same | `a.sum(axis: -1)` | Counts from the last axis. An axis out of bounds raises `IndexError` (NumPy's `AxisError` is one too). |
 | `np.unravel_index(i, a.shape)` | `cp.unravel_index(i, a.shape)` | `GPU.unravel_index(i, a.shape)` | An Array of Integers, where NumPy gives a tuple; for an Array of indices, nested or not, one Array per dimension. On the host. An index out of bounds raises `IndexError` (NumPy: `ValueError`). |
 | `np.unravel_index(np.argmax(r), r.shape)` | the same with `cp` | `GPU.unravel_index(r.argmax, r.shape)` | The peak of Example 2. |
 | `z.sum()`, `z.max()`, `np.argmax(z)` (complex `z`) | the same | not yet | Reduce `z.real`, `z.imag` or `z.abs`. |
-| `a.sum(axis=(0, 1))`, `keepdims=True`, `a.sum(dtype=...)`, `np.nanmax`, `np.prod`, `np.std`, `np.ptp` | the same | not yet | For several axes, reduce one after another: `a.sum(axis: 1).sum(axis: 0)`. |
+| `a.sum(dtype=...)`, `np.nanmax` | the same | not yet | |
 
 ## Spectral
 
@@ -152,5 +157,5 @@ Each issue that adds an API adds its rows here.
 | `z + 1`, `1 + z`, `1.0 - z`, `1.0 / z`, `z + x`, `x - z`, `z / x`, `x / z` (real `x`) | the same | the same | `x` counts as (x, 0), as in NumPy. An integer array gives an `SComplex`, where NumPy gives complex128 for int32. Scalars work on either side via `#coerce`. |
 | `np.conj(z)`, `z.conj()`, `z.conjugate()` | the same | `z.conj`, `z.conjugate` | An `SComplex` of `z`'s class. |
 | `np.abs(z)` | `cp.abs(z)` | `z.abs` | An `SFloat` of `z`'s shape: hypot, so no overflow or underflow on the way. For a one-dimensional spectrum, `magnitude(k)` and `power_spectrum(k)` give the first `k` bins. |
-| `np.angle(z)` | `cp.angle(z)` | not yet | |
+| `np.angle(z)` | `cp.angle(z)` | `z.angle` | An `SFloat` of `z`'s shape: phase `atan2(im, re)` in `[−π, π]` (radians), matching NumPy on `±0`, `±Inf`, and `NaN`. |
 | `np.conj(x)`, `x.imag` (real `x`) | the same | not yet | `conj` and `imag` are `SComplex`'s; `abs` works on both real and complex arrays. |

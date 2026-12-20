@@ -81,7 +81,11 @@ enum {
   ELEMENTWISE_OP_EXP  = 9,
   ELEMENTWISE_OP_LOG  = 10
 };
-enum { ELEMENTWISE_OP_CONJ = 5, ELEMENTWISE_OP_COMPLEX_ABS = 6 };   /* complex.comp only */
+enum {
+  ELEMENTWISE_OP_CONJ = 5,
+  ELEMENTWISE_OP_COMPLEX_ABS = 6,
+  ELEMENTWISE_OP_ANGLE = 7
+};   /* complex.comp only */
 enum { ELEMENTWISE_B_NONE = 0, ELEMENTWISE_B_SCALAR, ELEMENTWISE_B_ARRAY, ELEMENTWISE_B_LSCALAR };
 enum { ELEMENTWISE_SPEC_COUNT = 6 };
 /* The module of complex.comp, as `out`; and in complex.comp, the value of

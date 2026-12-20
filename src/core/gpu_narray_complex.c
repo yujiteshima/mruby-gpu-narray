@@ -160,7 +160,7 @@ static gpu_core_buffer *complex_unary(gpu_core_buffer *a, uint32_t op, const cha
   }
   uint32_t shape[GPU_CORE_MAX_DIMS], n;
   const uint32_t ndim = operand_shape(a, 1, shape);
-  gpu_core_buffer *c = op == ELEMENTWISE_OP_COMPLEX_ABS
+  gpu_core_buffer *c = (op == ELEMENTWISE_OP_COMPLEX_ABS || op == ELEMENTWISE_OP_ANGLE)
     ? na_create(GPU_CORE_DTYPE_FLOAT32, ndim, shape)
     : create_complex(ndim, shape);
   if (!c) return NULL;
@@ -185,4 +185,8 @@ gpu_core_buffer *gpu_na_conj(gpu_core_buffer *a) {
 gpu_core_buffer *gpu_na_abs(gpu_core_buffer *a) {
   if (!gpu_na_is_complex(a)) return na_real_abs(a);
   return complex_unary(a, ELEMENTWISE_OP_COMPLEX_ABS, "abs");
+}
+
+gpu_core_buffer *gpu_na_angle(gpu_core_buffer *a) {
+  return complex_unary(a, ELEMENTWISE_OP_ANGLE, "angle");
 }

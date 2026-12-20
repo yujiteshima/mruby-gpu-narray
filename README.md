@@ -64,9 +64,9 @@ Arrays have one to four dimensions and one of four dtypes; see
 | Element-wise (array ⊗ array) | `+  -  *  /`, broadcast by NumPy's rules |
 | Scalar (array ⊗ number) | `+  -  *  /`, unary `-@` |
 | Shape | `#reshape(2, 3)`, `#[]` and `#[]=` with a Range, an Integer or `true` per dimension (1D–4D real; 1D–3D complex) |
-| Reduction | `#sum`, `#mean`, `#max`, `#min`, `#argmax`, `#argmin`, over every element or along an `axis:`; `GPU.unravel_index` |
+| Reduction | `#sum`, `#mean`, `#max`, `#min`, `#prod`, `#ptp`, `#var`, `#std`, `#argmax`, `#argmin`, over every element or along `axis:` (single or multi-axis `axis: [0, 1]`, with `keepdims:` and `ddof:`); `GPU.unravel_index` |
 | Spectral | `#fft(axis:)`, `#ifft(axis:)`, `#rfft(axis:)`, `#irfft(axis:, n:)`, `#fft2`, `#ifft2` → `GPU::SComplex` / `GPU::SFloat`; `SComplex#real`; `#fftshift(axes:)`, `#ifftshift(axes:)`; `GPU.fftfreq(n, d)`, `GPU.rfftfreq(n, d)`; `GPU.hanning(m)` / `hann(m)`, `hamming(m)`, `blackman(m)`; `#magnitude(k)`, `#power_spectrum(k)` |
-| Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs` |
+| Complex | `GPU::SComplex` (complex float32): `+ - * /` with complex arrays, real arrays and numbers; `#conj`, `#real`, `#imag`, `#abs`, `#angle` |
 | Host transfer | `#to_a` (nested), `#head(k)`, `a[i, j]`, `a[i..j, true] = v` |
 | Files | `#save_npy(path)`, `GPU::NArray.load_npy(path)`: NumPy's `.npy` format, every dtype |
 | Metadata | `#size` / `#length`, `#shape`, `#ndim` |
@@ -418,48 +418,67 @@ in the message.
 
 ### Reductions
 
-`sum`, `mean`, `max`, `min`, `argmax` and `argmin` reduce over every element, or along
-one axis with `axis:`, as NumPy's do:
+`sum`, `mean`, `max`, `min`, `prod`, `ptp`, `var`, `std`, `argmax` and `argmin`
+reduce over every element, or along one or more axes with `axis:` and optional
+`keepdims: true`, as NumPy's do:
 
 ```ruby
 a = GPU::SFloat[[3, 1, 4], [1, 5, 9]]
-a.max                          # => 9.0
-a.argmax                       # => 5, the index in the flat array
-GPU.unravel_index(5, a.shape)  # => [1, 2], its row and column
-a.sum(axis: 0)                 # => GPU::SFloat [4.0, 6.0, 13.0]
-a.argmin(axis: -1)             # => GPU::Int32 [1, 0]
-frame.mean(axis: 1)            # a UInt8 [480, 640] frame: each row's mean, SFloat [480]
+a.max                              # => 9.0
+a.ptp                              # => 8.0 (max - min)
+a.prod                             # => 540.0
+a.var(ddof: 1)                     # => sample variance (Float)
+a.std(axis: 1, keepdims: true)     # => GPU::SFloat shape [2, 1]
+a.argmax                           # => 5, the index in the flat array
+GPU.unravel_index(5, a.shape)      # => [1, 2], its row and column
+a.sum(axis: 0)                     # => GPU::SFloat [4.0, 6.0, 13.0]
+a.sum(axis: [0, 1], keepdims: true)# => GPU::SFloat [[23.0]] (shape [1, 1])
+a.argmin(axis: -1)                 # => GPU::Int32 [1, 0]
+frame.mean(axis: 1)                # a UInt8 [480, 640] frame: each row's mean, SFloat [480]
 ```
 
-Over every element the result is a number: a Float, or an Integer for `argmax`,
-`argmin`, and `sum`, `max` and `min` of an integer array. Along an axis it is an array
-without that axis (there is no `keepdims`), and a one-dimensional array gives a number,
-as in NumPy. A negative axis counts from the last; one out of bounds raises
-`IndexError` (NumPy: `AxisError`, also an `IndexError`). One axis at a time: for NumPy's
-`axis=(0, 1)`, reduce twice. `axis` is a keyword only, as `a.sum(axis: 0)`.
+Over every element (or when `axis:` covers every dimension with `keepdims: false`)
+the result is a number: a Float, or an Integer for `argmax`, `argmin`, and `sum`,
+`max`, `min`, `prod` and `ptp` of an integer array. Along one or more axes (or with
+`keepdims: true`) it is an array: reduced axes are dropped when `keepdims: false`
+and replaced by extent `1` when `keepdims: true` (so `a - a.mean(axis: 1, keepdims: true)`
+broadcasts directly). `axis:` accepts `nil`, an `Integer` (negative counts from the
+last), or an `Array` of distinct `Integer`s (`axis: [0, 2]`, `axis: [-1, 0]`, or
+`axis: []` for zero axes) for every reduction except `argmax`/`argmin`, which take
+a single `Integer` or `nil` (matching NumPy; both support `keepdims: true`). An axis
+out of bounds raises `IndexError` (NumPy: `AxisError`, also an `IndexError`), and
+duplicate axes raise `ArgumentError`. `axis`, `keepdims`, and `ddof` are keyword
+arguments only.
 
 The class of the result along an axis, where NumPy's would need a 64-bit dtype:
 
 | | `SFloat` | `UInt8`, `UInt16` | `Int32` | NumPy, where it differs |
 |---|---|---|---|---|
-| `sum` | `SFloat` | `Int32` | `Int32` | int64 (uint64 for unsigned) |
-| `mean` | `SFloat` | `SFloat` | `SFloat` | float64 for integers |
-| `max`, `min` | `SFloat` | the same | `Int32` | |
+| `sum`, `prod` | `SFloat` | `Int32` | `Int32` | int64 (uint64 for unsigned) |
+| `mean`, `var`, `std` | `SFloat` | `SFloat` | `SFloat` | float64 for integers |
+| `max`, `min`, `ptp` | `SFloat` | the same | `Int32` | |
 | `argmax`, `argmin` | `Int32` | `Int32` | `Int32` | int64 |
 
-So an integer `sum` along an axis wraps around at 32 bits, as `Int32` arithmetic does
-(a frame's rows are far from it: 640 · 255 is 163 200); over every element it is an
-exact Integer. A `mean` of integers is their exact sum, in 64 bits, times 1 / n.
+So an integer `sum` or `prod` along an axis wraps around at 32 bits, as `Int32`
+arithmetic does (a frame's rows are far from it for `sum`: 640 · 255 is 163 200);
+over every element `sum` and `prod` are computed in 64-bit integer arithmetic and
+returned as exact Integers. A `mean` of integers is their exact sum, in 64 bits,
+times 1 / n. `var` and `std` use a two-pass centered formula (`mean((a - mean(a, keepdims: true)) ** 2)`)
+to avoid catastrophic cancellation on shifted values, and accept `ddof:` (Integer or
+Float, default `0`); when the reduced count is `0` or `count - ddof <= 0` they
+return `NaN` without warning (NumPy 2 may return `inf` for non-zero variance when
+`ddof >= count`).
 
 - **Ties and NaN**, as in NumPy: `argmax` and `argmin` give the first of equal values,
-  and the first NaN if there is one; `max` and `min` of values with a NaN are NaN.
-  `-0.0` and `0.0` are equal to `argmax` (the first wins), while `max` gives `0.0` and
-  `min` gives `-0.0`, in either order, as NumPy does on arm64 (IEEE 754-2019's
-  maximum and minimum; NumPy on x86 may give the first).
-- **Empty**: along an axis of length 0, or over an empty array, `sum` gives 0 and
-  `mean` NaN, as NumPy does (without its warning); `max`, `min`, `argmax` and `argmin`
-  raise `GPU::ShapeError` (NumPy: `ValueError`). Where another extent is 0 the result
-  is an empty array.
+  and the first NaN if there is one; `max`, `min` and `ptp` of values with a NaN are
+  NaN. `-0.0` and `0.0` are equal to `argmax` (the first wins), while `max` gives
+  `0.0` and `min` gives `-0.0`, in either order, as NumPy does on arm64 (IEEE
+  754-2019's maximum and minimum; NumPy on x86 may give the first).
+- **Empty**: along an axis of length 0, or over an empty array, `sum` gives 0,
+  `prod` gives 1 (`1.0` for `SFloat`), and `mean`/`var`/`std` give NaN, as NumPy
+  does (without its warning); `max`, `min`, `ptp`, `argmax` and `argmin` raise
+  `GPU::ShapeError` (NumPy: `ValueError`). Where another extent is 0 the result is
+  an empty array.
 - **Precision**: along an axis a float32 `sum` is added in float32: chunks of at most
   1024 elements one after another, then the chunks' sums. NumPy adds pairwise, so the
   last bits differ: the tests accept 1e-5 of the sum of the magnitudes
@@ -506,6 +525,7 @@ computes in complex64 here too. Each is one dispatch:
 | `z.conj` (or `conjugate`) | `SComplex`, the class of `z` |
 | `z.real`, `z.imag` | `SFloat` of the same shape |
 | `z.abs` | `SFloat` of the same shape: \|z\|, as `numpy.abs` |
+| `z.angle` | `SFloat` of the same shape: phase `atan2(im, re)` in `[−π, π]`, as `numpy.angle` |
 
 A real operand is the complex number (x, 0), as NumPy converts it: `spec * mask`
 multiplies both parts of each element by the mask, and `z + 1` adds 1 to the real
@@ -548,7 +568,7 @@ Where it differs from NumPy:
   1e-6, about 8 · 2⁻²³ (`test/fixtures/complex_numpy.txt`, written by
   `tools/complex_reference.py`).
 
-`sum`, `mean`, `max`, `min`, `argmax`, `argmin`, `reshape`, `[]`, `[]=`, `fill` and `seq` are
+`sum`, `mean`, `max`, `min`, `prod`, `ptp`, `var`, `std`, `argmax`, `argmin`, `reshape`, `[]`, `[]=`, `fill` and `seq` are
 not defined on a complex array yet (`NoMethodError`). `GPU::SComplex` is limited to
 1 to 3 dimensions because `GPU_CORE_MAX_DIMS` is 4 and the buffer stores `(re, im)`
 as the last dimension; 4-D real arrays cannot be combined with complex arrays or
