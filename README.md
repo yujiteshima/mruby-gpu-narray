@@ -5,7 +5,7 @@
 > **Numo-like N-dimensional array for mruby, computed on the GPU via Vulkan Compute.**
 > The code you prototype with is the code you deploy to the edge — no Python→C++ rewrite.
 
-🚧 **Work in progress** — version `0.3.0` (pending tag `v0.3.0`, see
+🚧 **Work in progress** — version `0.4.0` (pending tag `v0.4.0`, see
 [CHANGELOG.md](CHANGELOG.md)): float32, three integer dtypes, complex float32,
 and one- to four-dimensional arrays (1D–3D for `GPU::SComplex`). Built on
 [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime), extracted
@@ -1178,13 +1178,11 @@ driver limitation: the shaders are built into mruby, so there is nothing to buil
   Vulkan loader" rule. It stays an option if the hand-written transform runs out of road.
 - **L2 — kernel DSL**: turn a Ruby block into a compute shader by tracing operator
   overloads → GLSL → SPIR-V, so `na.map { |x| x * 2 + sin(x) }` runs on the GPU.
-- **L1 growth**: more element-wise ops (`sqrt`/`exp`/`sin`, `angle`), complex
-  reductions/slicing/`reshape`, reductions over several axes at once and
-  `keepdims`, scalar-on-left coercion.
+- **L1 growth**: complex reductions/slicing/`reshape` and additional dtypes.
 - **Backends**: a CUDA backend for Jetson behind the same mruby API.
 
-Out of scope for now: dense linear algebra (GEMM/SVD/eigen) — Vulkan has no cuBLAS-class
-library, so it isn't worth the effort yet.
+Out of scope for now: matrix factorizations (SVD/eigen) — Vulkan has no
+cuBLAS-class library, so only tiled float32 `matmul` is provided for now.
 
 ## Relationship to mruby-gpu
 

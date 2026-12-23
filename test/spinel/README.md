@@ -48,7 +48,7 @@ Vulkan loader's development files (`libvulkan-dev`).
 
 spin keeps the core it compiled, and the runtime it fetched, under
 `XDG_CACHE_HOME`, by package and version. Another checkout of this gem at
-version 0.3.0 shares them unless it sets its own `XDG_CACHE_HOME`, as above
+version 0.4.0 shares them unless it sets its own `XDG_CACHE_HOME`, as above
 and in CI.
 
 A program that changes what it prints needs its `.expected` written again.

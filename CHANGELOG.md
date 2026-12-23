@@ -5,7 +5,61 @@ All notable changes to `mruby-gpu-narray` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - Unreleased (pending tag `v0.3.0`)
+## [0.4.0] - 2026-12-24
+
+Minor feature release adding element-wise math, comparisons and `GPU.where`,
+left-hand scalar `#coerce`, extended and multi-axis reductions with `keepdims:`,
+`GPU::SComplex#angle`, tiled float32 `matmul`, reproducible Philox GPU RNG, and
+parallel primitives (`cumsum`, `cumprod`, `sort`, `argsort`, `median`,
+`histogram`) across the plain-C core, mruby, and Spinel bindings.
+
+### Added
+
+- **Element-wise math, comparisons, `GPU.where`, and left-hand scalar `#coerce`**
+  ([#48](https://github.com/yujiteshima/mruby-gpu-narray/pull/48), `42dcab9`):
+  `sin`, `cos`, `sqrt`, `exp`, and `log` on real arrays (promoting to
+  `GPU::SFloat`) and real `abs` (preserving input dtype; `SComplex#abs`
+  unchanged); element-wise comparisons `eq`, `ne`, `lt`/`<`, `le`/`<=`,
+  `gt`/`>`, and `ge`/`>=` returning `GPU::UInt8` 0/1 masks with broadcasting,
+  mixed real dtypes, scalars, and IEEE-754 `NaN` semantics (leaving Ruby
+  `==`/`!=` as object identity); `GPU.where(cond, a, b)` with 3-way
+  broadcasting; and left-hand scalar `#coerce` via `GPU::CoercedScalar` across
+  real dtypes and `GPU::SComplex` in mruby and Spinel.
+- **Extended reductions, `keepdims:`, multi-axis reductions, and `GPU::SComplex#angle`**
+  ([#49](https://github.com/yujiteshima/mruby-gpu-narray/pull/49), `33d4df2`):
+  `#prod` (exact 64-bit integer product over all elements, 32-bit `Int32` along
+  axis(es), `SFloat` for float32), `#ptp` (`max - min`), and two-pass centered
+  `#var` and `#std` with `ddof:`; `keepdims:` across `sum`, `mean`, `max`,
+  `min`, `prod`, `ptp`, `var`, `std`, `argmax`, and `argmin`; multi-axis
+  `axis: [...]` (including negative, unsorted, and empty `[]`) across `sum`,
+  `mean`, `max`, `min`, `prod`, `ptp`, `var`, and `std`; and
+  `GPU::SComplex#angle` (`atan2(im, re)`) in core, mruby, and Spinel
+  (`GPU_NA_API_VERSION` `0.8`).
+- **Tiled float32 `matmul` and reproducible Philox-4x32-10 GPU RNG**
+  ([#50](https://github.com/yujiteshima/mruby-gpu-narray/pull/50), `7be8047`):
+  16×16 shared-memory tiled float32 `matmul` (`#matmul` / `GPU.matmul`) for
+  2-D `[M, K] × [K, N]`, batched 3-D `[B, M, K] × [B, K, N]`, and batch
+  broadcasting (`B == 1`, 3-D × 2-D, 2-D × 3-D) with workgroup chunking; and
+  counter-based Philox-4x32-10 PRNG (`rand` and `rand_norm` on `GPU` and
+  `GPU::SFloat`) with reproducible 64-bit `seed:` and Box-Muller standard
+  normal output in core, mruby, and Spinel (`GPU_NA_API_VERSION` `0.9`).
+- **GPU parallel primitives: `cumsum`, `cumprod`, `sort`, `argsort`, `median`, and `histogram`**
+  ([#51](https://github.com/yujiteshima/mruby-gpu-narray/pull/51), `4bef030`):
+  hierarchical multi-level inclusive prefix scans `#cumsum(axis: nil)` and
+  `#cumprod(axis: nil)`; stable index-paired hybrid local/global bitonic
+  `#sort(axis: -1)` and `#argsort(axis: -1)` (arbitrary non-power-of-two
+  lengths, ties preserving original index order, `NaN` sorted last);
+  `#median(axis: nil, keepdims: false)`; and workgroup-privatized
+  `#histogram(bins: 10, range: nil)` / `GPU.histogram` returning
+  `[counts, edges]` across all four real dtypes in core, mruby, and Spinel
+  (`GPU_NA_API_VERSION` `0.10`).
+
+### Changed
+
+- **Package version bumped to `0.4.0`** in `mrbgem.rake`, `spin.toml`, and
+  `test/spinel/spin.toml` (core API `GPU_NA_API_VERSION` is `0.10`).
+
+## [0.3.0] - 2026-12-20
 
 Release of the Ruby Association Grant 2026 work on `mruby-gpu-narray`: runtime
 split, embedded SPIR-V shaders, integer dtypes, multi-dimensional arrays,
