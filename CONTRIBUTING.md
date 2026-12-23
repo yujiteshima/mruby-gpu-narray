@@ -210,17 +210,22 @@ GPU behavior is environment-specific, so please include:
 scalar arithmetic, and `sum` / `mean`. `v0.2.0`, the baseline for the Ruby
 Association Grant 2026 work, adds a radix-2 `#rfft` with its spectral helpers,
 records dispatches into one batch and submits it when a result is read, checks
-every Vulkan result, and runs the tests on lavapipe in CI. `v0.3.0` (pending
-tag) builds on `mruby-gpu-runtime`, embeds the shaders as committed SPIR-V
-headers, moves operations into a plain-C core with a Spinel package, and adds
-integer dtypes, 1D–4D shapes (1D–3D complex), `cast`, `reshape`, slicing and
-slice assignment (`[]` / `[]=`), `frombuffer`, complex arrays and arithmetic,
-`fft2` / `ifft2`, axis FFTs (`fft` / `ifft` / `rfft` / `irfft`), `fftshift` /
-`ifftshift`, `fftfreq` / `rfftfreq`, window functions, `argmax` / `argmin` /
-`unravel_index` and axis reductions, `.npy` I/O, and V3D optimizations. Dense
-linear algebra (GEMM / SVD) is intentionally **out of scope on Vulkan** (see
-the README roadmap for why). If you're unsure whether a change fits, please
-open an issue first.
+every Vulkan result, and runs the tests on lavapipe in CI. `v0.3.0` builds on
+`mruby-gpu-runtime`, embeds the shaders as committed SPIR-V headers, moves
+operations into a plain-C core with a Spinel package, and adds integer dtypes,
+1D–4D shapes (1D–3D complex), `cast`, `reshape`, slicing and slice assignment
+(`[]` / `[]=`), `frombuffer`, complex arrays and arithmetic, `fft2` / `ifft2`,
+axis FFTs (`fft` / `ifft` / `rfft` / `irfft`), `fftshift` / `ifftshift`,
+`fftfreq` / `rfftfreq`, window functions, `argmax` / `argmin` /
+`unravel_index` and axis reductions, `.npy` I/O, and V3D optimizations.
+`v0.4.0` (pending tag) adds element-wise math (`sin`/`cos`/`sqrt`/`exp`/`log`/
+`abs`), comparisons and `GPU.where`, left-hand scalar `#coerce`, `var` / `std` /
+`prod` / `ptp`, `keepdims:` and multi-axis reductions, `SComplex#angle`, tiled
+float32 `matmul`, Philox-4x32-10 GPU RNG (`rand`, `rand_norm`), and parallel
+primitives (`cumsum`, `cumprod`, stable `sort` / `argsort`, `median`,
+`histogram`). Matrix factorizations (SVD / eigen) remain intentionally **out of
+scope on Vulkan** (see the README roadmap for why). If you're unsure whether a
+change fits, please open an issue first.
 
 ## License
 
