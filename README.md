@@ -5,7 +5,7 @@
 > **Numo-like N-dimensional array for mruby, computed on the GPU via Vulkan Compute.**
 > The code you prototype with is the code you deploy to the edge — no Python→C++ rewrite.
 
-🚧 **Work in progress** — version `0.4.0` (pending tag `v0.4.0`, see
+🚧 **Work in progress** — version `0.4.0` (see
 [CHANGELOG.md](CHANGELOG.md)): float32, three integer dtypes, complex float32,
 and one- to four-dimensional arrays (1D–3D for `GPU::SComplex`). Built on
 [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime), extracted
@@ -717,7 +717,7 @@ packing assumes a little-endian host, which every target is.
 - mruby 3.4 or 4.0 (tested in CI), or [Spinel](https://github.com/matz/spinel) for [the Spinel form](#the-spinel-form).
 - [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime), the Vulkan
   core this gem is built on (device, buffers, pipelines, the deferred batch). The build
-  fetches it from GitHub unless `build_config.rb` already lists it. This gem uses only
+  resolves it from mgem-list unless `build_config.rb` already lists it. This gem uses only
   its C API (`gpu_runtime.h`) and does not call Vulkan itself.
 
 The only link dependency is the Vulkan loader (`-lvulkan`), which comes with
