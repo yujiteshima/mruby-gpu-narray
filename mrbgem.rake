@@ -5,12 +5,9 @@ MRuby::Gem::Specification.new('mruby-gpu-narray') do |spec|
   spec.summary = 'GPU N-dimensional array (Numo-like) for mruby via Vulkan Compute'
 
   # The Vulkan core (device, buffers, pipelines, the deferred batch) is
-  # mruby-gpu-runtime.
-  # It is not on mgem-list yet, so it comes from GitHub unless the build
-  # configuration already lists it (for example from a local path). Name the
-  # branch: mruby clones "master" when none is given, and the repository has
-  # only "main".
-  spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
+  # mruby-gpu-runtime, resolved from mgem-list unless the build
+  # configuration already lists it (for example from a local path).
+  spec.add_dependency 'mruby-gpu-runtime'
 
   # The core: plain C in src/core/ (gpu_narray_core.h), with no mruby header
   # (mruby-gpu-runtime's docs/spinel.md), on the runtime's core. The binding

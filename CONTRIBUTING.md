@@ -218,7 +218,7 @@ operations into a plain-C core with a Spinel package, and adds integer dtypes,
 axis FFTs (`fft` / `ifft` / `rfft` / `irfft`), `fftshift` / `ifftshift`,
 `fftfreq` / `rfftfreq`, window functions, `argmax` / `argmin` /
 `unravel_index` and axis reductions, `.npy` I/O, and V3D optimizations.
-`v0.4.0` (pending tag) adds element-wise math (`sin`/`cos`/`sqrt`/`exp`/`log`/
+`v0.4.0` adds element-wise math (`sin`/`cos`/`sqrt`/`exp`/`log`/
 `abs`), comparisons and `GPU.where`, left-hand scalar `#coerce`, `var` / `std` /
 `prod` / `ptp`, `keepdims:` and multi-axis reductions, `SComplex#angle`, tiled
 float32 `matmul`, Philox-4x32-10 GPU RNG (`rand`, `rand_norm`), and parallel

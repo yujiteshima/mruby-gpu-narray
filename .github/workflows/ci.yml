@@ -111,7 +111,7 @@ env:
 
   # The Spinel commit that the "spin test" job builds and caches. Move it in a
   # pull request of its own, which the programs of SPIN_TEST_DIR must pass.
-  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+  SPINEL_COMMIT: 77102de819c48bc24cfb2b5620b24b61f9fd3a3a
 
   # Programs of SPIN_TEST_DIR, relative to the repository root and separated
   # by spaces, that use only what both forms have. This gem's own suite runs
